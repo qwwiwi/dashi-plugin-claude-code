@@ -1,14 +1,7 @@
 // Inbound message handlers for Telegram.
 //
-// T4 scope: each handler extracts the gate inputs from a grammY Context,
-// calls gateTelegramMessage, and on allow forwards a minimal placeholder
-// notification through the MCP channel. Drops log at debug only.
-//
-// T7 added reply-context wrapping via prompt/build.ts (untrusted_metadata
-// for reply bodies). T8 adds media descriptors: each media handler now
-// builds a typed MediaDescriptor, renders it via renderMediaDescriptor,
-// and passes the result through buildChannelContent so the prompt the
-// agent sees has `<media kind="..." .../>` tags above the user text.
+// Allowed messages carry attributed Telegram metadata and attachment
+// descriptors to the main MCP channel or the per-chat inbox.
 //
 // Photo handler additionally downloads the photo after the allowlist gate
 // passes (mirrors gateway.py:863-901 + server.ts:791-815). Voice handler
@@ -36,6 +29,7 @@ import { gateTelegramMessage, type GateInput } from './gate.js'
 import { isAddressedToBot } from './addressing.js'
 import {
   buildChannelContent,
+  buildReplyContext,
   type BotIdentity,
   type TelegramReplyMessage,
 } from '../prompt/build.js'
@@ -81,6 +75,13 @@ import {
   type PersistedAlbumMeta,
 } from './album-persistence.js'
 import type { InboundWatcher } from './watcher.js'
+import {
+  collectTelegramMetadata,
+  formatTelegramInbound,
+  isTelegramForward,
+  redactInboundTelegramCredentials,
+  type TelegramMetadata,
+} from './inbound-metadata.js'
 
 // A single buffered album item — one Telegram update that belongs to an
 // album. We capture everything needed to emit a combined channel notification
@@ -96,8 +97,10 @@ export interface AlbumEntry {
   caption: string
   /** Per-item message_id — used to surface first message_id in meta. */
   messageId: number | undefined
-  /** Reply context, if this item was a reply. First non-null wins on flush. */
+  /** Reply context, if this item was a reply. */
   reply: TelegramReplyMessage | undefined
+  /** Absent on fragments persisted before Telegram metadata was captured. */
+  telegramMetadata?: TelegramMetadata
   /** FIX-D B1 (2026-05-27): whether `isAddressedToBot` returned true for
    *  THIS fragment at push time. Telegram only carries the caption/@mention
    *  on one fragment of an album — sibling fragments arrive bare. We must
@@ -118,6 +121,7 @@ export interface AlbumDispatchDeps {
   log: Logger
   bot: BotIdentity
   telegramApi: TelegramApi
+  botToken?: string
   statusManager?: StatusManager
   // Multichat router + policy. When both present, album flushes are
   // dispatched as a single InboundMessage (captions merged, media_paths
@@ -218,8 +222,10 @@ export interface HandlerDeps {
 // service-message fields that the prompt builder ignores by design.
 function adaptReply(
   reply: NonNullable<Context['message']>['reply_to_message'] | undefined,
+  botToken: string,
 ): TelegramReplyMessage | undefined {
   if (!reply) return undefined
+  const clean = (value: string) => redactInboundTelegramCredentials(value, botToken)
   const out: TelegramReplyMessage = {
     message_id: reply.message_id,
     date: reply.date,
@@ -228,20 +234,24 @@ function adaptReply(
     out.from = {
       id: reply.from.id,
       is_bot: reply.from.is_bot,
-      ...(reply.from.username !== undefined ? { username: reply.from.username } : {}),
+      ...(reply.from.username !== undefined ? { username: clean(reply.from.username) } : {}),
     }
   }
-  if (reply.text !== undefined) out.text = reply.text
-  if (reply.caption !== undefined) out.caption = reply.caption
+  if (reply.text !== undefined) out.text = clean(reply.text)
+  if (reply.caption !== undefined) out.caption = clean(reply.caption)
   // Reply-target media — METADATA ONLY. The reply author is NOT the
   // allowlisted caller, so we never download a reply photo nor transcribe a
   // reply voice; we only surface file_id + <media> descriptors so the agent
   // can decide whether to fetch via download_attachment. This one fix point
   // covers every reply path (DM, router, guest, album — all funnel through
   // adaptReply → buildReplyContext).
-  const replyMedia = buildReplyMediaDescriptors(reply).map(renderMediaDescriptor)
+  const replyMedia = renderInboundMedia(buildReplyMediaDescriptors(reply), botToken)
   if (replyMedia.length > 0) out.media = replyMedia
   return out
+}
+
+function renderInboundMedia(descriptors: MediaDescriptor[], botToken: string): string[] {
+  return descriptors.map(media => redactInboundTelegramCredentials(renderMediaDescriptor(media), botToken))
 }
 
 // PR-A3 — auto-reply gate. The InboundWatcher must never fire for
@@ -514,7 +524,11 @@ async function gateAndNotify(
   // path is guarded by allowlist check at 2117+ (auto_transcribe_group_voice
   // is invoked from already-allowlisted handlers).
   const descriptors = buildMedia ? await buildMedia() : []
-  const renderedMedia = descriptors.map(renderMediaDescriptor)
+  const renderedMedia = renderInboundMedia(descriptors, deps.botToken)
+  const metadata = collectTelegramMetadata(ctx.message, descriptors.map(m => m.kind), deps.botToken)
+  const text = redactInboundTelegramCredentials(buildText(), deps.botToken)
+  const inbound = formatTelegramInbound(metadata, text)
+  const reply = adaptReply(ctx.message?.reply_to_message, deps.botToken)
 
   // Router path: route GROUP/supergroup chats to their per-chat tmux
   // session via the file-based inbox. Private DMs deliberately fall
@@ -557,25 +571,19 @@ async function gateAndNotify(
     // helper so the tmux side sees the identical `<reply>` block format
     // the master session would have received. Cheap defence against
     // schema drift between the two paths.
-    const replyContext = ctx.message?.reply_to_message
-      ? buildChannelContent({
-          text: '',
-          bot: deps.bot,
-          reply: adaptReply(ctx.message.reply_to_message)!,
-        })
+    const replyContext = reply
+      ? buildChannelContent({ text: '', bot: deps.bot, reply })
       : undefined
 
     const inboundMsg: InboundMessage = {
-      text: buildText(),
+      text: inbound.text,
       chat_id: decision.chatId,
       user_id: decision.senderId,
-      user:
-        ctx.from?.username !== undefined
-          ? ctx.from.username
-          : ctx.from?.first_name !== undefined
-            ? ctx.from.first_name
-            : 'unknown',
+      user: inbound.untrusted ? '' : redactInboundTelegramCredentials(
+        ctx.from?.username ?? ctx.from?.first_name ?? 'unknown', deps.botToken,
+      ),
       timestamp: new Date().toISOString(),
+      telegram_metadata: inbound.metadata,
       ...(replyContext !== undefined ? { reply_context: replyContext } : {}),
       ...(mediaPaths.length > 0 ? { media_paths: mediaPaths } : {}),
       // Rendered descriptors carry what `text` cannot — notably the voice
@@ -607,11 +615,10 @@ async function gateAndNotify(
   // single-chat (DM-only) wiring; will be removed once all deployments
   // run multichat.
   const content = buildChannelContent({
-    text: buildText(),
+    text: inbound.text,
     bot: deps.bot,
-    ...(ctx.message?.reply_to_message
-      ? { reply: adaptReply(ctx.message.reply_to_message)! }
-      : {}),
+    telegramMetadata: inbound.metadata,
+    ...(reply ? { reply } : {}),
     ...(renderedMedia.length > 0 ? { mediaDescriptors: renderedMedia } : {}),
   })
 
@@ -700,7 +707,7 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
     return
   }
 
-  const text = (msg.text ?? msg.caption ?? '').trim()
+  const text = redactInboundTelegramCredentials((msg.text ?? msg.caption ?? '').trim(), deps.botToken)
 
   // Registry must be wired before any eager media work — a misconfigured
   // deployment drops here without wasting a download / transcription.
@@ -720,7 +727,7 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
     photo: photoDownloadDeps(deps),
     voice: voiceTranscribeDeps(deps),
   })
-  const renderedMedia = descriptors.map(renderMediaDescriptor)
+  const renderedMedia = renderInboundMedia(descriptors, deps.botToken)
 
   // Drop only when the mention carries NOTHING — no text/caption AND no
   // media. A media-only @-mention (e.g. a photo with no caption) is a
@@ -750,11 +757,15 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
     return
   }
 
+  const metadata = collectTelegramMetadata(msg, descriptors.map(m => m.kind), deps.botToken)
+  const inbound = formatTelegramInbound(metadata, text)
+  const reply = adaptReply(msg.reply_to_message, deps.botToken)
   const content = buildChannelContent({
-    text,
+    text: inbound.text,
     bot: deps.bot,
+    telegramMetadata: inbound.metadata,
     ...(renderedMedia.length > 0 ? { mediaDescriptors: renderedMedia } : {}),
-    ...(msg.reply_to_message ? { reply: adaptReply(msg.reply_to_message)! } : {}),
+    ...(reply ? { reply } : {}),
   })
 
   const meta: Record<string, string> = {
@@ -871,11 +882,9 @@ async function tryRouteToAlbumBuffer(
   const addressedAtPush = isAddressedToBot(ctx, deps.policy?.mention_allowlist)
 
   const descriptors = await buildDescriptors()
-  const rendered = descriptors.map(renderMediaDescriptor)
-  const caption = (ctx.message?.caption ?? '').trim()
-  const reply = ctx.message?.reply_to_message
-    ? adaptReply(ctx.message.reply_to_message)
-    : undefined
+  const rendered = renderInboundMedia(descriptors, deps.botToken)
+  const caption = redactInboundTelegramCredentials((ctx.message?.caption ?? '').trim(), deps.botToken)
+  const reply = adaptReply(ctx.message?.reply_to_message, deps.botToken)
   const mediaPaths = descriptors
     .map((m) => (m.kind === 'photo' && typeof m.localPath === 'string' ? m.localPath : undefined))
     .filter((p): p is string => p !== undefined)
@@ -885,6 +894,7 @@ async function tryRouteToAlbumBuffer(
     caption,
     messageId: ctx.message?.message_id,
     reply,
+    telegramMetadata: collectTelegramMetadata(ctx.message, descriptors.map(m => m.kind), deps.botToken),
     addressedAtPush,
   }
 
@@ -915,6 +925,7 @@ async function tryRouteToAlbumBuffer(
     log: deps.log,
     bot: deps.bot,
     telegramApi: deps.telegramApi,
+    botToken: deps.botToken,
     ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
     ...(deps.router !== undefined ? { router: deps.router } : {}),
     ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
@@ -923,12 +934,9 @@ async function tryRouteToAlbumBuffer(
   const senderIdAtPush = decision.senderId
   // Capture sender's display handle at push time — by the time the album
   // flushes the ctx is long gone, and the router DTO requires a `user`.
-  const userAtPush =
-    ctx.from?.username !== undefined
-      ? ctx.from.username
-      : ctx.from?.first_name !== undefined
-        ? ctx.from.first_name
-        : 'unknown'
+  const userAtPush = redactInboundTelegramCredentials(
+    ctx.from?.username ?? ctx.from?.first_name ?? 'unknown', deps.botToken,
+  )
 
   // Composite buffer key — see Bug #1 above. The same string is the
   // on-disk dir name for persistence.
@@ -1111,18 +1119,30 @@ export async function sendAlbumNotification(
   // Merge captions: non-empty in order, joined by blank line. This matches
   // gateway.py's `"\n\n".join(captions)`. When every caption is empty the
   // merged text is empty — buildChannelContent skips it correctly.
-  const captions = album.messages.map((m) => m.caption).filter((c) => c.length > 0)
+  const clean = (value: string) => redactInboundTelegramCredentials(value, deps.botToken ?? '')
+  const captions = album.messages.map((m) => clean(m.caption)).filter((c) => c.length > 0)
   const mergedText = captions.join('\n\n')
 
   // Concatenate all media descriptors in insertion order.
   const combinedDescriptors: string[] = []
   for (const m of album.messages) {
-    for (const d of m.descriptors) combinedDescriptors.push(d)
+    for (const d of m.descriptors) combinedDescriptors.push(clean(d))
   }
 
-  // First non-null reply wins. Albums rarely contain replies, but if the
-  // user replied with the first photo of the album we forward that context.
-  const reply = album.messages.find((m) => m.reply !== undefined)?.reply
+  const albumMessageId = album.messages.find((m) => m.messageId !== undefined)?.messageId
+  const items = album.messages.map(m => {
+    const metadata = m.telegramMetadata ?? {
+      attribution: 'unknown' as const,
+      message_id: m.messageId,
+      caption: clean(m.caption) || undefined,
+    }
+    const replyContext = m.reply && buildReplyContext(m.reply, deps.bot)
+    return replyContext ? { ...metadata, reply_context: replyContext } : metadata
+  })
+  const inbound = formatTelegramInbound(
+    { message_id: albumMessageId, media_group_id: clean(ids.mediaGroupId), items },
+    mergedText,
+  )
 
   // Router path: GROUP albums go to the per-chat session (merged caption
   // + every downloaded media path). Private-DM albums fall through to the
@@ -1138,22 +1158,15 @@ export async function sendAlbumNotification(
     for (const m of album.messages) {
       for (const p of m.mediaPaths) combinedMediaPaths.push(p)
     }
-    const replyContext = reply
-      ? buildChannelContent({ text: '', bot: deps.bot, reply })
-      : undefined
-    // First available message_id in the album — Telegram attaches the
-    // @mention to one fragment; any fragment's id anchors the quote-reply.
-    const albumMessageId = album.messages.find(
-      (m) => m.messageId !== undefined,
-    )?.messageId
     const inboundMsg: InboundMessage = {
-      text: mergedText,
+      text: inbound.text,
       chat_id: ids.chatId,
       user_id: ids.senderId,
-      user: ids.user,
+      user: inbound.untrusted ? '' : clean(ids.user),
       timestamp: new Date().toISOString(),
-      ...(replyContext !== undefined ? { reply_context: replyContext } : {}),
+      telegram_metadata: clean(inbound.metadata),
       ...(combinedMediaPaths.length > 0 ? { media_paths: combinedMediaPaths } : {}),
+      ...(combinedDescriptors.length > 0 ? { media_descriptors: combinedDescriptors } : {}),
       ...(albumMessageId !== undefined ? { message_id: String(albumMessageId) } : {}),
     }
     deps.log.info('album dispatched to router', {
@@ -1170,9 +1183,9 @@ export async function sendAlbumNotification(
   }
 
   const content = buildChannelContent({
-    text: mergedText,
+    text: inbound.text,
     bot: deps.bot,
-    ...(reply ? { reply } : {}),
+    telegramMetadata: inbound.metadata,
     ...(combinedDescriptors.length > 0 ? { mediaDescriptors: combinedDescriptors } : {}),
   })
 
@@ -1183,13 +1196,13 @@ export async function sendAlbumNotification(
     user_id: ids.senderId,
     ts: new Date().toISOString(),
     album_size: String(album.messages.length),
-    media_group_id: ids.mediaGroupId,
+    media_group_id: clean(ids.mediaGroupId),
   }
   if (firstMessageId !== undefined) {
     meta.message_id = String(firstMessageId)
   }
 
-  const event: ChannelEvent = { content, meta }
+  const event: ChannelEvent = { content: clean(content), meta }
   deps.log.info('album delivered', {
     kind: ids.kind,
     chat_id: ids.chatId,
@@ -1214,6 +1227,7 @@ export async function sendAlbumNotification(
 
 export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promise<void> {
   const text = ctx.message?.text ?? ''
+  const forwarded = ctx.message !== undefined && isTelegramForward(ctx.message)
 
   // fix/eyes-on-read (2026-05-28): the 👀 read receipt is NO LONGER set
   // here. Setting it at bot-receive time made 👀 mean "the bot saw the
@@ -1237,7 +1251,7 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // group/supergroup/channel we fall through to the normal channel forward
   // so the agent still sees the text — we never emit a verdict from a
   // non-DM context.
-  if (deps.permissionHooks && ctx.from?.id !== undefined && ctx.chat?.type === 'private') {
+  if (!forwarded && deps.permissionHooks && ctx.from?.id !== undefined && ctx.chat?.type === 'private') {
     const decision = parsePermissionTextReply(text)
     if (decision && isPermissionApprover(ctx.from.id, deps.config)) {
       if (deps.permissionHooks.isPending(decision.requestId)) {
@@ -1280,7 +1294,8 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   //     hijack surface; only an explicit reply to «Введи ответ» consumes
   //     the awaiting slot, freeform text falls through to channel forward)
   if (
-    deps.askUserQuestionUi
+    !forwarded
+    && deps.askUserQuestionUi
     && ctx.from?.id !== undefined
     && ctx.chat?.id !== undefined
   ) {
@@ -1298,7 +1313,7 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // through to the normal channel notification. Mirrors gateway.py:3037-3133
   // (_is_oob_command + _handle_oob_command running on the producer thread
   // before the consumer ever sees the update).
-  const parsed = parseOobCommand(text, deps.bot.username)
+  const parsed = forwarded ? undefined : parseOobCommand(text, deps.bot.username)
   if (parsed) {
     const chatType = ctx.chat?.type
     const chatId = ctx.chat?.id !== undefined ? String(ctx.chat.id) : undefined

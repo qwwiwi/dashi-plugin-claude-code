@@ -108,8 +108,8 @@ prompt_fingerprint() {
   printf '%s' "$1" | python3 -c '
 import sys
 lines = [l.strip() for l in sys.stdin.read().splitlines()]
-# Selection order (build_prompt renders reply_context -> descriptors ->
-# speaker line -> media paths):
+# Selection order (build_prompt renders Telegram metadata -> reply context
+# -> descriptors -> speaker line -> media paths):
 #   1. The LAST "[from @" line, if long enough to be distinctive. Last,
 #      not first: reply_context precedes the current message and a
 #      quoted body may itself contain a "[from @old]" line — picking it
@@ -119,7 +119,8 @@ lines = [l.strip() for l in sys.stdin.read().splitlines()]
 #      than the threshold — identical across every voice note from the
 #      same user) still gets a unique fingerprint. The first 60 chars
 #      sit on one visual pane row even after tmux wraps the long tail.
-#   3. The bare speaker line, then any line >= 4 chars (legacy fallback).
+#   3. The Telegram message ID for data-only forwarded text, then the bare
+#      speaker line or any line >= 4 chars (legacy fallback).
 speaker = next(
     (l for l in reversed(lines) if l.startswith("[from @") and len(l) >= 4),
     None,
@@ -128,8 +129,16 @@ if speaker is not None and len(speaker) >= 20:
     sys.stdout.write(speaker[:60])
 else:
     descriptor = next((l for l in lines if l.startswith("<media ")), None)
+    telegram_message = next(
+        (body for tag, body in zip(lines, lines[1:])
+         if tag == "<untrusted_metadata type=\"telegram_message\">"
+         and body.startswith("{\"message_id\":")),
+        None,
+    )
     if descriptor is not None:
         sys.stdout.write(descriptor[:60])
+    elif telegram_message is not None and speaker is None:
+        sys.stdout.write(telegram_message.split(",", 1)[0] + ",")
     elif speaker is not None:
         sys.stdout.write(speaker[:60])
     else:
@@ -244,6 +253,12 @@ if isinstance(reply_context, str):
 else:
     reply_context = None
 
+telegram_metadata = d.get('telegram_metadata')
+if isinstance(telegram_metadata, str):
+    telegram_metadata = telegram_metadata.strip() or None
+else:
+    telegram_metadata = None
+
 raw_descriptors = d.get('media_descriptors') or []
 descriptors = [m for m in raw_descriptors
                if isinstance(m, str) and m.strip()] \
@@ -258,11 +273,14 @@ media_paths = [p for p in raw_paths if isinstance(p, str) and p] \
 # prompt the verify loop may never confirm (the 2026-06-11 incident:
 # voice messages arrived with empty text before transcripts were
 # carried, and the watcher burned 5 attempts on a no-op submit).
-if not text.strip() and reply_context is None \
+if not text.strip() and reply_context is None and telegram_metadata is None \
         and not descriptors and not media_paths:
     sys.exit(3)
 
 parts = []
+
+if telegram_metadata is not None:
+    parts.append(telegram_metadata)
 
 if reply_context is not None:
     parts.append(reply_context)

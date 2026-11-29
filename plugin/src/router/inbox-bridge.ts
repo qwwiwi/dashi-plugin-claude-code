@@ -63,6 +63,7 @@ export type InboundMessage = {
   chat_id: string
   user_id: string
   user: string
+  telegram_metadata?: string
   reply_context?: string
   media_paths?: string[]
   // Rendered `<media ... />` descriptor tags (one physical line each —

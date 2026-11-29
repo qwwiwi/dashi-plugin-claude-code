@@ -218,6 +218,28 @@ function makeGroupVoiceCtx(): Context {
 }
 
 describe('multichat voice → media descriptors reach the per-chat session', () => {
+  test('group forward routes the caption inside Telegram metadata and carries its media descriptor', async () => {
+    const { router, calls } = makeRouterSpy()
+    const { deps, statePaths } = makeDeps(router)
+    try {
+      const ctx = makeGroupVoiceCtx()
+      Object.assign(ctx.message!, {
+        caption: 'Forwarded voice caption',
+        forward_origin: {
+          type: 'user', date: 1690000000, sender_user: { id: 123, is_bot: true, first_name: 'Origin' },
+        },
+      })
+      await handleInboundVoice(ctx, deps)
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject({ text: '', user: '', user_id: String(WARCHIEF_USER_ID) })
+      expect(calls[0]!.telegram_metadata).toContain('"caption":"Forwarded voice caption"')
+      expect(calls[0]!.telegram_metadata).toContain('"author_is_forwarding_user":false')
+      expect(calls[0]!.media_descriptors?.[0]).toContain('<media kind="voice"')
+    } finally {
+      rmSync(statePaths.root, { recursive: true, force: true })
+    }
+  })
+
   test('group voice dispatches InboundMessage with media_descriptors', async () => {
     const { router, calls } = makeRouterSpy()
     const { deps, statePaths } = makeDeps(router)
