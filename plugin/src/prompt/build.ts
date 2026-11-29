@@ -136,11 +136,7 @@ export function buildReplyContext(
   return human
 }
 
-// Wrap an arbitrary payload in a tagged metadata block. JSON inside is NOT
-// HTML-escaped — Claude reads the block as a string-tagged region (similar
-// to gateway.py's `[Replied message (untrusted metadata, for context only):]`
-// prefix), not as HTML to render. The tag itself uses XML-style attributes
-// so it's recognizable even when surrounded by free-form text.
+// JSON Unicode escapes preserve payload strings without exposing prompt-tag delimiters.
 export function renderUntrustedMetadata(
   kind: string,
   payload: Record<string, unknown>,
@@ -149,6 +145,7 @@ export function renderUntrustedMetadata(
     throw new Error(`renderUntrustedMetadata: invalid kind "${kind}"`)
   }
   const json = JSON.stringify(payload)
+    .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
   return `<untrusted_metadata type="${kind}">\n${json}\n</untrusted_metadata>`
 }
 
@@ -158,14 +155,15 @@ export interface PromptInput {
   bot: BotIdentity
   // grammY's ctx.message.reply_to_message, when present.
   reply?: TelegramReplyMessage
+  telegramMetadata?: string
   // Pre-rendered media descriptors from T8 (e.g. `<media type="photo" .../>`).
   // T7 just concatenates them above the text — T8 owns the rendering logic.
   mediaDescriptors?: string[]
 }
 
-// Compose the final channel content string. Order:
+// Compose the final channel content string. Telegram metadata comes first, then:
 //   1. media descriptors (joined by \n) — context about attachments
-//   2. primary text — what the user actually typed
+//   2. primary text, when directly authored
 //   3. <untrusted_metadata> reply block — quoted message, sender-classified
 //
 // No legacy "Replied message: ..." plain prefix. Gateway.py used a labeled
@@ -173,6 +171,8 @@ export interface PromptInput {
 // boundary between trusted user text and untrusted quoted text is explicit.
 export function buildChannelContent(input: PromptInput): string {
   const parts: string[] = []
+
+  if (input.telegramMetadata) parts.push(input.telegramMetadata)
 
   if (input.mediaDescriptors && input.mediaDescriptors.length > 0) {
     parts.push(input.mediaDescriptors.join('\n'))

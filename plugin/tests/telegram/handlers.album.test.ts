@@ -43,6 +43,7 @@ import {
   compositeAlbumKey,
   ensureAlbumsDir,
   persistFragment,
+  readFragments,
   recoverPendingAlbums,
   type PersistedAlbumMeta,
   type RecoveredAlbum,
@@ -1450,4 +1451,56 @@ describe('FIX-D M2 — recovery schedules fresh albums for delayed flush', () =>
 
     rmSync(statePaths.root, { recursive: true, force: true })
   })
+})
+
+test('forwarded media group delivers one block with each persisted fragment and caption entities', async () => {
+  const clock = makeClock()
+  const serverSpy = makeServerSpy()
+  const { deps, statePaths } = makeDeps({ albumBuffer: makeBuffer(40, clock), server: serverSpy.server })
+  const mediaGroupId = 'forwarded-group'
+  try {
+    for (const messageId of [1, 2]) {
+      const ctx = makeAlbumCtx({
+        chatId: 164795011, fromId: 164795011, messageId, mediaGroupId, fileId: `doc-${messageId}`,
+        ...(messageId === 2 ? { caption: 'Album caption' } : {}),
+      })
+      if (messageId === 2) {
+        Object.assign(ctx.message!, {
+          forward_origin: { type: 'hidden_user', date: 1690000000, sender_user_name: 'Private' },
+          caption_entities: [{ type: 'text_link', offset: 0, length: 5, url: 'https://example.test/album' }],
+          reply_to_message: {
+            message_id: 123, date: 1690000000, text: 'Earlier message',
+            from: { id: deps.bot.id, is_bot: true, first_name: 'Agent' },
+          },
+        })
+      }
+      await handleInboundDocument(ctx, deps)
+    }
+    const fragments = await readFragments<AlbumEntry>(
+      statePaths.root, compositeAlbumKey('164795011', mediaGroupId),
+    )
+    expect(fragments[1]?.telegramMetadata?.forward_origin).toMatchObject({ type: 'hidden_user' })
+    await clock.tick(50)
+    for (let i = 0; i < 5 && serverSpy.calls.length === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(serverSpy.calls).toHaveLength(1)
+    const { content } = serverSpy.calls[0]!.params as { content: string }
+    const matches = [...content.matchAll(/<untrusted_metadata type="telegram_message">\n([^\n]+)\n<\/untrusted_metadata>/g)]
+    expect(matches).toHaveLength(1)
+    expect(content.match(/<untrusted_metadata\b/g)).toHaveLength(1)
+    expect(JSON.parse(matches[0]![1]!)).toMatchObject({
+      author_is_forwarding_user: false, media_group_id: mediaGroupId,
+      items: [
+        { message_id: 1, date: 1700000000, media: ['document'] },
+        { message_id: 2, media: ['document'], caption: 'Album caption',
+          forward_origin: { type: 'hidden_user', visibility: 'скрыт' },
+          reply_context: { sender: 'agent_previous_message', body: 'Earlier message' },
+          caption_entities: [{ type: 'text_link', url: 'https://example.test/album' }] },
+      ],
+    })
+    expect(content.replace(matches[0]![0], '')).not.toContain('Album caption')
+  } finally {
+    rmSync(statePaths.root, { recursive: true, force: true })
+  }
 })

@@ -204,6 +204,25 @@ function makeGuestCtx(opts: {
 }
 
 describe('handleGuestMessage', () => {
+  test('guest forward keeps query routing and gives third-party text no speaker attribution', async () => {
+    const { deps, serverSpy } = makeDeps()
+    const text = 'Forwarded guest text'
+    const ctx = makeGuestCtx({ text, fromId: 164795011, guestQueryId: 'gq-forward' })
+    Object.assign(ctx.update.guest_message!, {
+      forward_origin: { type: 'hidden_user', date: 1690000000, sender_user_name: 'Private' },
+    })
+    await handleGuestMessage(ctx, deps)
+    expect(serverSpy.calls).toHaveLength(1)
+    const { content, meta } = serverSpy.calls[0]!.params
+    expect(meta?.guest_query_id).toBe('gq-forward')
+    const match = /<untrusted_metadata type="telegram_message">\n([^\n]+)\n<\/untrusted_metadata>/.exec(content)
+    expect(match).not.toBeNull()
+    expect(JSON.parse(match![1]!)).toMatchObject({
+      text, author_is_forwarding_user: false, forward_origin: { visibility: 'скрыт' },
+    })
+    expect(content.replace(match![0]!, '')).not.toContain(text)
+  })
+
   test('allowed caller → registry entry + MCP notification with guest meta', async () => {
     const { deps, serverSpy, registry } = makeDeps()
     const ctx = makeGuestCtx({
