@@ -251,3 +251,13 @@ describe('prompt_fingerprint — reply-context steal (Codex finding 1)', () => {
     expect(res.stdout.startsWith('<media kind="voice" file_id="abc"')).toBe(true)
   })
 })
+
+test('build_prompt delivers Telegram metadata without an owner speaker label on a forwarded turn', () => {
+  const telegramMetadata = '<untrusted_metadata type="telegram_message">\n{"message_id":42,"author_is_forwarding_user":false,"text":"third-party text"}\n</untrusted_metadata>'
+  const path = writeInboxJson('forwarded.json', { text: '', user: '', telegram_metadata: telegramMetadata })
+  const res = runHelpers(`build_prompt '${path}'`)
+  expect(res.code).toBe(0)
+  expect(res.stdout).toBe(telegramMetadata)
+  const fingerprint = runHelpers(`prompt_fingerprint "$(build_prompt '${path}')"`)
+  expect(fingerprint.stdout).toContain('"message_id":42')
+})
