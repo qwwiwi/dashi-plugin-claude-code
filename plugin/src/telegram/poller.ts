@@ -142,6 +142,8 @@ function pidAlive(pid: number): boolean {
 // exists (EEXIST). Any other error is rethrown — disk/perm issues must not
 // be silently treated as "lock acquired".
 function tryExclusiveCreate(path: string, pid: number): boolean {
+  // Read before the create so the empty-file window stays as short as before.
+  const bootId = currentBootId() ?? ''
   let fd: number
   try {
     fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
@@ -150,7 +152,9 @@ function tryExclusiveCreate(path: string, pid: number): boolean {
     throw err
   }
   try {
-    writeSync(fd, String(pid))
+    // Line 2 = boot id: a lock from a previous boot is stale whatever its pid
+    // now names. Readers parseInt the file, so line 1 stays the bare pid.
+    writeSync(fd, `${pid}\n${bootId}\n`)
   } finally {
     closeSync(fd)
   }
@@ -181,7 +185,55 @@ export interface AcquireHooks {
   readPidFile: (path: string) => number
   unlinkLock: (path: string) => void
   pidAlive: (pid: number) => boolean
+  // One read of bot.pid: pid and boot id from the same snapshot.
+  // Optional: absent = readPidFile only, no boot id (old behaviour).
+  readLock?: (path: string) => LockSnapshot
+  // True when bootId names an earlier boot: the pid in that lock may now
+  // belong to an unrelated process. Optional: absent = never stale.
+  isPreviousBoot?: (bootId: string) => boolean
+  // Current boot id ('' when unreadable). Our own pid is trusted only in a
+  // lock carrying exactly this id; otherwise the lock is rewritten so no
+  // later acquirer can read it as an earlier boot's. Optional: absent = HEAD.
+  bootId?: () => string
   selfPid: number
+}
+
+const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id'
+
+export function currentBootId(bootIdPath: string = BOOT_ID_PATH): string | undefined {
+  try {
+    const id = readFileSync(bootIdPath, 'utf8').trim()
+    return id === '' ? undefined : id
+  } catch {
+    return undefined
+  }
+}
+
+export interface LockSnapshot {
+  pid: number
+  bootId: string
+}
+
+export function readLock(path: string): LockSnapshot {
+  try {
+    const [pidLine, bootLine] = readFileSync(path, 'utf8').split('\n')
+    return { pid: Number.parseInt((pidLine ?? '').trim(), 10), bootId: (bootLine ?? '').trim() }
+  } catch {
+    return { pid: NaN, bootId: '' }
+  }
+}
+
+const BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+// After a reboot bot.pid can name a pid that now belongs to an unrelated
+// live process (06.12 and 09.12.2026), which made the lock look held and the
+// agent lost Telegram. Boot ids compare without any clock. A legacy lock
+// (pid only, written by older code), a partial or malformed boot id, or an
+// unreadable current boot id = not stale, so a live holder is never evicted.
+export function isPreviousBoot(bootId: string, bootIdPath: string = BOOT_ID_PATH): boolean {
+  if (!BOOT_ID_RE.test(bootId)) return false
+  const nowBootId = currentBootId(bootIdPath)
+  return nowBootId !== undefined && nowBootId !== bootId
 }
 
 const realHooks: AcquireHooks = {
@@ -206,6 +258,9 @@ const realHooks: AcquireHooks = {
     }
   },
   pidAlive,
+  readLock,
+  isPreviousBoot: (bootId: string) => isPreviousBoot(bootId),
+  bootId: () => currentBootId() ?? '',
   get selfPid(): number {
     return process.pid
   },
@@ -220,15 +275,22 @@ export function acquireWithHooks(statePaths: StatePaths, hooks: AcquireHooks): b
   if (hooks.tryExclusiveCreate(statePaths.pid, hooks.selfPid)) return true
 
   for (let attempt = 0; attempt < MAX_REPLACE_ATTEMPTS; attempt++) {
-    const existing = hooks.readPidFile(statePaths.pid)
+    const snapshot: LockSnapshot = hooks.readLock
+      ? hooks.readLock(statePaths.pid)
+      : { pid: hooks.readPidFile(statePaths.pid), bootId: '' }
+    const existing = snapshot.pid
+    const previousBoot = hooks.isPreviousBoot?.(snapshot.bootId) ?? false
 
     // Our own pid (re-acquire in the same process) → no-op success: we
-    // already hold the lock.
-    if (Number.isFinite(existing) && existing === hooks.selfPid) {
+    // already hold the lock. A lock from an earlier boot (or one whose boot
+    // id we cannot confirm) carries our pid by reuse only: replace it.
+    const ownLockCurrent = hooks.bootId ? snapshot.bootId === hooks.bootId() : !previousBoot
+    if (Number.isFinite(existing) && existing === hooks.selfPid && ownLockCurrent) {
       return true
     }
-    // Live foreign pid → refuse.
-    if (Number.isFinite(existing) && hooks.pidAlive(existing)) {
+    // Live foreign pid → refuse, unless the lock predates this boot (then
+    // the pid was reused by an unrelated process).
+    if (Number.isFinite(existing) && existing !== hooks.selfPid && hooks.pidAlive(existing) && !previousBoot) {
       return false
     }
 
