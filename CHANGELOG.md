@@ -16,6 +16,22 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Added
+- Doctor: process-level channel checks (`channel-single-claude`,
+  `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
+  `channel-mcp-log`) for a channel session that looks alive but loses inbound:
+  more than one `claude` on the channel tmux socket (duplicate session, pids and
+  start times listed), a `claude` started without
+  `--dangerously-load-development-channels` / `--channels` naming the channel
+  server (for example after `/restart`), no `bun … server.ts` child of claude
+  (dead plugin), the webhook port not owned by that child, and an
+  "Executable not found in $PATH" error in the newest MCP log (`bun` missing from
+  the PATH of the window that relaunched claude). Process, tmux and lsof
+  inspection is injected, so the checks are unit-tested on fixtures; macOS and
+  Linux use the same `ps -axo pid=,ppid=,lstart=,args=` layout. Failure modes
+  11–13 and lesson 13 document the incidents: never `/restart` inside a channel
+  session, relaunch only with the launcher's exact command from a window whose
+  PATH includes `~/.bun/bin`, then verify banner, plugin child, port and one test
+  inbound message, and run the doctor after any restart or duplicate cleanup.
 - `scripts/confirm-startup-screen.sh`: content-aware confirm of the Claude Code
   "Loading development channels" startup screen. It presses Enter only while that
   warning shows with option 1 under the cursor (at most two presses, verified

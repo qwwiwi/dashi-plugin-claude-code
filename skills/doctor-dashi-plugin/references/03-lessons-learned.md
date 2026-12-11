@@ -135,6 +135,27 @@ telegram-chip skill's HTTP API; Bot API (`api.telegram.org/bot...`) is unaffecte
   Fixed with balance-aware tag stashing and `format="auto"` in the group outbox
   hook. Grep the log for `telegram html downgrade`.
 
+## 13. Never `/restart` inside a channel session; relaunch only with the launcher command
+
+- **Symptom**: after a restart the bot gets no inbound (outbound may still
+  work); or two Claude Code processes sit on one channel tmux socket; or a hand
+  relaunch starts no plugin at all.
+- **Cause**: `/restart` relaunches Claude Code without
+  `--dangerously-load-development-channels server:<name>`, so channel
+  notifications are never injected while the plugin still looks alive. A hand
+  relaunch next to a live session creates a duplicate whose plugin may be dead.
+  A fresh tmux window may lack `~/.bun/bin` in PATH, so `bun` is not found.
+- **Detect**: doctor `channel-single-claude`, `channel-dev-channels`,
+  `channel-plugin-process`, `channel-webhook-owner`, `channel-mcp-log`.
+- **Avoid**:
+  1. Never type `/restart` inside a channel session.
+  2. Relaunch only with the launcher's exact command, in a fresh window whose
+     PATH includes `~/.bun/bin`, and confirm the dev-channels warning.
+  3. Verify all four: the "Channels (experimental)" banner is shown, a
+     `bun … server.ts` child of claude exists, the webhook port is listening,
+     and one test inbound message reaches the agent.
+  4. After closing a duplicate, or after any restart, run the doctor.
+
 ## Cross-cutting rules for the migrating agent
 
 1. MCP/settings edits are **deploy-class** — breakage is latent, surfaces on the

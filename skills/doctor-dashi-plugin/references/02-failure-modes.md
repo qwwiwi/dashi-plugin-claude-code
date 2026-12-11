@@ -1,4 +1,4 @@
-# Failure modes (Problems 1–10)
+# Failure modes (Problems 1–13)
 
 Every known way a migrated bot misbehaves: symptom → root cause → fix. Diagnose
 **by architecture, not by symptom**: service status → tmux capture → identity →
@@ -122,6 +122,55 @@ Even with broad sudo-allow, keep a baseline deny (deny beats allow):
 `Bash(curl * | bash)`, `Bash(git push --force:*)`, `Bash(git reset --hard:*)`.
 Smoke the permissions after install: destructive commands must be blocked,
 `sudo systemctl restart X` may ask/allow.
+
+## Problem 11 — two claude processes on one channel tmux socket (duplicate session)
+
+- **Symptom**: the bot is silent for days; nobody notices because the tmux
+  session and the pane look alive.
+- **Cause**: a second Claude Code process was started on the same tmux socket
+  (a manual relaunch next to a session that was never closed). The survivor had
+  no `bun ./src/server.ts` child: its channel plugin MCP server was dead, so no
+  inbound reached it.
+- **Check**: doctor `channel-single-claude` (FAIL lists every pid with its start
+  time) and `channel-plugin-process`. By hand: `tmux -L <socket> list-panes -a
+  -F '#{pane_pid}'`, then `ps -axo pid=,ppid=,lstart=,args=` and look for more
+  than one `claude` under those panes.
+- **Fix**: from outside the channel close the extra session (keep the one the
+  launcher started), then run the doctor again. Do not stop at "one claude
+  left": the survivor may be the one without a plugin (Problem 13).
+
+## Problem 12 — `/restart` inside the channel session: plugin runs, inbound lost
+
+- **Symptom**: replies, HUD and the webhook port work, but messages sent to the
+  bot never reach the agent. The "Channels (experimental) … inject directly"
+  banner is missing in the pane.
+- **Cause**: the operator typed `/restart` inside the channel session.
+  `/restart` relaunches Claude Code WITHOUT
+  `--dangerously-load-development-channels server:<name>`. The plugin bun
+  process still starts, so outbound works, but channel notifications are never
+  injected.
+- **Check**: doctor `channel-dev-channels` (FAIL "inbound disabled"): the claude
+  argv must carry `--dangerously-load-development-channels` (or `--channels`)
+  naming the channel server. By hand: `ps -o args= -p <claude pid>`.
+- **Fix**: relaunch from outside with the launcher's exact command (see
+  [lesson 13](03-lessons-learned.md#13-never-restart-inside-a-channel-session-relaunch-only-with-the-launcher-command)).
+  Never `/restart` in a channel session.
+
+## Problem 13 — manual relaunch from a fresh tmux window: `bun` not in PATH
+
+- **Symptom**: after a hand relaunch there is no plugin at all: no `bun` child,
+  no webhook port, no inbound and no replies through the plugin.
+- **Cause**: the new tmux window's PATH lacked `~/.bun/bin`, so the `.mcp.json`
+  command `bun` could not be started. The MCP log says
+  `Executable not found in $PATH: "bun"`.
+- **Check**: doctor `channel-mcp-log` (reads the newest MCP log of the channel
+  server of THIS project that is newer than the running claude; a log of another
+  project or an older session is SKIP, not evidence; in Claude Code's cache dir: `~/.cache/claude-cli-nodejs` on Linux,
+  `~/Library/Caches/claude-cli-nodejs` on macOS, folder `mcp-logs-<server>`) and
+  `channel-plugin-process`; `channel-webhook-owner` confirms the webhook port is
+  held by that plugin process.
+- **Fix**: relaunch from a window whose PATH includes `~/.bun/bin` (check with
+  `command -v bun` in that window first), using the launcher's exact command.
 
 ## When nothing helps
 
