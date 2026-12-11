@@ -1592,16 +1592,26 @@ export function parseLsofPids(text: string): number[] {
   return pids
 }
 
-/** The `.mcp.json` server name that launches the channel plugin (`… server.ts`), or null. */
-export function channelServerName(mcp: unknown): string | null {
+function channelServer(mcp: unknown): { name: string; script: string } | null {
   const servers = (mcp as McpShape | null)?.mcpServers
   if (!objectRecord(servers)) return null
   for (const [name, def] of Object.entries(servers)) {
     if (!objectRecord(def)) continue
     const parts = [def.command, ...(Array.isArray(def.args) ? def.args : [])]
-    if (parts.some((p) => typeof p === 'string' && /server\.ts$/.test(p))) return name
+    const script = parts.find((p): p is string => typeof p === 'string' && /server\.ts$/.test(p))
+    if (script) return { name, script }
   }
   return null
+}
+
+/** The `.mcp.json` server name that launches the channel plugin (`… server.ts`), or null. */
+export function channelServerName(mcp: unknown): string | null {
+  return channelServer(mcp)?.name ?? null
+}
+
+/** The plugin script (`… server.ts`) the channel server runs per `.mcp.json`, or null. */
+export function channelServerScript(mcp: unknown): string | null {
+  return channelServer(mcp)?.script ?? null
 }
 
 function argv(args: string): string[] {
@@ -1618,9 +1628,43 @@ function isClaudeProc(args: string): boolean {
   return (baseName(t[0]) === 'node' || baseName(t[0]) === 'bun') && baseName(t[1]) === 'claude'
 }
 
-function isBunServerProc(args: string): boolean {
+/** A headless claude (`-p` / `--print`) is a helper, never a channel session. Options end at `--`. */
+function isHeadlessClaude(args: string): boolean {
+  for (const tok of argv(args).slice(1)) {
+    if (tok === '--') return false
+    if (tok === '-p' || tok === '--print' || tok.startsWith('--print=')) return true
+  }
+  return false
+}
+
+const BUN_VALUE_OPTIONS = new Set(['--cwd', '--config', '-c', '--env-file', '--preload', '-r', '--tsconfig-override', '--port'])
+
+/** Entry point of a `bun` command line: first non-option argument, after an optional `run` subcommand. */
+function bunEntryPoint(args: string): string | null {
   const t = argv(args)
-  return baseName(t[0]) === 'bun' && t.slice(1).some((a) => /server\.ts$/.test(a))
+  if (baseName(t[0]) !== 'bun') return null
+  const skipOptions = (from: number): number => {
+    let i = from
+    while ((t[i] ?? '').startsWith('-') && t[i] !== '--') i += BUN_VALUE_OPTIONS.has(t[i] ?? '') ? 2 : 1
+    return t[i] === '--' ? i + 1 : i
+  }
+  let i = skipOptions(1)
+  if (t[i] === 'run') i = skipOptions(i + 1)
+  return t[i] ?? null
+}
+
+function normalizeScript(path: string): string {
+  return path.replace(/^\$\{[^}]*\}\//, '').replace(/^(\.\/)+/, '')
+}
+
+/** True when the bun entry point is the plugin script (`.mcp.json` path, or any `server.ts` when it is unknown). */
+function isPluginBunProc(args: string, serverScript: string | null): boolean {
+  const entry = bunEntryPoint(args)
+  if (entry === null) return false
+  if (serverScript === null) return /server\.ts$/.test(entry)
+  const a = normalizeScript(entry)
+  const b = normalizeScript(serverScript)
+  return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`)
 }
 
 const DEV_CHANNEL_FLAGS = ['--dangerously-load-development-channels', '--channels']
@@ -1630,10 +1674,13 @@ export function hasDevChannelsFlag(args: string, serverName: string | null): boo
   const t = argv(args)
   for (let i = 0; i < t.length; i++) {
     const tok = t[i] ?? ''
+    if (tok === '--') break // everything after `--` is a prompt, not an option
     const flag = DEV_CHANNEL_FLAGS.find((f) => tok === f || tok.startsWith(`${f}=`))
     if (!flag) continue
-    const values: string[] = tok.startsWith(`${flag}=`) ? [tok.slice(flag.length + 1)] : []
-    for (let j = i + 1; j < t.length && !(t[j] ?? '').startsWith('--'); j++) values.push(t[j] ?? '')
+    // `--flag=value` carries exactly its attached value; `--flag a b` takes values up to the next option.
+    const values: string[] = []
+    if (tok.startsWith(`${flag}=`)) values.push(tok.slice(flag.length + 1))
+    else for (let j = i + 1; j < t.length && !(t[j] ?? '').startsWith('-'); j++) values.push(t[j] ?? '')
     if (values.some((v) => (serverName ? v === `server:${serverName}` : v.startsWith('server:')))) return true
   }
   return false
@@ -1646,6 +1693,8 @@ export interface ChannelProcessInput {
   procs: ProcInfo[] | null
   /** Channel server name from .mcp.json, when known. */
   serverName: string | null
+  /** Plugin script from .mcp.json (e.g. `./src/server.ts`); null/absent = unknown, any `server.ts` entry matches. */
+  serverScript?: string | null
   webhookPort: string | null
   /** Pids listening on webhookPort; null = no listener probe available. */
   listenerPids: number[] | null
@@ -1662,17 +1711,7 @@ function describeProcs(ps: ProcInfo[]): string {
   return ps.map((p) => `pid ${p.pid} (started ${p.started})`).join(', ')
 }
 
-export function checkChannelProcesses(input: ChannelProcessInput): Check[] {
-  const { panePids, procs, serverName, webhookPort, listenerPids } = input
-  const skipAll = (detail: string): Check[] => [
-    { id: 'channel-single-claude', title: PROC_TITLES.single, status: 'skip', detail },
-    { id: 'channel-dev-channels', title: PROC_TITLES.flag, status: 'skip', detail },
-    { id: 'channel-plugin-process', title: PROC_TITLES.plugin, status: 'skip', detail },
-    { id: 'channel-webhook-owner', title: PROC_TITLES.owner, status: 'skip', detail },
-  ]
-  if (panePids === null) return skipAll('tmux panes on the channel socket could not be listed')
-  if (procs === null) return skipAll('process table (ps) could not be read')
-
+function procGraph(procs: ProcInfo[]): { byPid: Map<number, ProcInfo>; descendants: (root: number) => ProcInfo[]; nearestClaude: (p: ProcInfo) => ProcInfo | null } {
   const children = new Map<number, ProcInfo[]>()
   const byPid = new Map<number, ProcInfo>()
   for (const p of procs) {
@@ -1693,25 +1732,53 @@ export function checkChannelProcesses(input: ChannelProcessInput): Check[] {
     }
     return out
   }
-  const hasClaudeAncestor = (p: ProcInfo): boolean => {
+  // Closest claude (headless or not) above `p`: the process that owns it as a child.
+  const nearestClaude = (p: ProcInfo): ProcInfo | null => {
     const seen = new Set<number>([p.pid])
     let cur = byPid.get(p.ppid)
     while (cur && !seen.has(cur.pid)) {
-      if (isClaudeProc(cur.args)) return true
+      if (isClaudeProc(cur.args)) return cur
       seen.add(cur.pid)
       cur = byPid.get(cur.ppid)
     }
-    return false
+    return null
   }
+  return { byPid, descendants, nearestClaude }
+}
 
-  // The panes' own shells are roots; a claude -p spawned BY a session is not a second session.
+/**
+ * Interactive claude processes under the tmux panes. Headless helpers
+ * (`claude -p` / `--print`) are excluded explicitly; a nested interactive
+ * claude is a session of its own and counts.
+ */
+export function findChannelClaudes(panePids: number[], procs: ProcInfo[]): ProcInfo[] {
+  const { byPid, descendants } = procGraph(procs)
   const found = new Map<number, ProcInfo>()
   for (const pane of panePids) {
     for (const p of [byPid.get(pane), ...descendants(pane)]) {
-      if (p && isClaudeProc(p.args) && !hasClaudeAncestor(p)) found.set(p.pid, p)
+      if (p && isClaudeProc(p.args) && !isHeadlessClaude(p.args)) found.set(p.pid, p)
     }
   }
-  const claudes = [...found.values()].sort((a, b) => a.pid - b.pid)
+  return [...found.values()].sort((a, b) => a.pid - b.pid)
+}
+
+export const CHANNEL_PROCESS_CHECK_IDS = ['channel-single-claude', 'channel-dev-channels', 'channel-plugin-process', 'channel-webhook-owner'] as const
+
+/** SKIP for every process check: the probe tool (tmux/ps) is unavailable, which is not evidence of a broken channel. */
+export function skipChannelProcessChecks(detail: string): Check[] {
+  const titles = [PROC_TITLES.single, PROC_TITLES.flag, PROC_TITLES.plugin, PROC_TITLES.owner]
+  return CHANNEL_PROCESS_CHECK_IDS.map((id, i) => ({ id, title: titles[i] ?? id, status: 'skip' as const, detail }))
+}
+
+export function checkChannelProcesses(input: ChannelProcessInput): Check[] {
+  const { panePids, procs, serverName, webhookPort, listenerPids } = input
+  const serverScript = input.serverScript ?? null
+  const skipAll = skipChannelProcessChecks
+  if (panePids === null) return skipAll('tmux panes on the channel socket could not be listed')
+  if (procs === null) return skipAll('process table (ps) could not be read')
+
+  const { descendants, nearestClaude } = procGraph(procs)
+  const claudes = findChannelClaudes(panePids, procs)
 
   if (claudes.length === 0) {
     return [
@@ -1735,7 +1802,8 @@ export function checkChannelProcesses(input: ChannelProcessInput): Check[] {
       : { id: 'channel-dev-channels', title: PROC_TITLES.flag, status: 'pass', detail: `dev-channels flag names ${wanted}` },
   )
 
-  const bunByClaude = claudes.map((c) => ({ claude: c, bun: descendants(c.pid).filter((d) => isBunServerProc(d.args)) }))
+  // A bun child counts for its NEAREST claude only: a nested or headless claude owns its own children.
+  const bunByClaude = claudes.map((c) => ({ claude: c, bun: descendants(c.pid).filter((d) => isPluginBunProc(d.args, serverScript) && nearestClaude(d)?.pid === c.pid) }))
   const dead = bunByClaude.filter((x) => x.bun.length === 0)
   checks.push(
     dead.length > 0
@@ -1767,40 +1835,36 @@ export function mcpLogRoots(os: OS, home: string): string[] {
 }
 
 /**
- * Newest MCP log file of the channel server. Claude Code names the project
- * directory after the session cwd with non-alphanumerics turned into `-`; when
- * that directory has logs they win, otherwise the newest log anywhere.
+ * Newest MCP log file of the channel server FOR THE RUNNING SESSION. Claude
+ * Code names the project directory after the session cwd with non-alphanumerics
+ * turned into `-`; only that directory counts (a log of another project says
+ * nothing about this session), and only a file modified at or after the claude
+ * process start (an older one is a previous session's evidence). Null when
+ * either anchor is unknown or nothing qualifies.
  */
-export function findLatestMcpLog(roots: string[], serverName: string, cwd: string | null): string | null {
-  const newest = (files: { path: string; mtime: number }[]): string | null =>
-    files.sort((a, b) => b.mtime - a.mtime)[0]?.path ?? null
-  const all: { path: string; mtime: number; project: string }[] = []
+export function findLatestMcpLog(roots: string[], serverName: string, cwd: string | null, notBeforeMs: number | null): string | null {
+  if (cwd === null || notBeforeMs === null) return null
+  const mine = cwd.replace(/[^A-Za-z0-9]/g, '-')
+  const fresh: { path: string; mtime: number }[] = []
   for (const root of roots) {
-    let projects: string[] = []
+    const dir = join(root, mine, `mcp-logs-${serverName}`)
     try {
-      projects = readdirSync(root)
-    } catch {
-      continue
-    }
-    for (const project of projects) {
-      const dir = join(root, project, `mcp-logs-${serverName}`)
-      try {
-        for (const f of readdirSync(dir)) all.push({ path: join(dir, f), mtime: statSync(join(dir, f)).mtimeMs, project })
-      } catch {
-        /* no logs for this project */
+      for (const f of readdirSync(dir)) {
+        const mtime = statSync(join(dir, f)).mtimeMs
+        if (mtime >= notBeforeMs) fresh.push({ path: join(dir, f), mtime })
       }
+    } catch {
+      /* no logs for this project in this root */
     }
   }
-  const mine = cwd ? cwd.replace(/[^A-Za-z0-9]/g, '-') : null
-  const preferred = mine ? all.filter((f) => f.project === mine) : []
-  return newest(preferred.length > 0 ? preferred : all)
+  return fresh.sort((a, b) => b.mtime - a.mtime)[0]?.path ?? null
 }
 
 /** The plugin never started when its launcher (`bun`) is not on the PATH of the window that started claude. */
 export function checkMcpLog(logText: string | null, serverName: string | null): Check {
   const id = 'channel-mcp-log'
   const title = 'Latest MCP log of the channel server has no missing-executable error'
-  if (logText === null) return { id, title, status: 'skip', detail: `no MCP log found${serverName ? ` for ${serverName}` : ''} (Claude Code cache dir)` }
+  if (logText === null) return { id, title, status: 'skip', detail: `no MCP log of this project newer than the running claude${serverName ? ` for ${serverName}` : ''} (Claude Code cache dir; a log of another project or an earlier session is not evidence)` }
   if (/Executable not found in \$PATH/.test(logText)) {
     const exe = logText.match(/Executable not found in \$PATH: \\?"([^"\\]+)/)?.[1]
     return {
@@ -2901,7 +2965,9 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
     let cap = probe('tmux', ['capture-pane', '-t', opts.tmuxSession, '-p', '-S', '-200'])
     // Socket that answered ('' = default socket, null = none): the process checks below inspect the same one.
     let liveSocket: string | null = cap.code === 0 ? '' : null
-    if (cap.code !== 0) {
+    // code -1 = tmux could not run at all (not installed, not permitted, timed out): unknown, not «session dead».
+    const tmuxUnavailable = cap.code === -1
+    if (cap.code !== 0 && !tmuxUnavailable) {
       // Prefer the REAL socket parsed from the matched unit (socket name and
       // session name can differ — `-L channel-arthas … -s main` gave a false
       // "session not found" when we only retried the convention socket).
@@ -2916,7 +2982,9 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
       }
     }
     const text = `${cap.stdout}\n${cap.stderr}`
-    if (cap.code !== 0 || detectCrashLoop(text)) {
+    if (tmuxUnavailable) {
+      checks.push({ id: 'live-session', title: `Channel session ${opts.tmuxSession} alive`, status: 'skip', detail: 'tmux is not available to the doctor (not installed, not on PATH, or not permitted) — the session cannot be inspected' })
+    } else if (cap.code !== 0 || detectCrashLoop(text)) {
       checks.push({ id: 'live-session', title: `Channel session ${opts.tmuxSession} alive`, status: 'fail', detail: detectCrashLoop(text) ? 'tmux server gone — crash loop (claude exits, supervisor relaunches)' : 'tmux session not found', fix: 'stop the service, run claude by hand with a TTY to read the real error, fix it, then start' })
     } else if (detectAuthExpired(cap.stdout)) {
       checks.push({ id: 'auth', title: 'Claude Code authenticated', status: 'fail', detail: 'session shows a /login or 401 prompt', fix: 'attach the tmux session and run /login under Anthropic Max' })
@@ -2929,7 +2997,13 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
     }
 
     // Process-level checks: duplicate claude, missing dev-channels flag, dead plugin, port owner, MCP log.
-    if (liveSocket !== null) {
+    const channelMcp = mcpPath ? parseJsonSafe(readFileSafe(mcpPath)) : null
+    const serverName = channelServerName(channelMcp)
+    if (tmuxUnavailable) {
+      // An unavailable probe tool is SKIP everywhere: unknown is not «broken».
+      checks.push(...skipChannelProcessChecks('tmux is not available to the doctor — the channel processes cannot be located'))
+      checks.push(checkMcpLog(null, serverName))
+    } else if (liveSocket !== null) {
       const sockArgs = liveSocket === '' ? [] : ['-L', liveSocket]
       const panes = probe('tmux', [...sockArgs, 'list-panes', '-a', '-F', '#{pane_pid}'])
       const panePids = panes.code === 0 ? panes.stdout.split('\n').filter((l) => /^\d+$/.test(l.trim())).map((l) => Number(l.trim())) : null
@@ -2940,11 +3014,15 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
         const owners = probeLsof(opts.os, ['-nP', `-iTCP:${webhookPort}`, '-sTCP:LISTEN', '-Fp'])
         const pids = parseLsofPids(owners.stdout)
         // lsof prints nothing for other users' processes: use the plain listener list before claiming "nobody listens".
-        listenerPids = pids.length > 0 ? pids : parsedListeners?.some((l) => l.port === webhookPort) === false ? [] : null
+        // A missing lsof (code -1) cannot name an owner at all: SKIP, whatever the listener list says.
+        if (owners.code === -1) listenerPids = null
+        else listenerPids = pids.length > 0 ? pids : parsedListeners?.some((l) => l.port === webhookPort) === false ? [] : null
       }
-      const serverName = channelServerName(mcpPath ? parseJsonSafe(readFileSafe(mcpPath)) : null)
-      checks.push(...checkChannelProcesses({ panePids, procs, serverName, webhookPort, listenerPids }))
-      const logFile = serverName ? findLatestMcpLog(mcpLogRoots(opts.os, homedir()), serverName, workspaceDir ?? opts.pluginDir) : null
+      checks.push(...checkChannelProcesses({ panePids, procs, serverName, serverScript: channelServerScript(channelMcp), webhookPort, listenerPids }))
+      // The MCP log counts only when it is this project's and newer than the running claude.
+      const startTimes = panePids && procs ? findChannelClaudes(panePids, procs).map((c) => new Date(c.started).getTime()).filter((n) => Number.isFinite(n)) : []
+      const notBefore = startTimes.length > 0 ? Math.min(...startTimes) : null
+      const logFile = serverName ? findLatestMcpLog(mcpLogRoots(opts.os, homedir()), serverName, workspaceDir ?? opts.pluginDir, notBefore) : null
       checks.push(checkMcpLog(logFile ? readFileSafe(logFile) : null, serverName))
     }
   }

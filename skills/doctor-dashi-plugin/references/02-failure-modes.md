@@ -164,7 +164,8 @@ Smoke the permissions after install: destructive commands must be blocked,
   command `bun` could not be started. The MCP log says
   `Executable not found in $PATH: "bun"`.
 - **Check**: doctor `channel-mcp-log` (reads the newest MCP log of the channel
-  server in Claude Code's cache dir: `~/.cache/claude-cli-nodejs` on Linux,
+  server of THIS project that is newer than the running claude; a log of another
+  project or an older session is SKIP, not evidence; in Claude Code's cache dir: `~/.cache/claude-cli-nodejs` on Linux,
   `~/Library/Caches/claude-cli-nodejs` on macOS, folder `mcp-logs-<server>`) and
   `channel-plugin-process`; `channel-webhook-owner` confirms the webhook port is
   held by that plugin process.

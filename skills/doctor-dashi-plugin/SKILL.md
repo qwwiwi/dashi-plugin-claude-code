@@ -227,7 +227,7 @@ unused, not healthy.
 | `channel-single-claude` | Exactly one `claude` must run on the channel tmux socket. More than one is a duplicate session: have the operator close the extra one from outside the channel (the FAIL lists pids and start times), then re-run. Zero means the session is dead. |
 | `channel-dev-channels` | FAIL means inbound is disabled: the session runs without `--dangerously-load-development-channels server:<name>` (typically after `/restart`). Relaunch with the launcher's exact command, never `/restart`. |
 | `channel-plugin-process`, `channel-webhook-owner` | The `bun … server.ts` child of claude must exist and own the webhook port. If not, the plugin is dead or a foreign process holds the port: read `channel-mcp-log`, then relaunch with the launcher command. |
-| `channel-mcp-log` | "Executable not found in $PATH" means the launching window lacked `~/.bun/bin`. Relaunch from a window whose PATH includes it. SKIP when no MCP log or server name is found. |
+| `channel-mcp-log` | "Executable not found in $PATH" means the launching window lacked `~/.bun/bin`. Relaunch from a window whose PATH includes it. SKIP when the server name is unknown, or no log of this project is newer than the running claude (another project's or an older session's log is not evidence). A missing `tmux`, `ps` or `lsof` is SKIP too, never FAIL. |
 | `live-session`, `auth`, `welcome-hang` | Have the operator inspect the real tmux pane, authenticate or clear first-run prompts; repair launch errors from an external terminal. A visible marker or reaction alone does not prove replies. |
 
 ## Update
