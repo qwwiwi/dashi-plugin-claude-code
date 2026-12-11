@@ -28,6 +28,17 @@ Explain the result in plain language: what is installed, what is newer or
 unknown, and the next operator action. Exit `0` means no FAIL; WARN and missing
 coverage can remain. It does not prove that Telegram delivery works.
 
+## When to run the doctor
+
+Run it after **any** channel restart or relaunch, and after closing a duplicate
+session. A restarted session can look alive (tmux pane, webhook port, replies)
+while inbound is silently lost: two `claude` processes on one tmux socket, a
+session relaunched without `--dangerously-load-development-channels`, or a
+plugin that never started because `bun` was not on PATH. The `channel-*` checks
+(see [failure modes 11–13](references/02-failure-modes.md)) catch these. Never
+use `/restart` inside a channel session; relaunch only with the launcher's exact
+command ([lesson 13](references/03-lessons-learned.md#13-never-restart-inside-a-channel-session-relaunch-only-with-the-launcher-command)).
+
 ## Run from any directory
 
 Locate **this SKILL.md** first. Set `doctor_skill_dir` to its absolute parent
@@ -213,6 +224,10 @@ unused, not healthy.
 | `fleet-env-readable`, `fleet-env-keys`, `fleet-webhook-enabled`, `fleet-hook-ports`, `fleet-gate` | Resolve each named agent's env/config/hooks independently; confirm its own enabled webhook and any opt-in gate wiring, not another agent's files. |
 | `fleet-ports-unique`, `fleet-tokens-unique`, `fleet-sockets`, `fleet-size`, `fleet-state-dirs-unique`, `fleet-workspaces-unique` | Have the operator verify discovery and give each agent its own port, bot token, tmux socket, state directory and workspace. Do not print token values. |
 | `telegram-queue` | With existing 409 evidence, identify the competing consumer and let the operator coordinate stop/start. Do not issue getUpdates yourself. An empty saved queue does not prove delivery. |
+| `channel-single-claude` | Exactly one `claude` must run on the channel tmux socket. More than one is a duplicate session: have the operator close the extra one from outside the channel (the FAIL lists pids and start times), then re-run. Zero means the session is dead. |
+| `channel-dev-channels` | FAIL means inbound is disabled: the session runs without `--dangerously-load-development-channels server:<name>` (typically after `/restart`). Relaunch with the launcher's exact command, never `/restart`. |
+| `channel-plugin-process`, `channel-webhook-owner` | The `bun … server.ts` child of claude must exist and own the webhook port. If not, the plugin is dead or a foreign process holds the port: read `channel-mcp-log`, then relaunch with the launcher command. |
+| `channel-mcp-log` | "Executable not found in $PATH" means the launching window lacked `~/.bun/bin`. Relaunch from a window whose PATH includes it. SKIP when no MCP log or server name is found. |
 | `live-session`, `auth`, `welcome-hang` | Have the operator inspect the real tmux pane, authenticate or clear first-run prompts; repair launch errors from an external terminal. A visible marker or reaction alone does not prove replies. |
 
 ## Update

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import * as doctor from './doctor.ts'
 import { dirname, join, resolve } from 'path'
-import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync } from 'fs'
+import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync, utimesSync } from 'fs'
 import { tmpdir } from 'os'
 import { spawnSync } from 'child_process'
 import { applyPatch } from '../../../plugin/scripts/patch-claude-settings.ts'
@@ -2012,4 +2012,182 @@ describe('explicit shell env-loader provenance', () => {
       } finally { rmSync(fixture, { recursive: true, force: true }) }
     })
   }
+})
+
+// ---------------------------------------------------------------------------
+// Channel process checks: duplicate claude, dead plugin, session relaunched
+// without the dev-channels flag, bun missing from PATH. Process/tmux/lsof
+// inspection is injected, so every case below runs on fixtures.
+// ---------------------------------------------------------------------------
+describe('channel process inspection (fixtures)', () => {
+  const FLAG = '--dangerously-load-development-channels server:dashi-channel'
+  const proc = (pid: number, ppid: number, args: string, started = 'Tue Dec  9 10:00:01 2026'): doctor.ProcInfo => ({ pid, ppid, started, args })
+  const healthy = (): doctor.ProcInfo[] => [
+    proc(100, 1, 'tmux: server'),
+    proc(101, 100, '-bash'),
+    proc(102, 101, `claude --permission-mode bypassPermissions ${FLAG}`),
+    proc(103, 102, 'bun ./src/server.ts'),
+  ]
+  const run = (procs: doctor.ProcInfo[] | null, over: Partial<{ panePids: number[] | null; serverName: string | null; webhookPort: string | null; listenerPids: number[] | null }> = {}): doctor.Check[] =>
+    doctor.checkChannelProcesses({ panePids: [101], procs, serverName: 'dashi-channel', webhookPort: '8788', listenerPids: [103], ...over })
+  const byId = (checks: doctor.Check[], id: string): doctor.Check => {
+    const c = checks.find((x) => x.id === id)
+    if (!c) throw new Error(`no check ${id}`)
+    return c
+  }
+
+  test('parsePsOutput reads pid, ppid, start time and args (procps and macOS layouts)', () => {
+    const text = [
+      '  102   101 Tue Dec  9 10:00:01 2026 claude --permission-mode bypassPermissions',
+      '    7     1 Thu Dec 11 17:35:13 2026 bun ./src/server.ts',
+      'garbage line',
+    ].join('\n')
+    expect(doctor.parsePsOutput(text)).toEqual([
+      { pid: 102, ppid: 101, started: 'Tue Dec  9 10:00:01 2026', args: 'claude --permission-mode bypassPermissions' },
+      { pid: 7, ppid: 1, started: 'Thu Dec 11 17:35:13 2026', args: 'bun ./src/server.ts' },
+    ])
+  })
+
+  test('parseLsofPids reads the -Fp field lines', () => {
+    expect(doctor.parseLsofPids('p103\nf12\nn127.0.0.1:8788\np104\n')).toEqual([103, 104])
+    expect(doctor.parseLsofPids('')).toEqual([])
+  })
+
+  test('channelServerName finds the .mcp.json server that runs server.ts', () => {
+    const mcp = { mcpServers: { other: { command: 'node', args: ['x.js'] }, 'dashi-channel': { command: 'bun', args: ['./src/server.ts'] } } }
+    expect(doctor.channelServerName(mcp)).toBe('dashi-channel')
+    expect(doctor.channelServerName({ mcpServers: {} })).toBeNull()
+    expect(doctor.channelServerName(null)).toBeNull()
+  })
+
+  test('healthy session: one claude, flag, bun child, port owned by it', () => {
+    const checks = run(healthy())
+    expect(checks.map((c) => c.status)).toEqual(['pass', 'pass', 'pass', 'pass'])
+  })
+
+  test('duplicate claude on one socket FAILs and lists pids with start times', () => {
+    const procs = [...healthy(), proc(201, 101, `claude ${FLAG}`, 'Mon Dec  7 08:00:00 2026')]
+    const c = byId(run(procs), 'channel-single-claude')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('102')
+    expect(c.detail).toContain('201')
+    expect(c.detail).toContain('Mon Dec  7 08:00:00 2026')
+  })
+
+  test('a claude -p child of the session is not a duplicate', () => {
+    const procs = [...healthy(), proc(300, 102, 'claude -p summarise')]
+    expect(byId(run(procs), 'channel-single-claude').status).toBe('pass')
+  })
+
+  test('a claude outside the channel socket panes is not counted', () => {
+    const procs = [...healthy(), proc(400, 1, 'claude --model x')]
+    expect(byId(run(procs), 'channel-single-claude').status).toBe('pass')
+  })
+
+  test('no claude process under the socket FAILs', () => {
+    const c = byId(run([proc(101, 100, '-bash')]), 'channel-single-claude')
+    expect(c.status).toBe('fail')
+  })
+
+  test('claude relaunched without the dev-channels flag FAILs: inbound disabled', () => {
+    const procs = healthy().map((p) => (p.pid === 102 ? { ...p, args: 'claude --permission-mode bypassPermissions' } : p))
+    const checks = run(procs)
+    const c = byId(checks, 'channel-dev-channels')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('inbound disabled')
+    expect(c.fix).toContain('never /restart')
+    // outbound still works: the bun child and the port are fine
+    expect(byId(checks, 'channel-plugin-process').status).toBe('pass')
+    expect(byId(checks, 'channel-webhook-owner').status).toBe('pass')
+  })
+
+  test('--channels naming the server is accepted; a flag naming another server is not', () => {
+    const named = healthy().map((p) => (p.pid === 102 ? { ...p, args: 'claude --channels server:dashi-channel' } : p))
+    expect(byId(run(named), 'channel-dev-channels').status).toBe('pass')
+    const other = healthy().map((p) => (p.pid === 102 ? { ...p, args: 'claude --dangerously-load-development-channels server:something-else' } : p))
+    expect(byId(run(other), 'channel-dev-channels').status).toBe('fail')
+    const equalsForm = healthy().map((p) => (p.pid === 102 ? { ...p, args: 'claude --dangerously-load-development-channels=server:dashi-channel --x' } : p))
+    expect(byId(run(equalsForm), 'channel-dev-channels').status).toBe('pass')
+  })
+
+  test('without a known server name any server: channel satisfies the flag check', () => {
+    const procs = healthy().map((p) => (p.pid === 102 ? { ...p, args: 'claude --channels server:whatever' } : p))
+    expect(byId(run(procs, { serverName: null }), 'channel-dev-channels').status).toBe('pass')
+  })
+
+  test('claude without a bun server.ts child FAILs: plugin dead', () => {
+    const procs = healthy().filter((p) => p.pid !== 103)
+    const checks = run(procs, { listenerPids: [] })
+    const c = byId(checks, 'channel-plugin-process')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('102')
+    expect(byId(checks, 'channel-webhook-owner').status).toBe('skip')
+  })
+
+  test('a bun child behind a shell wrapper still counts', () => {
+    const procs = [...healthy().filter((p) => p.pid !== 103), proc(110, 102, 'sh -c bun ./src/server.ts'), proc(111, 110, 'bun ./src/server.ts')]
+    expect(byId(run(procs, { listenerPids: [111] }), 'channel-plugin-process').status).toBe('pass')
+  })
+
+  test('duplicate where the survivor has no bun child: both problems reported', () => {
+    const procs = [proc(101, 100, '-bash'), proc(102, 101, `claude ${FLAG}`, 'Mon Dec  7 08:00:00 2026'), proc(202, 101, `claude ${FLAG}`)]
+    const checks = run(procs, { listenerPids: [] })
+    expect(byId(checks, 'channel-single-claude').status).toBe('fail')
+    const plugin = byId(checks, 'channel-plugin-process')
+    expect(plugin.status).toBe('fail')
+    expect(plugin.detail).toContain('102')
+    expect(plugin.detail).toContain('202')
+  })
+
+  test('webhook port held by another process FAILs; nobody listening FAILs; no probe is SKIP', () => {
+    expect(byId(run(healthy(), { listenerPids: [999] }), 'channel-webhook-owner').status).toBe('fail')
+    expect(byId(run(healthy(), { listenerPids: [] }), 'channel-webhook-owner').status).toBe('fail')
+    expect(byId(run(healthy(), { listenerPids: null }), 'channel-webhook-owner').status).toBe('skip')
+    expect(byId(run(healthy(), { webhookPort: null }), 'channel-webhook-owner').status).toBe('skip')
+  })
+
+  test('unavailable tmux or ps inspection is SKIP, never a false PASS', () => {
+    expect(run(healthy(), { panePids: null }).every((c) => c.status === 'skip')).toBe(true)
+    expect(run(null).every((c) => c.status === 'skip')).toBe(true)
+  })
+})
+
+describe('channel MCP log check', () => {
+  test('ENOENT "Executable not found in $PATH" FAILs with a PATH hint', () => {
+    const log = '{"debug":"Connection failed: spawn bun ENOENT … Executable not found in $PATH: \\"bun\\""}\n'
+    const c = doctor.checkMcpLog(log, 'dashi-channel')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('Executable not found')
+    expect(c.fix).toContain('.bun/bin')
+  })
+
+  test('a clean log passes; no log is SKIP', () => {
+    expect(doctor.checkMcpLog('{"debug":"Connection established"}\n', 'dashi-channel').status).toBe('pass')
+    expect(doctor.checkMcpLog(null, 'dashi-channel').status).toBe('skip')
+  })
+
+  test('cache roots differ per OS', () => {
+    expect(doctor.mcpLogRoots('linux', '/h')).toEqual(['/h/.cache/claude-cli-nodejs'])
+    expect(doctor.mcpLogRoots('macos', '/h')).toEqual(['/h/Library/Caches/claude-cli-nodejs'])
+  })
+
+  test('findLatestMcpLog picks the newest file, preferring the session cwd project dir', () => {
+    const root = mkdtempSync(join(tmpdir(), 'mcplog-'))
+    try {
+      const mk = (project: string, file: string, mtime: number): string => {
+        const dir = join(root, project, 'mcp-logs-dashi-channel')
+        mkdirSync(dir, { recursive: true })
+        const p = join(dir, file)
+        writeFileSync(p, file)
+        utimesSync(p, mtime, mtime)
+        return p
+      }
+      mk('-other-project', 'new.jsonl', 3000)
+      mk('-work-space', 'old.jsonl', 1000)
+      const mineNewer = mk('-work-space', 'mid.jsonl', 2000)
+      expect(doctor.findLatestMcpLog([root], 'dashi-channel', '/work/space')).toBe(mineNewer)
+      expect(doctor.findLatestMcpLog([root], 'dashi-channel', null)).toBe(join(root, '-other-project', 'mcp-logs-dashi-channel', 'new.jsonl'))
+      expect(doctor.findLatestMcpLog([root], 'no-such-server', null)).toBeNull()
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
 })
