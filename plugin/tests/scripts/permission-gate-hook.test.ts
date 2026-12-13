@@ -12,6 +12,7 @@ import {
   mapConfirmResponse,
   decideLocal,
   previewToolCall,
+  postConfirm,
 } from '../../scripts/permission-gate-hook.js'
 import { parseSecretPathAllowlist, type PermissionPolicy } from '../../src/security/permission-policy.js'
 
@@ -323,5 +324,22 @@ describe('mapConfirmResponse (fail-closed)', () => {
   test('unknown status → deny', () => {
     expect(mapConfirmResponse({ status: 'weird' }).kind).toBe('deny')
     expect(mapConfirmResponse({}).kind).toBe('deny')
+  })
+})
+
+// Issue #163 — Bun's fetch has its own 300 s limit; a confirm wait configured
+// at or above it would be cut off before our AbortController fires.
+describe('postConfirm — long wait', () => {
+  test("turns off Bun's own fetch limit and keeps the abort signal", async () => {
+    let seen: (RequestInit & { timeout?: unknown }) | undefined
+    await postConfirm(
+      { url: 'http://127.0.0.1:8093/x', headers: {}, body: '{}', httpTimeoutMs: 605_000 },
+      async (_url, init) => {
+        seen = init
+        return new Response('{}')
+      },
+    )
+    expect(seen?.timeout).toBe(false)
+    expect(seen?.signal).toBeInstanceOf(AbortSignal)
   })
 })

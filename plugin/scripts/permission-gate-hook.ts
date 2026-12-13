@@ -45,7 +45,7 @@ import {
   type PermissionVerdict,
   type SecretPathAllowlist,
 } from '../src/security/permission-policy.js'
-import { validateLoopbackUrl, isConnectionRefused } from './ask-user-question-hook.js'
+import { validateLoopbackUrl, isConnectionRefused, type HookFetch } from './ask-user-question-hook.js'
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 120_000
 const HTTP_MARGIN_MS = 5_000
@@ -292,11 +292,22 @@ async function readStdin(): Promise<string> {
   })
 }
 
-async function postConfirm(req: ConfirmRequest): Promise<Response> {
+export async function postConfirm(
+  req: ConfirmRequest,
+  fetchImpl: HookFetch = fetch,
+): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), req.httpTimeoutMs)
   try {
-    return await fetch(req.url, { method: 'POST', headers: { ...req.headers }, body: req.body, signal: controller.signal })
+    // timeout: false — see HookFetchInit: a configured wait of 300 s or more
+    // must not be cut off by Bun's own fetch limit.
+    return await fetchImpl(req.url, {
+      method: 'POST',
+      headers: { ...req.headers },
+      body: req.body,
+      signal: controller.signal,
+      timeout: false,
+    })
   } finally {
     clearTimeout(timer)
   }

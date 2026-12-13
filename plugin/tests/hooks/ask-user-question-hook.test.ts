@@ -17,6 +17,7 @@ import {
   buildAskRequest,
   decisionFromPluginResponse,
   isConnectionRefused,
+  postWithTimeout,
   renderDecision,
   validateLoopbackUrl,
   type AskHookRequest,
@@ -197,6 +198,8 @@ describe('decisionFromPluginResponse', () => {
     expect(decision.kind).toBe('deny')
     if (decision.kind !== 'deny') throw new Error('unreachable')
     expect(decision.reason).toContain('timed out')
+    expect(decision.reason).toContain('stays in the chat')
+    expect(decision.reason).toContain('Do not repeat the question as a text message')
   })
 
   test('unknown status → deny (surface for ops)', () => {
@@ -372,6 +375,33 @@ describe('ask-user-question-hook.ts — end-to-end', () => {
     expect(r.stdout).toBe('')
   })
 
+  test('connection dropped mid-flight → deny saying card delivery is unknown', async () => {
+    // Raw TCP listener: accept the request, then close without any response.
+    const listener = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        data(socket) {
+          socket.end()
+        },
+      },
+    })
+    try {
+      const url = `http://127.0.0.1:${listener.port}/hooks/ask-user-question/request`
+      const r = await runHook({ url, stdin: preToolUseEnvelope() })
+      expect(r.code).toBe(0)
+      const out = JSON.parse(r.stdout)
+      expect(out.hookSpecificOutput.permissionDecision).toBe('deny')
+      expect(out.hookSpecificOutput.permissionDecisionReason).toContain(
+        'unknown whether the question card was sent',
+      )
+      expect(r.stderr).toContain('relay request failed')
+      expect(r.stderr).not.toContain(TOKEN)
+    } finally {
+      listener.stop(true)
+    }
+  })
+
   test('non-AskUserQuestion tool → exit 0 empty stdout (other matchers untouched)', async () => {
     // Endpoint MUST NOT be hit; we wire it to fail loudly so the test fails
     // if the wrapper accidentally posts.
@@ -435,6 +465,27 @@ describe('ask-user-question-hook.ts — end-to-end', () => {
     probe.stop(true)
     const r = await runHook({ url: deadUrl, stdin: preToolUseEnvelope() })
     expect(r.stderr).not.toContain(TOKEN)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #163 — Bun's fetch has its own 300 s limit which fires before our
+// AbortController (timeout + 5 s margin). The test inspects the options
+// handed to fetch instead of waiting 300 s.
+// ─────────────────────────────────────────────────────────────────────────
+
+describe('postWithTimeout — long wait', () => {
+  test("turns off Bun's own fetch limit and keeps the abort signal", async () => {
+    let seen: (RequestInit & { timeout?: unknown }) | undefined
+    await postWithTimeout(
+      { url: 'http://127.0.0.1:8093/x', headers: {}, body: '{}', httpTimeoutMs: 305_000 },
+      async (_url, init) => {
+        seen = init
+        return new Response('{}')
+      },
+    )
+    expect(seen?.timeout).toBe(false)
+    expect(seen?.signal).toBeInstanceOf(AbortSignal)
   })
 })
 
