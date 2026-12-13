@@ -198,8 +198,8 @@ describe('decisionFromPluginResponse', () => {
     expect(decision.kind).toBe('deny')
     if (decision.kind !== 'deny') throw new Error('unreachable')
     expect(decision.reason).toContain('timed out')
-    expect(decision.reason).toContain('stays in the chat')
-    expect(decision.reason).toContain('Do not repeat the question as a text message')
+    expect(decision.reason).toContain('will not reach this session')
+    expect(decision.reason).toContain('ask again with a new AskUserQuestion call')
   })
 
   test('unknown status → deny (surface for ops)', () => {

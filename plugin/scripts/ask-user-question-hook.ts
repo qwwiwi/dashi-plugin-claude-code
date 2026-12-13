@@ -313,9 +313,9 @@ export function decisionFromPluginResponse(response: PluginResponse): HookDecisi
     return {
       kind: 'deny',
       reason:
-        'AskUserQuestion timed out waiting for Telegram response. The question card ' +
-        'normally stays in the chat, but the request is closed: a later tap will not ' +
-        'reach this session. Do not repeat the question as a text message.',
+        'AskUserQuestion timed out waiting for Telegram response. The request is closed: ' +
+        'a tap on its card will not reach this session. If the answer is still needed, ' +
+        'ask again with a new AskUserQuestion call, not as a text message.',
     }
   }
   // Unknown status — be conservative: deny with the unrecognised status
