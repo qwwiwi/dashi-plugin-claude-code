@@ -312,7 +312,10 @@ export function decisionFromPluginResponse(response: PluginResponse): HookDecisi
   if (response.status === 'timeout') {
     return {
       kind: 'deny',
-      reason: 'AskUserQuestion timed out waiting for Telegram response',
+      reason:
+        'AskUserQuestion timed out waiting for Telegram response. The request is closed: ' +
+        'a tap on its card will not reach this session. If the answer is still needed, ' +
+        'ask again with a new AskUserQuestion call, not as a text message.',
     }
   }
   // Unknown status — be conservative: deny with the unrecognised status
@@ -427,15 +430,28 @@ export function isConnectionRefused(err: unknown): boolean {
   return false
 }
 
-async function postWithTimeout(req: AskHookRequest): Promise<Response> {
+// Bun's fetch has its own 300 s limit that fires before a longer
+// AbortController (issue #163). `timeout: false` switches it off, so the
+// abort signal is the only limit on a long wait.
+export interface HookFetchInit extends RequestInit {
+  timeout: false
+}
+
+export type HookFetch = (url: string, init: HookFetchInit) => Promise<Response>
+
+export async function postWithTimeout(
+  req: AskHookRequest,
+  fetchImpl: HookFetch = fetch,
+): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), req.httpTimeoutMs)
   try {
-    return await fetch(req.url, {
+    return await fetchImpl(req.url, {
       method: 'POST',
       headers: { ...req.headers },
       body: req.body,
       signal: controller.signal,
+      timeout: false,
     })
   } finally {
     clearTimeout(timer)
@@ -495,7 +511,9 @@ async function main(): Promise<void> {
     emit(
       renderDecision({
         kind: 'deny',
-        reason: 'AskUserQuestion plugin HTTP relay crashed; aborting tool call',
+        reason:
+          'AskUserQuestion relay connection failed before an answer arrived; it is ' +
+          'unknown whether the question card was sent to the chat. Tool call aborted.',
       }),
     )
     return

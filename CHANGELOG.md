@@ -88,6 +88,11 @@ retroactively marks the state of `main` on 2026-06-14.
   `update.sh` now refuses such an update before touching code (see Fixed, #167).
 
 ### Fixed
+- AskUserQuestion hook: Bun's own 300 s `fetch` limit is switched off, so the
+  hook's abort signal is the only limit on the long wait
+  (#163). Before this, an unanswered question card ended in "plugin HTTP relay
+  crashed" instead of the plugin's `timeout`. The AskUserQuestion deny text now
+  tells a timeout apart from a connection that failed mid-flight.
 - `update.sh` (#167): before any pull, backup, test or restart it asks the runtime
   itself whether the channel would start: `plugin/scripts/config-probe.ts` starts
   `/bin/bash` the way the installed launcher does (cwd = workspace, HOME/PATH only,
