@@ -46,12 +46,12 @@ describe('tokenLock atomic acquire (TASK-7 bug A)', () => {
   // is refused without overwriting the file.
   test('re-acquire from same pid is a no-op success (idempotent)', () => {
     expect(tokenLock.acquire(paths)).toBe(true)
-    const after1 = readFileSync(paths.pid, 'utf8').trim()
+    const after1 = readFileSync(paths.pid, 'utf8').split('\n')[0]
     expect(after1).toBe(String(process.pid))
     // Second call from the same process: should still return true, file
     // contents unchanged.
     expect(tokenLock.acquire(paths)).toBe(true)
-    const after2 = readFileSync(paths.pid, 'utf8').trim()
+    const after2 = readFileSync(paths.pid, 'utf8').split('\n')[0]
     expect(after2).toBe(String(process.pid))
   })
 
