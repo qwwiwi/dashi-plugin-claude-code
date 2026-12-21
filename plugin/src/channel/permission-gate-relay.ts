@@ -28,7 +28,9 @@
 import { generateUniqueShortId } from './short-id.js'
 import type { Logger } from '../log.js'
 
-export type PermissionGateStatus = 'allow' | 'deny' | 'timeout' | 'pass_through' | 'idempotent'
+export type PermissionGateStatus = 'allow' | 'deny' | 'timeout' | 'pass_through' | 'idempotent' | 'cancelled'
+
+export type PermissionGateSource = 'pre_tool_use' | 'permission_request'
 
 export interface PermissionGateResult {
   status: PermissionGateStatus
@@ -49,6 +51,12 @@ export interface PermissionGateSubmitInput {
   chatId?: string
   /** Hard override; otherwise deps.defaultTimeoutMs. */
   timeoutMs?: number
+  /** The tool call's own description (PermissionRequest hook). */
+  description?: string
+  /** The whole command / path; the card cuts it and attaches the rest. */
+  fullText?: string
+  /** Which hook asked. */
+  source?: PermissionGateSource
 }
 
 export interface PendingPermissionGate {
@@ -62,6 +70,9 @@ export interface PendingPermissionGate {
   expiresAt: number
   chatId?: string
   telegramMessageId?: number
+  description?: string
+  fullText?: string
+  source?: PermissionGateSource
   _settled: boolean
   _timer: ReturnType<typeof setTimeout> | null
   _resolve: (result: PermissionGateResult) => void
@@ -87,6 +98,10 @@ export interface PermissionGateRelay {
   answer(requestId: string, behavior: 'allow' | 'deny'): PermissionGateStatus
   /** External give-up → resolves deny with reason. */
   expire(requestId: string, reason?: string): void
+  // The asking hook withdrew its request (found by tool_use_id) → resolves
+  // `cancelled`, which every consumer treats as deny. Returns false when no
+  // such request is pending.
+  cancel(toolUseId: string, reason?: string): boolean
   isPending(requestId: string): boolean
   getPending(requestId: string): Readonly<PendingPermissionGate> | undefined
   setTelegramMessageId(requestId: string, messageId: number): void
@@ -195,6 +210,9 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
       createdAt,
       expiresAt: createdAt + timeoutMs,
       chatId: input.chatId,
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.fullText !== undefined ? { fullText: input.fullText } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
       _settled: false,
       _timer: null,
       _resolve: resolver,
@@ -257,10 +275,25 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     })
   }
 
+  function cancel(toolUseId: string, reason?: string): boolean {
+    pruneCompleted()
+    const requestId = toolUseIndex.get(toolUseId)
+    const req = requestId === undefined ? undefined : pending.get(requestId)
+    if (!req) return false
+    settle(req, {
+      status: 'cancelled',
+      requestId: req.requestId,
+      toolUseId: req.toolUseId,
+      reason: reason ?? 'cancelled by the hook; fail-closed',
+    })
+    return true
+  }
+
   return {
     submit,
     answer,
     expire,
+    cancel,
     isPending: (id) => pending.has(id),
     getPending: (id) => pending.get(id),
     setTelegramMessageId: (id, messageId) => {

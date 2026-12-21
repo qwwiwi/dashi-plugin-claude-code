@@ -16,6 +16,18 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Added
+- `PermissionRequest` hook (`scripts/permission-request-hook.ts`, opt-in via
+  `install-hooks.sh --permission-request`): the permission dialogs Claude Code
+  itself raises (its built-in safety checks survive `bypassPermissions`) reach
+  the owner's private chat as the existing "Запрос подтверждения" card with
+  Allow / Deny, and the press decides the dialog. The hook has no rules of its
+  own: nothing that runs without a dialog starts asking. Plugin down, an error,
+  a malformed answer or a timeout always deny with a message for the agent, and
+  the card is marked expired; there is no "always allow". A request the hook
+  withdraws (`POST /hooks/permission/cancel`, sent when the hook is stopped
+  because the dialog was answered in the terminal) marks its card closed.
+  Needs `permission_gate.enabled=true`; README "Claude Code's own dialogs in
+  Telegram" has the settings fragment, the switch-off and the limits.
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
   `channel-mcp-log`) for a channel session that looks alive but loses inbound:
@@ -65,6 +77,13 @@ retroactively marks the state of `main` on 2026-06-14.
 - `docs/07-startup-screen-confirm.md`.
 
 ### Changed
+- Permission card content: the plain-words description of the call, then the
+  exact command or path in a code block, then the reason. The card redacts
+  secrets itself. A command longer than the card shows is marked as cut and
+  its full redacted text is attached as a file; when the file cannot be
+  delivered the request is denied. An expired card keeps its content.
+- A press on a permission card is accepted only from the chat the card was
+  sent to (in addition to the allowed user id and the message id).
 - The wrapper template (`examples/launchd-wrapper.sh.example`) starts a plain shell
   in tmux, types the start command into it and calls the confirm script. The blind
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no

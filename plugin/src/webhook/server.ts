@@ -25,6 +25,7 @@ import {
   type WebhookPayload,
 } from '../schemas.js'
 import type { PermissionGateRelay } from '../channel/permission-gate-relay.js'
+import type { PermissionGateCardSource } from '../telegram/permission-gate-ui.js'
 import { sendChannelNotification, normalizeMeta } from '../channel/notify.js'
 import {
   toActivityEvent,
@@ -39,7 +40,7 @@ import type { TaskMirror } from '../status/task-mirror.js'
 import type { InboundWatcher } from '../telegram/watcher.js'
 import { handleAskAnswer, handleAskRequest } from './routes/ask.js'
 import { handleFallbackReply } from './routes/fallback-reply.js'
-import { handlePermissionRequest } from './routes/permission.js'
+import { handlePermissionCancel, handlePermissionRequest } from './routes/permission.js'
 import { handleReact } from './routes/react.js'
 import { ASK_SOCKET_TIMEOUT_MARGIN_MS, bearerEquals, chatIdAllowed, reply } from './routes/shared.js'
 
@@ -208,7 +209,7 @@ export interface WebhookDeps {
   permissionRelay?: PermissionGateRelay
   permissionUi?: {
     sendPrompt(requestId: string): Promise<void>
-    clearKeyboard?(chatId: string, messageId: number, note: string): Promise<void>
+    clearKeyboard?(chatId: string, messageId: number, note: string, request?: PermissionGateCardSource): Promise<void>
   }
 }
 
@@ -359,6 +360,10 @@ async function handleRequest(
   // feature gate (config.permission_gate.enabled), then submit + long-wait.
   if (method === 'POST' && path === '/hooks/permission/request') {
     await handlePermissionRequest(req, res, deps, webhookToken)
+    return
+  }
+  if (method === 'POST' && path === '/hooks/permission/cancel') {
+    await handlePermissionCancel(req, res, deps, webhookToken)
     return
   }
 

@@ -9,14 +9,17 @@ import { dirname } from 'path'
 import type { StatePaths } from '../../config.js'
 import { resolvePermissionGateAllowedUserIds } from '../../config.js'
 import type { Logger } from '../../log.js'
-import { PermissionRequestRouteSchema, type PermissionRequestRoute } from '../../schemas.js'
+import { PermissionCancelRouteSchema, PermissionRequestRouteSchema, type PermissionRequestRoute } from '../../schemas.js'
 import type { WebhookDeps } from '../server.js'
+import type { PermissionGateCardSource } from '../../telegram/permission-gate-ui.js'
 import { authGate, readJsonBody, reply } from './shared.js'
 
 // Permission-request bodies carry tool_name + a bounded preview/reason
-// (4096 + 1024 chars). 32 KB covers the worst-case multibyte body with
-// headroom while staying cheap to abuse-proof.
-const PERMISSION_REQUEST_BODY_LIMIT_BYTES = 32 * 1024
+// (4096 + 1024 chars) and, from the PermissionRequest hook, the whole command
+// (full_text, up to 100 000 chars) so the owner can read all of it. 1 MB
+// covers the worst-case JSON-escaped multibyte body; the route is loopback +
+// bearer only.
+const PERMISSION_REQUEST_BODY_LIMIT_BYTES = 1024 * 1024
 // Margin added on top of the relay's logical timeout for the socket-level
 // request timeout, mirroring ASK_SOCKET_TIMEOUT_MARGIN_MS — the relay's clean
 // timeout verdict must win over a socket abort.
@@ -121,11 +124,17 @@ export async function handlePermissionRequest(
     reason: payload.reason,
     chatId,
     timeoutMs: effectiveTimeoutMs,
+    ...(payload.description !== undefined ? { description: payload.description } : {}),
+    ...(payload.full_text !== undefined ? { fullText: payload.full_text } : {}),
+    ...(payload.source !== undefined ? { source: payload.source } : {}),
   })
 
   // Fresh request → send the keyboard. Replay / sync-resolution → skip
   // (requestId undefined means the relay already has a verdict).
   let sentMessageId: number | undefined
+  // Snapshot of the request for the closing edit: the relay forgets a request
+  // the moment it settles.
+  let card: PermissionGateCardSource | undefined
   if (requestId !== undefined) {
     writePermissionAuditEvent(statePaths, log, {
       event: 'request_created',
@@ -141,7 +150,9 @@ export async function handlePermissionRequest(
       // Capture the keyboard's message id while the request is still pending so
       // we can strip it on timeout (Codex high: a left-over Allow button could
       // resolve a future id-reusing request).
-      sentMessageId = permissionRelay.getPending(requestId)?.telegramMessageId
+      const pending = permissionRelay.getPending(requestId)
+      sentMessageId = pending?.telegramMessageId
+      card = pending
     } catch (err) {
       // If we can't deliver the keyboard the warchief can never tap → there is
       // no point waiting out the timeout. Fail closed immediately.
@@ -161,6 +172,25 @@ export async function handlePermissionRequest(
     status: verdict.status,
   })
 
+  // The hook withdrew the request (POST /hooks/permission/cancel: its process
+  // was stopped because the dialog was answered in the terminal, the turn was
+  // interrupted or the session ended). Mark the card closed; the answer below
+  // goes to a hook that is already leaving and is a deny either way.
+  if (verdict.status === 'cancelled') {
+    if (sentMessageId !== undefined && permissionUi.clearKeyboard) {
+      await permissionUi
+        .clearKeyboard(
+          chatId,
+          sentMessageId,
+          'Закрыт без ответа из Телеграма: на диалог ответили в терминале или запрос отменён',
+          card,
+        )
+        .catch(() => {})
+    }
+    reply(res, 200, { status: 'deny', reason: verdict.reason ?? 'cancelled' })
+    return
+  }
+
   // Map the relay status to the hook's {allow|deny|timeout} contract. Anything
   // that isn't an explicit allow becomes deny on the hook side anyway, but we
   // surface the precise status for the hook's reason string + audit.
@@ -171,7 +201,9 @@ export async function handlePermissionRequest(
     case 'timeout':
       // Strip the stale keyboard so a late tap can't resolve a future request.
       if (sentMessageId !== undefined && permissionUi.clearKeyboard) {
-        await permissionUi.clearKeyboard(chatId, sentMessageId, 'Истёк (нет ответа)').catch(() => {})
+        await permissionUi
+          .clearKeyboard(chatId, sentMessageId, 'Истёк: ответа не было, действие отклонено', card)
+          .catch(() => {})
       }
       reply(res, 200, { status: 'timeout', reason: verdict.reason ?? `no tap in ${effectiveTimeoutMs}ms` })
       return
@@ -182,4 +214,28 @@ export async function handlePermissionRequest(
       reply(res, 200, { status: 'deny', reason: verdict.reason ?? 'denied' })
       return
   }
+}
+
+// POST /hooks/permission/cancel — the hook withdraws its own pending request.
+// Sent by scripts/permission-request-hook.ts when its process is told to stop
+// before a verdict. Bun's node:http does not report a dropped client, so the
+// long-waiting request above cannot notice by itself that the hook is gone.
+// A cancel can only close a request (never allow it), so loopback + bearer is
+// enough. Unknown id → 200 `{cancelled:false}`: the request already settled.
+export async function handlePermissionCancel(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: WebhookDeps,
+  webhookToken: string | undefined,
+): Promise<void> {
+  const { log, permissionRelay } = deps
+  if (!authGate(req, res, webhookToken)) return
+  if (!permissionRelay) {
+    reply(res, 503, { error: 'permission_gate relay not wired' })
+    return
+  }
+  const parsed = await readJsonBody(req, res, log, 4096, PermissionCancelRouteSchema, 'permission/cancel')
+  if (!parsed.ok) return
+  const cancelled = permissionRelay.cancel(parsed.value.tool_use_id, 'withdrawn by the hook before a verdict')
+  reply(res, 200, { cancelled })
 }

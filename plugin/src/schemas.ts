@@ -130,8 +130,25 @@ export const PermissionRequestRouteSchema = z.object({
   preview: z.string().max(4096).default(''),
   reason: z.string().max(1024).default(''),
   timeout_ms: z.number().int().positive().optional(),
+  // PermissionRequest hook (scripts/permission-request-hook.ts) only. All
+  // three are optional so the PreToolUse gate hook keeps posting its old body.
+  //   description: the tool call's own plain-words description;
+  //   full_text:   the WHOLE command / path (the card shows a cut of it and
+  //                attaches the rest as a file); the hook refuses to ask about
+  //                anything longer than this cap;
+  //   source:      which hook asked (selects the default reason line).
+  description: z.string().max(2000).optional(),
+  full_text: z.string().max(100_000).optional(),
+  source: z.enum(['pre_tool_use', 'permission_request']).optional(),
 })
 export type PermissionRequestRoute = z.infer<typeof PermissionRequestRouteSchema>
+
+// Webhook route body — POST /hooks/permission/cancel. The PermissionRequest
+// hook withdraws its own pending request (by the tool_use_id it posted) when
+// its process is stopped before a verdict.
+export const PermissionCancelRouteSchema = z.object({
+  tool_use_id: z.string().min(1).max(256),
+})
 
 // Tool args - download_attachment. chat_id is required so the tool can
 // gate the download through the chat allowlist — without it, Claude could

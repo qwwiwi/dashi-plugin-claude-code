@@ -108,7 +108,7 @@ describe('permission-gate UI', () => {
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay })
     let toast: string | undefined
     const handled = await ui.handlePgateCallback({
-      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5 },
+      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5, chatId: 164795011 },
       from: { id: 164795011 },
       answerCallbackQuery: async (arg) => { toast = arg?.text },
     })
@@ -124,7 +124,7 @@ describe('permission-gate UI', () => {
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay })
     let toast: string | undefined
     await ui.handlePgateCallback({
-      callbackQuery: { data: 'pgate:allow:abcde', messageId: 999 }, // != 5
+      callbackQuery: { data: 'pgate:allow:abcde', messageId: 999, chatId: 164795011 }, // != 5
       from: { id: 164795011 },
       answerCallbackQuery: async (arg) => { toast = arg?.text },
     })
@@ -137,7 +137,7 @@ describe('permission-gate UI', () => {
     const { relay, answered } = makeFakeRelay({ telegramMessageId: 5 })
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay })
     await ui.handlePgateCallback({
-      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5 },
+      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5, chatId: 164795011 },
       from: { id: 164795011 },
       answerCallbackQuery: async () => {},
     })
@@ -150,7 +150,7 @@ describe('permission-gate UI', () => {
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay })
     let toast: string | undefined
     await ui.handlePgateCallback({
-      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5 },
+      callbackQuery: { data: 'pgate:allow:abcde', messageId: 5, chatId: 164795011 },
       from: { id: 999 },
       answerCallbackQuery: async (arg) => { toast = arg?.text },
     })
@@ -163,7 +163,7 @@ describe('permission-gate UI', () => {
     const { relay, answered } = makeFakeRelay({ telegramMessageId: 5 })
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay })
     await ui.handlePgateCallback({
-      callbackQuery: { data: 'pgate:allow:abcde' }, // no messageId
+      callbackQuery: { data: 'pgate:allow:abcde', chatId: 164795011 }, // no messageId
       from: { id: 164795011 },
       answerCallbackQuery: async () => {},
     })

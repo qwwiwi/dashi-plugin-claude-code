@@ -36,6 +36,20 @@ const GATE_MARKER = 'dashi-permission-gate-hook'
 // default: parseArgs defaults --reminder-helper to the sibling script, so a
 // plain install wires it without an opt-in flag.
 const REMINDER_MARKER = 'dashi-channel-reminder-hook'
+// PermissionRequest hook: sends the dialogs Claude Code itself raises to the
+// owner's Telegram chat through the permission-gate relay. Distinct marker;
+// lives on its own event, so it is handled apart from HOOK_EVENTS below.
+// Unlike the PreToolUse gate it asks nothing of its own. Once registered it
+// survives a plain re-run (update.sh re-registers the standard hooks without
+// flags); only --no-permission-request removes it.
+const PERMISSION_REQUEST_MARKER = 'dashi-permission-request-hook'
+const PERMISSION_REQUEST_EVENT = 'PermissionRequest'
+const DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS = 300_000
+// The hook script aborts its own wait 5 s after the requested wait; Claude
+// Code's `timeout` (seconds) sits another 15 s above that, so the script
+// always answers (deny) before it would be killed without an answer.
+const PERMISSION_REQUEST_SCRIPT_MARGIN_MS = 5_000
+const PERMISSION_REQUEST_SETTINGS_MARGIN_S = 15
 // Substring of the dashi helper script path used to identify *markerless*
 // legacy entries — re-running install over a settings file that was
 // hand-edited (no marker but pointing at our post-hook.ts) used to leave
@@ -101,17 +115,25 @@ export interface PatchOptions {
    *  the autonomy registry the MCP tool writes. Defaulted by the CLI from
    *  env.TELEGRAM_STATE_DIR ?? ~/.claude/channels/dashi-telegram-canary. */
   readonly reminderStateDir?: string
+  /** When set, register the PermissionRequest hook pointing at this helper
+   *  (scripts/permission-request-hook.ts). */
+  readonly permissionRequestHelperPath?: string
+  /** How long the hook waits for the owner's press; default 300000. The
+   *  plugin clamps it to permission_gate.timeout_ms. */
+  readonly permissionRequestTimeoutMs?: number
+  /** Remove a previously registered PermissionRequest hook. */
+  readonly removePermissionRequest?: boolean
 }
 
 interface HookEntry {
   marker?: string
   matcher?: string
-  hooks: Array<{ type: 'command'; command: string }>
+  hooks: Array<{ type: 'command'; command: string; timeout?: number }>
   [k: string]: unknown
 }
 
 interface SettingsShape {
-  hooks?: Partial<Record<HookEvent, HookEntry[] | undefined>>
+  hooks?: Partial<Record<HookEvent | typeof PERMISSION_REQUEST_EVENT, HookEntry[] | undefined>>
   [k: string]: unknown
 }
 
@@ -175,6 +197,29 @@ function buildGateEntry(opts: PatchOptions): HookEntry {
     marker: GATE_MARKER,
     matcher: '.*',
     hooks: [{ type: 'command', command: buildGateCommand(opts) }],
+  }
+}
+
+// PermissionRequest entry. No matcher: the hook must see every dialog Claude
+// Code raises, whatever the tool. The bearer token is NOT written here — the
+// hook reads TELEGRAM_WEBHOOK_TOKEN from the session's runtime env.
+function buildPermissionRequestEntry(opts: PatchOptions): HookEntry {
+  const waitMs = opts.permissionRequestTimeoutMs ?? DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS
+  const envParts: string[] = [
+    `TELEGRAM_WEBHOOK_URL=${sq(webhookOrigin(opts.webhookUrl))}`,
+    `PERMISSION_REQUEST_TIMEOUT_MS=${sq(String(waitMs))}`,
+  ]
+  const timeout =
+    Math.ceil((waitMs + PERMISSION_REQUEST_SCRIPT_MARGIN_MS) / 1000) + PERMISSION_REQUEST_SETTINGS_MARGIN_S
+  return {
+    marker: PERMISSION_REQUEST_MARKER,
+    hooks: [
+      {
+        type: 'command',
+        command: `${envParts.join(' ')} bun ${sq(opts.permissionRequestHelperPath!)}`,
+        timeout,
+      },
+    ],
   }
 }
 
@@ -259,6 +304,21 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
       delete hooks[event]
     }
   }
+  // PermissionRequest: replace our entry when a helper is given, drop it on
+  // an explicit remove, otherwise leave whatever is there untouched.
+  if (opts.permissionRequestHelperPath !== undefined || opts.removePermissionRequest === true) {
+    const kept = (hooks[PERMISSION_REQUEST_EVENT] ?? []).filter(
+      (e) => !e || e.marker !== PERMISSION_REQUEST_MARKER,
+    )
+    if (opts.permissionRequestHelperPath !== undefined && opts.removePermissionRequest !== true) {
+      kept.push(buildPermissionRequestEntry(opts))
+    }
+    if (kept.length > 0) {
+      hooks[PERMISSION_REQUEST_EVENT] = kept
+    } else {
+      delete hooks[PERMISSION_REQUEST_EVENT]
+    }
+  }
   return { ...settings, hooks }
 }
 
@@ -272,6 +332,9 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   let policyPath: string | undefined
   let reminderHelperPath: string | undefined
   let noReminder = false
+  let permissionRequestHelperPath: string | undefined
+  let permissionRequestTimeoutMs: number | undefined
+  let removePermissionRequest = false
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const next = argv[i + 1]
@@ -284,6 +347,18 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     if (a === '--policy-path' && next) { policyPath = next; i++; continue }
     if (a === '--reminder-helper' && next) { reminderHelperPath = next; i++; continue }
     if (a === '--no-reminder') { noReminder = true; continue }
+    if (a === '--permission-request-helper' && next) { permissionRequestHelperPath = next; i++; continue }
+    if (a === '--permission-request-timeout-ms' && next) {
+      const n = Number.parseInt(next, 10)
+      if (!Number.isFinite(n) || n <= 0) {
+        process.stderr.write('patch-claude-settings.ts: --permission-request-timeout-ms must be a positive integer\n')
+        process.exit(2)
+      }
+      permissionRequestTimeoutMs = n
+      i++
+      continue
+    }
+    if (a === '--no-permission-request') { removePermissionRequest = true; continue }
   }
   if (!settingsPath || !chatId || !webhookUrl) {
     process.stderr.write(
@@ -319,6 +394,9 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     ...(permissionGateHelperPath ? { permissionGateHelperPath } : {}),
     ...(policyPath ? { policyPath } : {}),
     ...(reminderHelperPath ? { reminderHelperPath, reminderStateDir } : {}),
+    ...(permissionRequestHelperPath ? { permissionRequestHelperPath } : {}),
+    ...(permissionRequestTimeoutMs !== undefined ? { permissionRequestTimeoutMs } : {}),
+    ...(removePermissionRequest ? { removePermissionRequest } : {}),
   }
   return opts
 }

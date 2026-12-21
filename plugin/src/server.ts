@@ -885,10 +885,14 @@ bot.on('callback_query:data', async ctx => {
   if (data.startsWith('pgate:')) {
     try {
       const pgateMessageId = ctx.callbackQuery.message?.message_id
+      // The chat of the pressed card: the UI accepts a press only from the
+      // chat the card was sent to (the owner's private chat).
+      const pgateChatId = ctx.callbackQuery.message?.chat.id
       await permissionGateUi.handlePgateCallback({
         callbackQuery: {
           data,
           ...(pgateMessageId !== undefined ? { messageId: pgateMessageId } : {}),
+          ...(pgateChatId !== undefined ? { chatId: pgateChatId } : {}),
         },
         from: { id: ctx.from.id },
         answerCallbackQuery: async arg => {

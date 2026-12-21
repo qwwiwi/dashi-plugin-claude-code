@@ -289,6 +289,72 @@ The gate (`scripts/permission-gate-hook.ts`) is **opt-in** – an extra layer of
 
 Everything below applies only if you installed the gate.
 
+### Claude Code's own dialogs in Telegram (the `PermissionRequest` hook)
+
+Even in `bypassPermissions` mode Claude Code sometimes raises a permission dialog itself – it has built-in safety checks. The dialog shows in the terminal, the owner in Telegram does not see it, and the agent waits until somebody answers.
+
+The hook `scripts/permission-request-hook.ts` sends such a dialog to the owner's private chat: the same "Запрос подтверждения" message with Allow and Deny buttons the gate uses. The press is the answer to the dialog.
+
+How it differs from the gate above: the hook **asks nothing of its own**. It fires only where Claude Code was going to ask anyway. Whatever runs without a question today keeps running without a question.
+
+**Switch on** (both steps):
+
+1. In the plugin config set `permission_gate.enabled = true`. The wait for an answer is `permission_gate.timeout_ms`.
+2. Register the hook in the agent's `settings.json`:
+
+```bash
+bash plugin/scripts/install-hooks.sh \
+  --settings /path/to/agent/settings.json \
+  --chat-id <your Telegram id> \
+  --webhook-url http://127.0.0.1:8093/hooks/agent \
+  --permission-request
+```
+
+`settings.json` gets this entry (the token is not written – the hook reads `TELEGRAM_WEBHOOK_TOKEN` from the session's environment):
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "marker": "dashi-permission-request-hook",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "TELEGRAM_WEBHOOK_URL='http://127.0.0.1:8093' PERMISSION_REQUEST_TIMEOUT_MS='300000' bun '/path/to/plugin/scripts/permission-request-hook.ts'",
+            "timeout": 320
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`timeout` (seconds) is deliberately above the wait: the hook answers with a deny before Claude Code would stop it. Another wait – the flag `--permission-request-timeout-ms`; the plugin never waits longer than `permission_gate.timeout_ms`. A later run of `install-hooks.sh` without flags (`update.sh` does one) keeps the entry.
+
+**Switch off:** `install-hooks.sh` with the same arguments and `--no-permission-request` (or delete the entry with marker `dashi-permission-request-hook` by hand). If you only switch off `permission_gate.enabled` and leave the entry, the hook answers every dialog with a deny.
+
+**Restart.** Yes, once: the new plugin code and the new `settings.json` entry are picked up when the channel session starts.
+
+**The message:** what the agent wants to do (the description from the call), the exact command or path in a code block, the reason. Secrets are hidden. A long command is cut in the message, the message says so, and the full text arrives as a file. If the file cannot be delivered or the command is longer than 100,000 characters, the agent gets a deny and no buttons are shown.
+
+**Safety:**
+
+- Only an Allow press by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows.
+- Plugin not running, an error, an unreadable answer, the wait is over – always a deny. The agent gets the deny text and carries on; the Telegram message is marked «Истёк».
+- A second press or a button on an old message changes nothing. Two requests at once are two messages, each decided on its own.
+- There is no "always allow": the hook writes no rules.
+
+**Limits:**
+
+- When the dialog is answered in the terminal, Claude Code stops the hook, the hook withdraws the request, and the message is marked «Закрыт». This works when the hook receives an ordinary stop signal (`SIGTERM`, `SIGINT`, `SIGHUP`). If the process is killed without a signal, or Claude Code does not stop the hook, the message keeps its buttons until the wait is over; a press on it starts nothing beyond the decision already taken in the terminal.
+- The `PermissionRequest` event does not fire in headless mode (`claude -p`) – there are no dialogs there.
+- The event carries no reason for the dialog, so the message shows a general line: "Claude Code сам запросил подтверждение".
+- Dialogs for which Claude Code sends no event do not reach Telegram – they stay visible in the terminal only.
+
+**Check on your Claude Code version.** The event's behaviour depends on the version. In a test session with its own settings directory (`CLAUDE_CONFIG_DIR`), add a `PermissionRequest` hook with the command `cat >> /path/to/probe.jsonl`, start `claude --permission-mode bypassPermissions` in an empty project and ask it to write a file into that project's `.claude/` or `.git/` directory. If the dialog appears and `probe.jsonl` gets a line, the event fires; the line shows all of its fields.
+
 ### Secret-path allowlist for the permission gate (`DASHI_SECRET_PATH_ALLOWLIST`)
 
 The PreToolUse permission gate (`scripts/permission-gate-hook.ts`) hard-denies any Bash command that references a secret path (`*.key`, `secrets/`, `.env`, …). If an agent legitimately needs to check that a key file is present — e.g. a root-owned broker reads the key itself and the agent must never see it — set, in the environment of the channel process:
