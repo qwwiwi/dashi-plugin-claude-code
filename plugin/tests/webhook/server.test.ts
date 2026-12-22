@@ -1354,5 +1354,20 @@ describe('POST /hooks/agent — hook events feed the dialog watchdog', () => {
     })
     expect(resp.status).toBe(200)
     expect(seen).toEqual(['164795011'])
+
+    // The two events only the live message consumes count as well.
+    const compact = await fetch(url(h, '/hooks/agent'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WEBHOOK_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId: 164795011,
+        hook_event_name: 'PreCompact',
+        session_id: 's1',
+        transcript_path: '/tmp/t.jsonl',
+        cwd: '/tmp',
+      }),
+    })
+    expect(compact.status).toBe(200)
+    expect(seen).toEqual(['164795011', '164795011'])
   })
 })

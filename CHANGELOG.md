@@ -39,8 +39,8 @@ retroactively marks the state of `main` on 2026-06-14.
     on a Telegram 400 parse refusal.
   - Live message: a 429 on a live-message call silences the live message and
     other background calls for `retry_after`; a reply made meanwhile goes out
-    at once and keeps all its attempts (this replaces «waits the same
-    `retry_after`» below). An event without a turn id later than 15 minutes
+    at once and keeps all its attempts (it used to wait the same
+    `retry_after`). An event without a turn id later than 15 minutes
     after the owner message opens nothing. The HTML form of a fold waits for
     the gap and the caps like any other call.
   - Permission card and redaction: configured secrets are masked before the
@@ -55,7 +55,7 @@ retroactively marks the state of `main` on 2026-06-14.
   live-message call stays out of the per-chat reply queue, takes no token a
   reply needs and goes out only when no reply waits and the chat budget is
   full; a 429 on it silences the live message for `retry_after`, and a reply
-  made meanwhile waits the same `retry_after` and keeps all its attempts. Step
+  made meanwhile goes out at once and keeps all its attempts. Step
   descriptions pass the masking of ordinary replies (patterns and the exact
   values of our secrets), and a description with a path, a command, an address
   or an id in any alphabet falls back to the fixed label. Events of the live

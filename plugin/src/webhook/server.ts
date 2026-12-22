@@ -463,6 +463,12 @@ async function handleRequest(
       reply(res, 404, { error: `agent '${hook.agentId}' not found` })
       return
     }
+    // Proof for the dialog watchdog that the session's hooks work.
+    try {
+      deps.onHookEvent?.(String(hook.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
     try {
       const subagent = hook.agent_id !== undefined
       const promptId = (hook as { prompt_id?: unknown }).prompt_id
