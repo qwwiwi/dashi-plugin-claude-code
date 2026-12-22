@@ -65,6 +65,7 @@ const REMINDER_2_MS = 60 * MINUTE
 const GONE_GRACE_MS = 12_000
 // Caps on what the watchdog may send, whatever the screen does.
 const TEXT_ALERT_GAP_MS = MINUTE
+const RETRY_GAP_MS = MINUTE
 const TEXT_ALERTS_PER_HOUR = 6
 const CARDS_PER_HOUR = 20
 // Trigger C.
@@ -80,6 +81,10 @@ interface Track {
   alertedAt: number | undefined
   messageId: number | undefined
   reminders: 0 | 1 | 2
+  /** After a refused send: no new try before this time. */
+  retryAt: number
+  /** The owner was already told during this unbroken wait. */
+  told: boolean
   /** When the dialog was last missing from the screen, if it is now. */
   goneSince: number | undefined
 }
@@ -124,9 +129,17 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
 
   async function onDialog(det: Exclude<Detection, { kind: 'none' }>, t: number): Promise<void> {
     if (track === undefined || track.fingerprint !== det.fingerprint) {
+      // A dialog whose text changes from round to round (a spinner, a counter)
+      // is still one wait: the clock keeps running until the owner is told.
+      // Once told, a changed screen must stay for the full time to be a new
+      // dialog, so a spinner cannot earn a second message.
+      const unbroken = track !== undefined && track.goneSince === undefined
+      const told = unbroken && track !== undefined && (track.told || track.alertedAt !== undefined)
       track = {
         fingerprint: det.fingerprint,
-        since: t,
+        since: unbroken && !told && track !== undefined ? track.since : t,
+        told,
+        retryAt: 0,
         alertedAt: undefined,
         messageId: undefined,
         reminders: 0,
@@ -138,7 +151,21 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
     // The question already has its card: the ask hook's or the gate's.
     if (deps.pendingCards()) return
 
+    // The card was closed (a press met an unreadable or changed screen) but
+    // its menu is still what blocks the session: send a fresh one.
+    if (
+      det.kind === 'menu' &&
+      relay !== undefined &&
+      tr.alertedAt !== undefined &&
+      relay.openFingerprint() !== det.fingerprint &&
+      t - tr.alertedAt >= RETRY_GAP_MS
+    ) {
+      tr.alertedAt = undefined
+      tr.reminders = 0
+    }
+
     if (tr.alertedAt === undefined) {
+      if (t < tr.retryAt) return
       const waited = t - tr.since
       if (det.kind === 'menu' && relay !== undefined) {
         if (waited < deps.menuAfterMs || !underCap(cardTimes, CARDS_PER_HOUR, 0, t)) return
@@ -146,7 +173,12 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
         tr.alertedAt = t
         cardTimes.push(t)
         tr.messageId = await relay.open(det)
-        if (tr.messageId === undefined) tr.alertedAt = undefined
+        if (tr.messageId === undefined) {
+          // Not delivered: it does not count against the cap.
+          tr.alertedAt = undefined
+          tr.retryAt = t + RETRY_GAP_MS
+          cardTimes.pop()
+        }
         return
       }
       if (waited < deps.afterMs || !underCap(textAlertTimes, TEXT_ALERTS_PER_HOUR, TEXT_ALERT_GAP_MS, t)) return
@@ -156,9 +188,11 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
       const alert = buildScreenAlert(det.text, deps.secrets)
       tr.messageId = await send(alert.html, { keyboard: alert.keyboard })
       if (tr.messageId === undefined) {
-        // Not delivered: the owner still knows nothing. The next try waits
-        // for the gap between text alerts.
+        // Not delivered: the owner still knows nothing, and the try does
+        // not count against the cap.
         tr.alertedAt = undefined
+        tr.retryAt = t + RETRY_GAP_MS
+        textAlertTimes.pop()
         return
       }
       log.info('dialog watchdog: screen alert sent', { kind: det.kind })
@@ -166,8 +200,10 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
     }
 
     const blocked = t - tr.alertedAt
+    // After a long pause (a pending card, a sleeping host) only the later
+    // reminder goes out, never both in a row.
     const due: 0 | 1 | 2 =
-      tr.reminders === 0 && blocked >= REMINDER_1_MS ? 1 : tr.reminders === 1 && blocked >= REMINDER_2_MS ? 2 : 0
+      tr.reminders < 2 && blocked >= REMINDER_2_MS ? 2 : tr.reminders === 0 && blocked >= REMINDER_1_MS ? 1 : 0
     if (due === 0) return
     tr.reminders = due
     await send(reminderText(due), tr.messageId !== undefined ? { replyTo: tr.messageId } : {})

@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { detectDialog, type MenuDialog } from '../../src/dialogs/detector.js'
 import { createDialogRelay, type DialogCallbackContext, type DialogRelay } from '../../src/dialogs/relay.js'
+import { menuKeyboard } from '../../src/dialogs/ui.js'
 import { quietLog, screen } from './helpers.js'
 
 const OWNER = 164795011
@@ -159,6 +160,15 @@ describe('the card', () => {
     expect(r.sent.length).toBe(1)
   })
 
+  test('a long option name is redacted before it is cut', async () => {
+    const secret = 'wh-9f3c1a7e-55b2-4d0e-8a61-c0ffee123456'
+    const text = screen('resume').replace('Touch a.txt file', `deploy notes, the webhook secret for prod is ${secret}`)
+    const dialog = detectDialog(text, 'test-pane') as MenuDialog
+    const kb = menuKeyboard(dialog, 'abcde', [secret])
+    expect(JSON.stringify(kb)).not.toContain('wh-9f3c')
+    expect(kb.inline_keyboard[0]![0]!.text.length).toBeLessThanOrEqual(60)
+  })
+
   test('a secret in an option name is hidden', async () => {
     const leaked = screen('resume').replace('Touch a.txt file', 'Use sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA now')
     const r = rig(leaked)
@@ -217,12 +227,17 @@ describe('a press', () => {
     expect(r.toasts).toEqual(['Уже неактуально'])
   })
 
-  test('the capture fails: no key', async () => {
-    const r = rig(screen('model'))
+  test('the capture fails: no key, and the card stays for the next try', async () => {
+    const r = rig(modelScreen(4))
+    playModelPicker(r, 4)
     const { id } = await r.open()
     r.pane.text = ''
-    await r.tap(`dlg:${id}:o1`)
+    await r.tap(`dlg:${id}:o4`)
     expect(r.keys).toEqual([])
+    expect(r.toasts[0]).toContain('Не получилось')
+    r.pane.text = modelScreen(4)
+    await r.tap(`dlg:${id}:o4`)
+    expect(r.keys).toEqual(['enter'])
   })
 
   test('the cursor did not land on the option: no Enter, the card stays open', async () => {
@@ -393,6 +408,16 @@ describe('a dialog that grants something', () => {
     await r.tap(`dlg:${id}:c1`)
     expect(r.keys).toEqual(['down', 'enter'])
     expect(r.edits[r.edits.length - 1]!.text).toContain('<b>Выбрано: Да, доверяю этой папке</b>')
+  })
+
+  test('a failed try gives the options back, not a dead confirmation', async () => {
+    const r = rig(trustScreen(0))
+    // Arrows do nothing in this terminal.
+    const { id } = await r.open()
+    await r.tap(`dlg:${id}:o1`)
+    await r.tap(`dlg:${id}:c1`)
+    expect(r.keys).toEqual(['down'])
+    expect(r.edits[r.edits.length - 1]!.keyboard.length).toBe(2)
   })
 
   test('a confirmation that was not asked for: no key', async () => {

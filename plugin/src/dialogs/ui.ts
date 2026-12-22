@@ -99,8 +99,13 @@ export function menuCardHead(dialog: MenuDialog, opts: MenuCardOpts): string {
   return lines.join('\n')
 }
 
+const MAX_LABEL = 60
+
+// Secrets are hidden first, the cut comes after: a cut secret no longer
+// looks like one.
 export function optionLabel(dialog: MenuDialog, index: number, secrets: ReadonlyArray<string>): string {
-  return redactSecrets(dialog.options[index]?.label ?? '', secrets)
+  const label = redactSecrets(dialog.options[index]?.label ?? '', secrets)
+  return label.length > MAX_LABEL ? `${label.slice(0, MAX_LABEL - 1)}…` : label
 }
 
 export function menuKeyboard(dialog: MenuDialog, id: string, secrets: ReadonlyArray<string>): InlineKeyboardLike {
@@ -135,6 +140,8 @@ export function chosenLine(dialog: MenuDialog, index: number, secrets: ReadonlyA
 }
 
 const MAX_SCREEN_CHARS = 1800
+// The escaped text must leave room for the other lines of one message (4096).
+const MAX_SCREEN_HTML = 3600
 
 export interface ScreenAlert {
   html: string
@@ -146,6 +153,7 @@ export interface ScreenAlert {
 export function buildScreenAlert(text: string, secrets: ReadonlyArray<string>): ScreenAlert {
   let shown = redactSecrets(text, secrets)
   if (shown.length > MAX_SCREEN_CHARS) shown = `…\n${shown.slice(shown.length - MAX_SCREEN_CHARS)}`
+  while (escapeHtml(shown).length > MAX_SCREEN_HTML) shown = `…\n${shown.slice(Math.ceil(shown.length / 4))}`
   return {
     html: [
       `<b>Сессия ждёт ответа на экране</b>`,

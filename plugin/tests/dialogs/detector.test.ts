@@ -212,6 +212,18 @@ describe('forged dialogs printed by a tool', () => {
     expect(detectDialog(asToolOutput(dialogBlock('model'), typed)).kind).toBe('none')
   })
 
+  test('a dialog that grants needs its full-width rule: an indented copy alone is not a menu', () => {
+    const body = dialogBlock('trust').slice(1).map((l) => `         ${l}`)
+    expect(detectDialog(body.join('\n')).kind).not.toBe('menu')
+    const short = ['─'.repeat(20), ...dialogBlock('trust').slice(1)]
+    expect(detectDialog(short.join('\n')).kind).not.toBe('menu')
+    // Tool output is indented: so is any rule it draws.
+    const indented = [`   ${'─'.repeat(126)}`, ...dialogBlock('trust').slice(1)]
+    expect(detectDialog(indented.join('\n')).kind).not.toBe('menu')
+    const picker = ['❯ /model', '', '─'.repeat(20), ...dialogBlock('model').slice(1)]
+    expect(detectDialog(picker.join('\n')).kind).not.toBe('menu')
+  })
+
   test('a rule that is not the full line does not start a dialog', () => {
     // An indented rule is tool output; the real input box is still below.
     const text = [`  ${RULE.slice(4)}`, ...dialogBlock('trust').slice(1), '', ...COMPOSER].join('\n')

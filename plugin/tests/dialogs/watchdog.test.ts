@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { createDialogRelay } from '../../src/dialogs/relay.js'
+import { createDialogRelay, type DialogRelay } from '../../src/dialogs/relay.js'
 import { createDialogWatchdog, type DialogWatchdog } from '../../src/dialogs/watchdog.js'
 import { COMPOSER, asToolOutput, dialogBlock, quietLog, screen } from './helpers.js'
 
@@ -21,6 +21,7 @@ interface Message {
 
 interface Rig {
   dog: DialogWatchdog
+  relay: DialogRelay | undefined
   messages: Message[]
   keys: string[]
   pane: { text: string }
@@ -98,7 +99,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
       clock.now += POLL
     }
   }
-  return { dog, messages, keys, pane, cards, net, clock, run }
+  return { dog, relay, messages, keys, pane, cards, net, clock, run }
 }
 
 const BUSY = screen('idle').replace('(shift+tab to cycle)', '(shift+tab to cycle) · esc to interrupt')
@@ -222,6 +223,49 @@ describe('a dialog on the screen and no card for it', () => {
     expect(r.messages.length).toBe(1)
   })
 
+  test('sends Telegram refused do not use up the hourly cap', async () => {
+    const r = rig(screen('permissions'))
+    r.net.down = true
+    await r.run(8 * MINUTE)
+    r.net.down = false
+    await r.run(2 * MINUTE)
+    expect(r.messages.length).toBe(1)
+  })
+
+  test('a dialog whose text keeps changing is still reported', async () => {
+    const r = rig(screen('permission'))
+    const frames = ['Waiting.', 'Waiting..', 'Waiting...', 'Waiting']
+    for (let i = 0; i < 24; i++) {
+      r.pane.text = screen('permission').replace('Do you want to proceed?', `Do you want to proceed? ${frames[i % 4]}`)
+      await r.run(POLL)
+    }
+    expect(r.messages.length).toBe(1)
+  })
+
+  test('a mode line quoted inside a real dialog does not hide it', async () => {
+    const r = rig(screen('permission').replace('╌\n touch a.txt\n', '╌\n touch a.txt # ? for shortcuts (shift+tab to cycle)\n'))
+    await r.run(MINUTE)
+    expect(r.messages.length).toBe(1)
+  })
+
+  test('after a long pause the two reminders do not come together', async () => {
+    const r = rig(screen('permissions'))
+    await r.run(MINUTE)
+    r.cards.pending = true
+    await r.run(70 * MINUTE)
+    r.cards.pending = false
+    await r.run(5 * MINUTE)
+    expect(r.messages.length).toBe(2)
+    expect(r.messages[1]!.text).toContain('уже час')
+  })
+
+  test('a screen full of markup still fits one message', async () => {
+    const r = rig(screen('permission').replace('╌\n touch a.txt\n', `╌\n ${'a && b < c > d '.repeat(200)}\n`))
+    await r.run(MINUTE)
+    expect(r.messages.length).toBe(1)
+    expect(r.messages[0]!.text.length).toBeLessThanOrEqual(4096)
+  })
+
   test('a secret on the screen is hidden', async () => {
     const r = rig(screen('permission').replace('touch a.txt\n', 'curl -H hunter2-very-secret x\n'))
     await r.run(MINUTE)
@@ -255,6 +299,26 @@ describe('menus', () => {
     expect(r.messages[0]!.text).toContain('<b>Сессия ждёт выбора</b>')
     expect(r.messages[0]!.buttons.every((b) => b.startsWith('dlg:'))).toBe(true)
     expect(r.keys).toEqual([])
+  })
+
+  test('a card Telegram refused is sent once Telegram is back, a minute apart', async () => {
+    const r = rig(screen('trust'), { relay: true })
+    r.net.down = true
+    await r.run(3 * MINUTE)
+    r.net.down = false
+    await r.run(2 * MINUTE)
+    expect(r.messages.length).toBe(1)
+    expect(r.messages[0]!.buttons.every((b) => b.startsWith('dlg:'))).toBe(true)
+  })
+
+  test('a card that was closed while its menu still blocks is sent again', async () => {
+    const r = rig(screen('model'), { relay: true })
+    await r.run(MINUTE)
+    // Another dialog takes the screen for a moment: the card is closed.
+    await r.relay!.sync({ kind: 'none' })
+    await r.run(2 * MINUTE)
+    expect(r.messages.length).toBe(2)
+    expect(r.messages[1]!.buttons.every((b) => b.startsWith('dlg:'))).toBe(true)
   })
 
   test('with the buttons switched off the same menu is text with the keypad', async () => {

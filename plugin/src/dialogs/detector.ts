@@ -78,12 +78,11 @@ export interface ScreenDialog {
 
 export type Detection = { kind: 'none' } | MenuDialog | ScreenDialog
 
-const RULE_RE = /^─{20,}$/
+const RULE_RE = /^─{40,}$/
 const PROMPT_RE = /^[❯>]/
 const MAX_SCREEN_LINES = 30
 const HINT_LINES = 12
 const MAX_OPTIONS = 9
-const MAX_LABEL = 60
 
 // What a dialog says at its bottom. Matched only under the last rule and only
 // when the input box is gone.
@@ -104,6 +103,8 @@ interface Screen {
   content: string[]
   /** All lines under the last rule. */
   block: string[]
+  /** Width of the last rule; 0 when the screen has none. */
+  ruleWidth: number
   composer: boolean
 }
 
@@ -125,13 +126,14 @@ function splitScreen(text: string): Screen {
     above: last === -1 ? [] : lines.slice(0, last),
     content: block.filter((l) => l.trim() !== ''),
     block,
+    ruleWidth: last === -1 ? 0 : lines[last]!.length,
     composer,
   }
 }
 
+// One line; the UI cuts it to the button width after the secrets are hidden.
 function clipLabel(s: string): string {
-  const one = s.replace(/\s+/g, ' ').trim()
-  return one.length > MAX_LABEL ? `${one.slice(0, MAX_LABEL - 1)}…` : one
+  return s.replace(/\s+/g, ' ').trim()
 }
 
 type Draft = Omit<MenuDialog, 'kind' | 'fingerprint' | 'text'>
@@ -392,11 +394,17 @@ const SIGNATURES: ReadonlyArray<(s: Screen) => Draft | null> = [
 export function detectDialog(paneText: string, paneId = ''): Detection {
   const s = splitScreen(paneText)
   if (s.composer || s.content.length === 0) return { kind: 'none' }
+  // Only the very last line: the same words quoted inside a dialog (in a
+  // command it asks about) must not hide the dialog.
+  const lastLine = s.content[s.content.length - 1]!
+  if (COMPOSER_FOOTER.some((f) => lastLine.includes(f))) return { kind: 'none' }
   const bottom = s.content.slice(-HINT_LINES).join('\n')
-  if (COMPOSER_FOOTER.some((f) => bottom.includes(f))) return { kind: 'none' }
+  // A menu stands under a rule drawn across the whole pane: no line of it is
+  // wider than the rule.
+  const framed = s.ruleWidth > 0 && s.content.every((l) => l.length <= s.ruleWidth)
 
   const text = s.block.slice(-MAX_SCREEN_LINES).join('\n').replace(/^\n+/, '')
-  for (const match of SIGNATURES) {
+  for (const match of framed ? SIGNATURES : []) {
     const draft = match(s)
     if (draft) {
       return {

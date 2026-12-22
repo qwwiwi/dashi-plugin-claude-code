@@ -97,6 +97,7 @@ interface Card {
 const SETTLE_MS = 500
 const STALE = 'Уже неактуально'
 const UNAUTHORIZED = 'Не авторизован'
+const UNREADABLE = 'Не получилось прочитать экран, попробуй ещё раз'
 // One sendKeys call takes at most this many keys (commands/keys.ts).
 const KEYS_PER_CALL = 5
 
@@ -167,7 +168,13 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
   // Steps 3-6 of the procedure. `target` is an option index or 'esc'.
   // Returns the text for the callback toast.
   async function apply(c: Card, target: number | 'esc', closedNote?: string): Promise<string> {
-    const before = detectDialog(await deps.capture(), deps.paneId)
+    const first = await deps.capture()
+    if (first === '') {
+      // The pane could not be read: that says nothing about the dialog.
+      c.state = 'open'
+      return UNREADABLE
+    }
+    const before = detectDialog(first, deps.paneId)
     if (before.kind !== 'menu' || before.fingerprint !== c.dialog.fingerprint) {
       await close(c, `<b>${STALE}</b>`)
       return STALE
@@ -192,7 +199,12 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
         }
       }
       await sleep(SETTLE_MS)
-      const after = detectDialog(await deps.capture(), deps.paneId)
+      const second = await deps.capture()
+      if (second === '') {
+        c.state = 'open'
+        return UNREADABLE
+      }
+      const after = detectDialog(second, deps.paneId)
       if (after.kind !== 'menu' || after.fingerprint !== c.dialog.fingerprint) {
         await close(c, `<b>${STALE}</b>`)
         return STALE
@@ -291,7 +303,10 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     }
     c.state = 'applying'
     c.confirm = undefined
-    await toast(await apply(c, action.index))
+    const said = await apply(c, action.index)
+    // Nothing was chosen and the card is open again: back to the options.
+    if (c.state === 'open' && grants) await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
+    await toast(said)
     return true
   }
 
