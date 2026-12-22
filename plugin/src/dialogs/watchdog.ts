@@ -103,6 +103,10 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
 
   let busySince: number | undefined
   let busyReported = false
+  // Time of that work spent standing on a dialog: not busy time. `dialogSince`
+  // is set while one is open. Events are still compared with `busySince`.
+  let dialogMs = 0
+  let dialogSince: number | undefined
   let lastHookAt: number | undefined
   let lastNoHooksAt: number | undefined
   // When the pane was last read successfully.
@@ -225,21 +229,31 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
 
   async function watchHooks(text: string, dialog: boolean, t: number): Promise<void> {
     // A dialog inside a turn (a permission prompt, answered) is not the end
-    // of the work: the count and the events seen so far stay.
-    if (dialog) return
+    // of the work: the count and the events seen so far stay, and the clock
+    // stands while it is open.
+    if (dialog) {
+      dialogSince ??= t
+      return
+    }
+    if (dialogSince !== undefined) {
+      if (busySince !== undefined) dialogMs += t - dialogSince
+      dialogSince = undefined
+    }
     if (classifyPane(text) !== 'busy') {
       busySince = undefined
       busyReported = false
+      dialogMs = 0
       return
     }
     busySince ??= t
-    if (busyReported || t - busySince < NO_HOOKS_AFTER_MS) return
+    const busyMs = t - busySince - dialogMs
+    if (busyReported || busyMs < NO_HOOKS_AFTER_MS) return
     if (lastHookAt !== undefined && lastHookAt >= busySince - HOOK_SLACK_MS) return
     busyReported = true
     if (lastNoHooksAt !== undefined && t - lastNoHooksAt < NO_HOOKS_GAP_MS) return
     lastNoHooksAt = t
     await send(NO_HOOKS_TEXT)
-    log.warn('dialog watchdog: session busy with no hook events', { busy_ms: t - busySince })
+    log.warn('dialog watchdog: session busy with no hook events', { busy_ms: busyMs })
   }
 
   async function tick(): Promise<void> {

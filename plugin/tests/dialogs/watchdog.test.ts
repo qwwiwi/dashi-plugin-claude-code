@@ -455,6 +455,48 @@ describe('a dialog in the middle of a turn', () => {
     expect(r.messages[0]!.text).toContain('события от неё не приходят')
   })
 
+  const noHooks = (r: Rig): number => r.messages.filter((m) => m.text.includes('события от неё не приходят')).length
+
+  test('time spent in an open dialog is not busy time: no notice as it closes', async () => {
+    const r = rig(BUSY)
+    await r.run(40 * SECOND)
+    r.pane.text = screen('permission')
+    await r.run(5 * MINUTE)
+    r.pane.text = BUSY
+    await r.run(10 * SECOND)
+    expect(noHooks(r)).toBe(0)
+    // 40 s before the dialog and 70 s after it are still short of 120 s.
+    await r.run(60 * SECOND)
+    expect(noHooks(r)).toBe(0)
+    await r.run(20 * SECOND)
+    expect(noHooks(r)).toBe(1)
+  })
+
+  test('two dialogs in one turn are both left out of the count', async () => {
+    const r = rig(BUSY)
+    for (let i = 0; i < 2; i++) {
+      await r.run(40 * SECOND)
+      r.pane.text = screen('permission')
+      await r.run(3 * MINUTE)
+      r.pane.text = BUSY
+    }
+    await r.run(30 * SECOND)
+    expect(noHooks(r)).toBe(0)
+    await r.run(20 * SECOND)
+    expect(noHooks(r)).toBe(1)
+  })
+
+  test('a hook event before a long dialog still counts after it', async () => {
+    const r = rig(BUSY)
+    await r.run(10 * SECOND)
+    r.dog.noteHookEvent()
+    r.pane.text = screen('permission')
+    await r.run(5 * MINUTE)
+    r.pane.text = BUSY
+    await r.run(10 * MINUTE)
+    expect(noHooks(r)).toBe(0)
+  })
+
   test('a session that went idle starts a new count', async () => {
     const r = rig(BUSY)
     await r.run(10 * SECOND)
