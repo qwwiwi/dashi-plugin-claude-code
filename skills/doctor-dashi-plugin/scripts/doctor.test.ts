@@ -87,6 +87,11 @@ describe('redact — no secret survives the report', () => {
     expect(redact('Authorization: Bearer abcdef.ghijk-lmnop')).toContain('Bearer <redacted>')
     expect(redact('listening on 100.104.191.127')).toContain('<ip>')
   })
+  test('masks Loore keys, bare', () => {
+    for (const key of ['loore_live_FAKEfake0000', 'loore_mgmt_FAKEfake0000']) {
+      expect(redact(`saw ${key} here`)).toBe('saw <loore-key> here')
+    }
+  })
   test('masks quoted secret values with spaces/commas/newlines (review P1)', () => {
     expect(redact('PASSWORD="abc def"')).not.toContain('abc def')
     expect(redact('PASSWORD="abc,def"')).not.toContain('abc,def')

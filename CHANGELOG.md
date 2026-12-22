@@ -15,6 +15,22 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-22
+
+### Added
+- Voice messages can be transcribed by Whisper through Loore
+  (`LOORE_API_KEY`), now the recommended way. `voice.model` keeps its values:
+  `whisper-large-v3-turbo` and `whisper-large-v3` (also `fast`, `accurate`).
+  A failed Loore transcription puts a readable reason into the
+  `transcription_error` attribute of the `<media>` tag. The key is masked in
+  logs and messages and is not passed to per-chat sessions.
+
+### Changed
+- `voice.provider` accepts `auto`, `loore`, `groq`, `none` and defaults to
+  `auto`: Loore when `LOORE_API_KEY` is set, otherwise Groq. Installations
+  with only `GROQ_API_KEY` work as before. With both keys and no explicit
+  provider Loore is used; set `"provider": "groq"` to stay on Groq.
+
 ### Fixed
 - Joined release of the live message, the screen dialogs, quotes and the
   permission card; the last review notes are closed. Install notes:

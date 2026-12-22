@@ -386,6 +386,7 @@ describe('TmuxSessionPool end-to-end env sanitization', () => {
     // Restore any forbidden test vars we set.
     delete process.env.TELEGRAM_BOT_TOKEN
     delete process.env.OPENAI_API_KEY
+    delete process.env.LOORE_API_KEY
     delete process.env.GBRAIN_SECRET
     delete process.env.MULTICHAT_TEST_ALLOWLIST_KEY
     if (fixture !== undefined) cleanupFakeTmux(fixture)
@@ -430,6 +431,30 @@ describe('TmuxSessionPool end-to-end env sanitization', () => {
     expect(env).not.toMatch(/^TELEGRAM_BOT_TOKEN=/m)
     expect(env).not.toMatch(/^OPENAI_API_KEY=/m)
     expect(env).not.toMatch(/^GBRAIN_SECRET=/m)
+  })
+
+  test('LOORE_API_KEY is warned about and never reaches the child session', async () => {
+    if (fixture === undefined) throw new Error('fixture missing')
+    const key = 'loore_live_FAKEpoolTest0000'
+    process.env.LOORE_API_KEY = key
+    const warned: unknown[] = []
+    const pool = new TmuxSessionPool({
+      policy: makePolicy('555'),
+      stateDir: fixture.stateDir,
+      workspaceDir: '/tmp/ws',
+      chatsBasePath: '/tmp/ws/chats',
+      claudeBinary: 'claude',
+      logger: { ...nopLogger(), warn: (_msg: string, ctx?: Record<string, unknown>) => warned.push(ctx?.var) },
+    })
+
+    await pool.getOrSpawn('555')
+
+    const argv = readFileSync(fixture.argvLog, 'utf8')
+    const env = readFileSync(fixture.envLog, 'utf8')
+    expect(argv).not.toContain(key)
+    expect(env).not.toContain(key)
+    expect(env).not.toMatch(/^LOORE_API_KEY=/m)
+    expect(warned).toContain('LOORE_API_KEY')
   })
 
   test('allowlisted vars (PATH, HOME, USER) DO reach the tmux child env', async () => {

@@ -17,10 +17,10 @@ type InboundTelegramMessage = Message & LegacyForward & { guest_bot_caller_user?
 type ChatIdentity = {
   id: number
   type: string
-  title?: string
-  username?: string
-  first_name?: string
-  last_name?: string
+  title?: string | undefined
+  username?: string | undefined
+  first_name?: string | undefined
+  last_name?: string | undefined
 }
 
 const FILE_URL = /https?:\/\/([^\s<>"'/?#]+)\/file\/bot([^\s<>"'\\]+)/gi
@@ -109,7 +109,7 @@ export function isTelegramForward(message: InboundTelegramMessage): boolean {
     || message.forward_date !== undefined
 }
 
-function forwardOrigin(message: InboundTelegramMessage, clean: (value: string) => string) {
+function forwardOrigin(message: Omit<InboundTelegramMessage, 'reply_to_message'>, clean: (value: string) => string) {
   if (message.forward_origin) return modernOrigin(message.forward_origin, clean)
   if (!isTelegramForward(message)) return undefined
 

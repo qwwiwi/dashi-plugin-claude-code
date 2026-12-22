@@ -605,13 +605,52 @@ When the agent needs the bytes, it calls the `download_attachment(file_id, chat_
 
 ### Voice → transcription
 
-`maybeTranscribeVoice` (`src/telegram/media.ts`) transcribes via **Groq Whisper** (an OpenAI-compatible endpoint):
+The bot turns a voice message into text, and the agent reads it like a normal message. A Whisper model does the recognition. **The audio itself is sent to the service you choose for recognition.** The recommended service is Loore; Groq is the alternative.
 
-- **What to use:** the `GROQ_API_KEY` variable. The model is `config.voice.model` (a working pick: `whisper-large-v3-turbo`), the language is `config.voice.language` (e.g. `ru`).
-- Endpoint: `POST https://api.groq.com/openai/v1/audio/transcriptions`, `response_format=text`.
-- Hard cap 25 MB (Groq's limit), checked against Telegram metadata **before** downloading.
-- Telegram serves voice as `.oga` (Ogg/Opus) — Groq rejects that extension, so the file is renamed to `.ogg` before upload.
-- The key is redacted from any error messages. Exceptions are not propagated — the descriptor always carries a status.
+#### Loore (recommended): step by step
+
+1. Sign up: <https://loore.ai/register>.
+2. Open <https://app.loore.ai/cabinet/management-keys>, press «Создать ключ» (create key) and choose **«Ключ агента»** (agent key), not «Главный ключ» (main key). The key begins with `loore_live_` and is shown **once** – copy it right away. Tip: make a separate key for the bot and give it a spending limit.
+3. Open the plugin's env file – the `channel.env` that holds the bot token (after `./install.sh` it is `~/.claude/channels/<agent-name>/channel.env`) – and add one line without quotes or spaces:
+
+   ```bash
+   LOORE_API_KEY=loore_live_your_key
+   ```
+
+   The key gives access to your coins: do not send it to the bot in a chat and do not commit it to git.
+4. Restart the bot. Linux: `sudo systemctl restart channel-<agent-name>`. macOS: `launchctl kickstart -k gui/$(id -u)/com.dashi-plugin.channel-<agent-name>`. If you launch it by hand, stop it and start it again after reloading the env file.
+5. Check: send the bot a voice message saying «repeat word for word what I said». The agent should repeat your words.
+
+**Models and prices.** Coins are spent from your Loore balance per **started** minute, and only when text comes back (silence is free):
+
+| Model | `voice.model` in `config.json` | Price |
+|---|---|---|
+| Whisper Large V3 Turbo (default) | `whisper-large-v3-turbo` or `fast` | 1 coin per started minute |
+| Whisper Large V3 | `whisper-large-v3` or `accurate` | 2 coins per started minute |
+
+Limits: a file up to 25 MB, a recording up to 30 minutes. The language comes from `voice.language` (default `ru`) and is sent only when it is two letters.
+
+**If it fails.** The agent sees `transcription_status="failed"` and the reason in `transcription_error`: the key is wrong or revoked, not enough coins (top up at Loore), the key has no right to this tool, too many requests, the service is temporarily unavailable. The bot does not retry by itself (so you are not charged twice), never confirms a paid call for you and never sends the audio to the other service. A management key (`loore_mgmt_…`) cannot transcribe – you need the agent key.
+
+#### Groq (alternative)
+
+If Groq is already set up, change nothing: with only `GROQ_API_KEY` everything works as before. The model is `voice.model` (`whisper-large-v3-turbo`), the language is `voice.language`, the request goes to `POST https://api.groq.com/openai/v1/audio/transcriptions`.
+
+#### Which service is used
+
+`voice.provider` in `config.json`:
+
+- `auto` (default) – Loore when `LOORE_API_KEY` is set; otherwise Groq when `GROQ_API_KEY` is set;
+- `loore` or `groq` – that service only;
+- `none` – transcription is off.
+
+If both keys are set and you want Groq, put `"voice": { "provider": "groq" }` into `config.json`.
+
+#### What else the plugin does (`src/telegram/media.ts`)
+
+- The size is checked against Telegram metadata **before** downloading.
+- Telegram serves voice as `.oga` (Ogg/Opus); the file is renamed to `.ogg` before upload.
+- Keys are cut out of error messages and logs and are not passed to per-chat sessions. Exceptions are not propagated – the descriptor always carries a status.
 
 The result in the prompt:
 
@@ -619,7 +658,7 @@ The result in the prompt:
 <media kind="voice" mime="audio/ogg" duration_sec="5" transcript="hi operator" transcription_status="ok" />
 ```
 
-Without `GROQ_API_KEY` → `transcription_status="missing_key"` (no error — Claude decides whether to ask you to enable it).
+Without a suitable key → `transcription_status="missing_key"` (no error – Claude decides whether to ask you to enable it).
 
 ---
 
@@ -670,7 +709,7 @@ Defence is layered — several independent barriers:
 
 **Anti-spoof addressing** (`src/telegram/addressing.ts`). In groups the bot reacts only to an explicit @mention or a reply-to one of its own messages (validated by `is_bot` + username). `mention_allowlist` further restricts who may summon the bot at all. An empty allowlist = no one. Forged reply metadata does not bypass the check.
 
-**Secret redaction** (`src/safety/redact.ts`). Before sending, and in the mirror, the following are masked: the Telegram bot token, Groq/OpenAI/GitHub PAT/Resend/Slack keys, Firebase private_key/client_email, `Bearer …`, query-string tokens (`?token=`, `&api_key=`), IPv4 (middle octets), secret paths (`secrets/***`), the Supabase host, and any long token (≥24 chars). Masking is idempotent.
+**Secret redaction** (`src/safety/redact.ts`). Before sending, and in the mirror, the following are masked: the Telegram bot token, Loore/Groq/OpenAI/GitHub PAT/Resend/Slack keys, Firebase private_key/client_email, `Bearer …`, query-string tokens (`?token=`, `&api_key=`), IPv4 (middle octets), secret paths (`secrets/***`), the Supabase host, and any long token (≥24 chars). Masking is idempotent.
 
 **Path traversal** (`src/security/paths.ts`). `resolveInsideWorkspace()` canonicalizes the path via `realpathSync` (resolving symlinks) and requires the file to live inside the workspace — otherwise a user-facing error without a stack trace. A 50 MB cap per attachment.
 
@@ -725,7 +764,7 @@ cd dashi-plugin-claude-code/plugin && bun install
 # 4. config + token
 cp ../examples/channel.env.example ~/.claude-lab/myagent/secrets/channel.env
 chmod 600 ~/.claude-lab/myagent/secrets/channel.env
-$EDITOR ~/.claude-lab/myagent/secrets/channel.env   # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, GROQ_API_KEY
+$EDITOR ~/.claude-lab/myagent/secrets/channel.env   # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, LOORE_API_KEY (voice messages, see section 7)
 
 # 5. Launch (production variant — Claude Code hosts the runtime)
 set -a; . ~/.claude-lab/myagent/secrets/channel.env; set +a

@@ -596,13 +596,52 @@ Runtime-управление: `/mirror on|off|status` без рестарта п
 
 ### Голосовые → транскрибация
 
-`maybeTranscribeVoice` (`src/telegram/media.ts`) транскрибирует через **Groq Whisper** (OpenAI-совместимый endpoint):
+Бот превращает голосовое сообщение в текст, и агент читает его как обычное. Распознаёт модель Whisper. **Само аудио отправляется на распознавание в выбранный вами сервис.** Рекомендуемый сервис – Loore, альтернатива – Groq.
 
-- **Что использовать:** переменная `GROQ_API_KEY`. Модель — `config.voice.model` (рабочий выбор: `whisper-large-v3-turbo`), язык — `config.voice.language` (например `ru`).
-- Endpoint: `POST https://api.groq.com/openai/v1/audio/transcriptions`, `response_format=text`.
-- Hard-cap 25 MB (лимит Groq), проверяется по Telegram-метаданным **до** скачивания.
-- Telegram отдаёт голос как `.oga` (Ogg/Opus) — Groq отвергает это расширение, поэтому файл переименовывается в `.ogg` перед загрузкой.
-- Ключ редактится из любых сообщений об ошибках. Исключения не пробрасываются — дескриптор всегда несёт статус.
+#### Loore (рекомендуется): по шагам
+
+1. Зарегистрируйтесь: <https://loore.ai/register>.
+2. Откройте <https://app.loore.ai/cabinet/management-keys>, нажмите «Создать ключ» и выберите **«Ключ агента»** (не «Главный ключ»). Ключ начинается с `loore_live_` и показывается **один раз** – сразу скопируйте его. Совет: сделайте для бота отдельный ключ и задайте ему лимит расходов.
+3. Откройте env-файл плагина – тот `channel.env`, где лежит токен бота (после `./install.sh` это `~/.claude/channels/<имя-агента>/channel.env`), – и добавьте строку без кавычек и пробелов:
+
+   ```bash
+   LOORE_API_KEY=loore_live_ваш_ключ
+   ```
+
+   Ключ – это доступ к вашим монетам: не присылайте его боту в чат и не коммитьте в git.
+4. Перезапустите бота. Linux: `sudo systemctl restart channel-<имя-агента>`. macOS: `launchctl kickstart -k gui/$(id -u)/com.dashi-plugin.channel-<имя-агента>`. Если запускаете вручную – остановите и запустите заново, снова загрузив env-файл.
+5. Проверка: отправьте боту голосовое «повтори дословно, что я сказал». Агент должен повторить ваши слова.
+
+**Модели и цены.** Монеты списываются с вашего баланса Loore за каждую **начатую** минуту и только если вернулся текст (тишина бесплатна):
+
+| Модель | `voice.model` в `config.json` | Цена |
+|---|---|---|
+| Whisper Large V3 Turbo (по умолчанию) | `whisper-large-v3-turbo` или `fast` | 1 монета за начатую минуту |
+| Whisper Large V3 | `whisper-large-v3` или `accurate` | 2 монеты за начатую минуту |
+
+Ограничения: файл до 25 МБ, запись до 30 минут. Язык берётся из `voice.language` (по умолчанию `ru`) и передаётся, только если это две буквы.
+
+**Если не получилось.** Агент видит `transcription_status="failed"` и причину в `transcription_error`: ключ неверный или отозван, не хватает монет (пополните баланс в Loore), у ключа нет права на этот инструмент, слишком частые запросы, сервис временно недоступен. Бот не повторяет запрос сам (чтобы не списать дважды), не подтверждает платные вызовы за вас и не отправляет аудио в другой сервис. Управляющий ключ (`loore_mgmt_…`) распознавать не умеет – нужен «Ключ агента».
+
+#### Groq (альтернатива)
+
+Если у вас уже настроен Groq, менять ничего не нужно: при одном `GROQ_API_KEY` всё работает как раньше. Модель берётся из `voice.model` (`whisper-large-v3-turbo`), язык – из `voice.language`, запрос идёт на `POST https://api.groq.com/openai/v1/audio/transcriptions`.
+
+#### Какой сервис выбирается
+
+`voice.provider` в `config.json`:
+
+- `auto` (по умолчанию) – Loore, если задан `LOORE_API_KEY`; иначе Groq, если задан `GROQ_API_KEY`;
+- `loore` или `groq` – только этот сервис;
+- `none` – распознавание выключено.
+
+Если заданы оба ключа, а нужен Groq, напишите в `config.json`: `"voice": { "provider": "groq" }`.
+
+#### Что ещё делает плагин (`src/telegram/media.ts`)
+
+- Размер проверяется по Telegram-метаданным **до** скачивания.
+- Telegram отдаёт голос как `.oga` (Ogg/Opus), файл переименовывается в `.ogg` перед загрузкой.
+- Ключи вырезаются из сообщений об ошибках и логов и не передаются в per-chat сессии. Исключения не пробрасываются – дескриптор всегда несёт статус.
 
 Результат в промпте:
 
@@ -610,7 +649,7 @@ Runtime-управление: `/mirror on|off|status` без рестарта п
 <media kind="voice" mime="audio/ogg" duration_sec="5" transcript="привет мой вождь" transcription_status="ok" />
 ```
 
-Без `GROQ_API_KEY` → `transcription_status="missing_key"` (без ошибки — Claude сам решает, попросить ли включить).
+Без подходящего ключа → `transcription_status="missing_key"` (без ошибки – Claude сам решает, попросить ли включить).
 
 ---
 
@@ -661,7 +700,7 @@ Runtime-управление: `/mirror on|off|status` без рестарта п
 
 **Anti-spoof addressing** (`src/telegram/addressing.ts`). В группах бот реагирует только на явный @mention или reply-to на собственное сообщение (валидируется `is_bot` + username). `mention_allowlist` дополнительно ограничивает, кто вообще может звать бота. Пустой allowlist = никто. Подставные reply-метаданные не обходят проверку.
 
-**Redact секретов** (`src/safety/redact.ts`). Перед отправкой и в mirror маскируются: Telegram bot-token, ключи Groq/OpenAI/GitHub PAT/Resend/Slack, Firebase private_key/client_email, `Bearer …`, query-string токены (`?token=`, `&api_key=`), IPv4 (средние октеты), secret-пути (`secrets/***`), Supabase host, и любой длинный токен (≥24 символов). Маскирование идемпотентно.
+**Redact секретов** (`src/safety/redact.ts`). Перед отправкой и в mirror маскируются: Telegram bot-token, ключи Loore/Groq/OpenAI/GitHub PAT/Resend/Slack, Firebase private_key/client_email, `Bearer …`, query-string токены (`?token=`, `&api_key=`), IPv4 (средние октеты), secret-пути (`secrets/***`), Supabase host, и любой длинный токен (≥24 символов). Маскирование идемпотентно.
 
 **Path traversal** (`src/security/paths.ts`). `resolveInsideWorkspace()` канонизирует путь через `realpathSync` (резолвит симлинки) и требует, чтобы файл лежал внутри workspace — иначе user-facing ошибка без стека. Cap 50 MB на вложение.
 
@@ -716,7 +755,7 @@ cd dashi-plugin-claude-code/plugin && bun install
 # 4. config + токен
 cp ../examples/channel.env.example ~/.claude-lab/myagent/secrets/channel.env
 chmod 600 ~/.claude-lab/myagent/secrets/channel.env
-$EDITOR ~/.claude-lab/myagent/secrets/channel.env   # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, GROQ_API_KEY
+$EDITOR ~/.claude-lab/myagent/secrets/channel.env   # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, LOORE_API_KEY (голосовые, см. раздел 7)
 
 # 5. Запуск (production-вариант — Claude Code держит runtime)
 set -a; . ~/.claude-lab/myagent/secrets/channel.env; set +a

@@ -43,6 +43,8 @@ const TELEGRAM_TOKEN_RE = /\d{8,12}:[A-Za-z0-9_-]{30,}/g
 // Provider API keys. Each shape is well-known and the prefix anchors the
 // match so we don't collide with random base64 in URLs.
 const GROQ_KEY_RE = /gsk_[A-Za-z0-9]{40,}/g
+// Loore agent and management keys. A bare prefix in help text stays readable.
+const LOORE_KEY_RE = /loore_(?:live|mgmt)_[A-Za-z0-9_-]{4,}/g
 const OPENAI_PROJ_RE = /sk-proj-[A-Za-z0-9_-]{20,}/g
 const OPENAI_RE = /sk-[A-Za-z0-9_-]{20,}/g
 const GITHUB_PAT_RE = /ghp_[A-Za-z0-9]{30,}/g
@@ -272,6 +274,7 @@ const RULES: ReadonlyArray<RedactionRule> = [
   // 1. Provider tokens with anchored prefixes — most specific first.
   { pattern: TELEGRAM_TOKEN_RE, replacement: '[REDACTED]', kind: 'токен бота' },
   { pattern: GROQ_KEY_RE, replacement: '[REDACTED]', kind: 'ключ API' },
+  { pattern: LOORE_KEY_RE, replacement: '[REDACTED]', kind: 'ключ API' },
   { pattern: OPENAI_PROJ_RE, replacement: '[REDACTED]', kind: 'ключ API' },
   { pattern: OPENAI_RE, replacement: '[REDACTED]', kind: 'ключ API' },
   { pattern: GITHUB_PAT_RE, replacement: '[REDACTED]', kind: 'токен GitHub' },

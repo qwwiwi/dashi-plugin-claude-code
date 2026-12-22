@@ -47,7 +47,7 @@ const DEFAULT_SPAWN_WRAPPER_PATH = resolve(
 
 // Environment variables that, if present in the plugin's own env, must
 // NEVER be inherited by the spawned `claude` tmux session. Telegram /
-// Groq / gbrain credentials belong to the plugin orchestrator, not to
+// Loore / Groq / gbrain credentials belong to the plugin orchestrator, not to
 // the user-facing claude instance — leaking them gives a compromised
 // session unintended escalation paths.
 //
@@ -62,6 +62,7 @@ const SENSITIVE_ENV_VARS = [
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_WEBHOOK_TOKEN',
   'GROQ_API_KEY',
+  'LOORE_API_KEY',
   'GBRAIN_BEARER',
   'GBRAIN_API_KEY',
   'ANTHROPIC_API_KEY',

@@ -215,12 +215,12 @@ describe('handleGuestMessage', () => {
     expect(serverSpy.calls).toHaveLength(1)
     const { content, meta } = serverSpy.calls[0]!.params
     expect(meta?.guest_query_id).toBe('gq-forward')
-    const match = /<untrusted_metadata type="telegram_message">\n([^\n]+)\n<\/untrusted_metadata>/.exec(content)
+    const match = /<untrusted_metadata type="telegram_message">\n([^\n]+)\n<\/untrusted_metadata>/.exec(content!)
     expect(match).not.toBeNull()
     expect(JSON.parse(match![1]!)).toMatchObject({
       text, author_is_forwarding_user: false, forward_origin: { visibility: 'скрыт' },
     })
-    expect(content.replace(match![0]!, '')).not.toContain(text)
+    expect(content!.replace(match![0]!, '')).not.toContain(text)
   })
 
   test('allowed caller → registry entry + MCP notification with guest meta', async () => {
