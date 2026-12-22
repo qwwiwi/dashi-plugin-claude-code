@@ -51,6 +51,18 @@ retroactively marks the state of `main` on 2026-06-14.
   - `install-hooks.sh`: one run may carry the permission flags and the live
     flags together; a re-run keeps both kinds of entries, an earlier sentence
     opt-in and foreign hooks.
+  - Installer ownership: an entry is ours only by our marker or by the exact
+    path of our script in this plugin directory, never by a file name. A
+    foreign command in the same matcher group stays. An entry without a marker
+    that points at another plugin directory is no longer removed.
+  - DM Stop answer: overlapping requests of one chat and turn deliver once; a
+    repeat after a full delivery is answered `sent` without sending (in memory,
+    256 turns, 6 hours).
+  - `/live` exists only with a `live_progress` block in the config; without it
+    the text goes to the session. `TELEGRAM_LIVE_PROGRESS=0` adds no block.
+  - Watchdog: the time an open dialog stands is not counted as busy time.
+  - Permission card: the wrapper itself (`nice`, `env`, `sudo`, `nohup`, …) is
+    a program word, so a card that hides it cannot be approved.
 - Live message, review fixes before the first release. Replies come first: a
   live-message call stays out of the per-chat reply queue, takes no token a
   reply needs and goes out only when no reply waits and the chat budget is
