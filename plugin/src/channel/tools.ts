@@ -154,6 +154,11 @@ export interface SendMessageOpts {
   // locally-built 429; it is also never 429-retried in-process. The raw
   // grammY adapter builds its params explicitly, so this never hits the wire.
   background?: boolean
+  // The live message (always together with background). The rate-limited
+  // layer keeps such a call OUT of the per-chat foreground queue: it goes out
+  // only when no reply waits and the chat has spare budget, takes no token a
+  // reply needs, and its own 429 never costs a reply its retries.
+  progress?: boolean
 }
 
 export interface EditOpts {
@@ -167,6 +172,8 @@ export interface EditOpts {
   reply_markup?: InlineKeyboardLike
   // Non-essential edit (mirror / status / progress). See SendMessageOpts.background.
   background?: boolean
+  // The live message. See SendMessageOpts.progress.
+  progress?: boolean
 }
 
 // Options for calls made by a non-essential surface (the live message).
@@ -174,6 +181,8 @@ export interface EditOpts {
 // the flood gate is closed and never 429-retried in-process.
 export interface BackgroundCallOpts {
   background?: boolean
+  // The live message. See SendMessageOpts.progress.
+  progress?: boolean
 }
 
 export interface SendDocumentOpts {
