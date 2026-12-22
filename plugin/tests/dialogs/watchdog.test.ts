@@ -25,6 +25,8 @@ interface Rig {
   keys: string[]
   pane: { text: string }
   cards: { pending: boolean }
+  // Telegram refuses every send while true.
+  net: { down: boolean }
   clock: { now: number }
   // Let the clock run, one capture every 5 s.
   run(ms: number): Promise<void>
@@ -35,6 +37,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
   const keys: string[] = []
   const pane = { text: startText }
   const cards = { pending: false }
+  const net = { down: false }
   const clock = { now: 10_000_000 }
   let nextId = 100
   const telegramApi = {
@@ -43,6 +46,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
       text: string,
       o: { reply_markup?: { inline_keyboard: { callback_data?: string }[][] }; reply_to_message_id?: number },
     ) => {
+      if (net.down) throw new Error('telegram down')
       const messageId = nextId++
       messages.push({
         text,
@@ -94,7 +98,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
       clock.now += POLL
     }
   }
-  return { dog, messages, keys, pane, cards, clock, run }
+  return { dog, messages, keys, pane, cards, net, clock, run }
 }
 
 const BUSY = screen('idle').replace('(shift+tab to cycle)', '(shift+tab to cycle) · esc to interrupt')
@@ -203,6 +207,18 @@ describe('a dialog on the screen and no card for it', () => {
     await r.run(POLL)
     r.pane.text = screen('permissions')
     await r.run(10 * SECOND)
+    expect(r.messages.length).toBe(1)
+  })
+
+  test('a message Telegram refused is sent again, a minute apart, not every round', async () => {
+    const r = rig(screen('permissions'))
+    r.net.down = true
+    await r.run(3 * MINUTE)
+    expect(r.messages.length).toBe(0)
+    r.net.down = false
+    await r.run(90 * SECOND)
+    expect(r.messages.length).toBe(1)
+    await r.run(5 * MINUTE)
     expect(r.messages.length).toBe(1)
   })
 

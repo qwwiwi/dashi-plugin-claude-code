@@ -293,7 +293,7 @@ Everything below applies only if you installed the gate.
 
 Even in `bypassPermissions` mode Claude Code sometimes raises a permission dialog itself – it has built-in safety checks. The dialog shows in the terminal, the owner in Telegram does not see it, and the agent waits until somebody answers.
 
-The hook `scripts/permission-request-hook.ts` sends such a dialog to the owner's private chat: the same "Запрос подтверждения" message with Allow and Deny buttons the gate uses. The press is the answer to the dialog.
+The hook `scripts/permission-request-hook.ts` sends such a dialog to the owner's private chat: the same message the gate uses, «Нужно твоё разрешение» with the buttons «Разрешить» and «Отклонить». The press is the answer to the dialog.
 
 How it differs from the gate above: the hook **asks nothing of its own**. It fires only where Claude Code was going to ask anyway. Whatever runs without a question today keeps running without a question.
 
@@ -337,13 +337,13 @@ bash plugin/scripts/install-hooks.sh \
 
 **Restart.** Yes, once: the new plugin code and the new `settings.json` entry are picked up when the channel session starts.
 
-**The message:** what the agent wants to do ("Со слов агента" – the agent's own words, nobody checked them), the tool, the working directory, a separate line with the remaining arguments (for example `dangerouslyDisableSandbox=true`), then in a code block the exact command, the file with its new content (Write) or the change (Edit), or the whole input of any other tool, and the reason. Invisible characters show as `[U+202E]`. A long text is cut in the message, the message says so, and the full text arrives as a file. If the file cannot be delivered or the text is longer than 100,000 characters, the agent gets a deny and no buttons are shown.
+**The message:** the title «Нужно твоё разрешение», one sentence of what will happen («Агент хочет выполнить команду.»; a tool with no sentence of its own is named), the agent's own words ("Со слов агента" – nobody checked them), the working directory, a separate line with the remaining arguments (for example `dangerouslyDisableSandbox=true`), then in a code block the exact command, the file with its new content (Write) or the change (Edit), or the whole input of any other tool, the reason when one was given, and as the last line the wait: «Без ответа 5 минут – не выполняю.». The buttons are in one row: «Разрешить» (green) and «Отклонить» (red). Invisible characters show as `[U+202E]`. A long text is cut in the message, the message says so, and the full text arrives as a file. If the file cannot be delivered or the text is longer than 100,000 characters, the agent gets a deny and no buttons are shown.
 
 **Secrets** are replaced with their kind and length, for example `[скрыто: 40 знаков]`, in the message and in the file; the message says that a part is hidden. Commit hashes and other long strings look like secrets too. If the name of the program or more than half of the call is hidden, there is nothing to judge: no message is sent, the agent gets a deny with an explanation.
 
 **Safety:**
 
-- Only an Allow press by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows.
+- Only a press on «Разрешить» by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows.
 - Plugin not running, an error, an unreadable answer, the wait is over – always a deny. The agent gets the deny text and carries on; the Telegram message is marked «Истёк».
 - A second press or a button on an old message changes nothing; the press takes the buttons off a closed message, also after a plugin restart. While the message is still being sent, a press answers «Подожди секунду». Two requests at once are two messages, each decided on its own.
 - There is no "always allow": the hook writes no rules.
@@ -353,10 +353,72 @@ bash plugin/scripts/install-hooks.sh \
 
 - When the dialog is answered in the terminal, Claude Code stops the hook, the hook withdraws the request, and the message is marked «Закрыт». This works when the hook receives an ordinary stop signal (`SIGTERM`, `SIGINT`, `SIGHUP`). If the process is killed without a signal, or Claude Code does not stop the hook, the message keeps its buttons until the wait is over; a press on it starts nothing beyond the decision already taken in the terminal.
 - The `PermissionRequest` event does not fire in headless mode (`claude -p`) – there are no dialogs there.
-- The event carries no reason for the dialog, so the message shows a general line: "Claude Code сам запросил подтверждение".
-- Dialogs for which Claude Code sends no event do not reach Telegram – they stay visible in the terminal only.
+- The event carries no reason for the dialog, so such a message has no «Причина» line.
+- Dialogs for which Claude Code sends no event do not reach Telegram through this hook. The screen watchdog catches them, see the next section.
 
 **Check on your Claude Code version.** The event's behaviour depends on the version. In a test session with its own settings directory (`CLAUDE_CONFIG_DIR`), add a `PermissionRequest` hook with the command `cat >> /path/to/probe.jsonl`, start `claude --permission-mode bypassPermissions` in an empty project and ask it to write a file into that project's `.claude/` or `.git/` directory. If the dialog appears and `probe.jsonl` gets a line, the event fires; the line shows all of its fields.
+
+### Dialogs on the session's screen: the watchdog and the buttons (`dialogs`)
+
+Not every question Claude Code asks has an event. Folder trust, the bypass-mode warning, the model picker, the list of conversations show up only on the screen. The session stands and waits while Telegram is silent.
+
+**The watchdog** reads the session's screen every 5 seconds. When a dialog is there and no message with buttons covers it in Telegram, the owner gets one message:
+
+- **a known menu** – «Сессия ждёт выбора», one line with the question and one button per option. A menu that can be closed without a change also has the red button «Закрыть без изменений» and the line «Без ответа 5 минут закрою, ничего не меняя.»;
+- **any other dialog** – after 20 seconds: «Сессия ждёт ответа на экране», the text of the screen (secrets hidden) and the `/keys` keypad. Options are never guessed from the text.
+
+While a question message (AskUserQuestion) or a permission message (the gate, the `PermissionRequest` hook) is waiting, the watchdog stays silent: that message is the question. No series: one message per dialog, and a short reminder only when the same dialog still blocks the session after 10 minutes and after 1 hour. On top of that there is a cap of 6 screen-text messages an hour.
+
+One more case: the session works but no hook event arrives for 2 minutes – one message «события от неё не приходят» (at most once an hour). It usually means the hooks are not registered.
+
+**Which menus arrive as buttons** (the table in `plugin/src/dialogs/detector.ts`, checked against the screens of Claude Code 2.1.354):
+
+| Dialog | What the owner sees | With no answer |
+|---|---|---|
+| Model picker (`/model`) | «Какую модель включить», buttons with the names, the current one marked «(сейчас)» | closed without a change after 5 minutes |
+| Effort picker (`/effort`) | «Насколько глубоко думать над задачами», buttons low … max | closed without a change after 5 minutes |
+| Conversation list (`/resume`) | «Какой разговор продолжить», buttons with the titles | closed without a change after 5 minutes |
+| Folder trust | «Доверять ли этой папке», the path, «Нет, выйти» / «Да, доверяю этой папке», the line «Источник: экран сессии» | nothing is pressed; reminders at 10 minutes and 1 hour |
+| Bypass-mode warning | «Включить ли режим без подтверждений», «Нет, выйти» / «Да, принимаю» | nothing is pressed; reminders |
+| Permission prompt | its own message «Нужно твоё разрешение» (the `PermissionRequest` hook); without the hook, the screen text and the keypad | denied when the hook times out |
+| Everything else (`/permissions`, MCP server approval, limits, login) | the screen text and the keypad | nothing is pressed; reminders |
+
+The model and effort choice is confirmed with Enter, which in these menus also saves the choice for new sessions; the message says so after the choice.
+
+**How a press is applied.** This way and no other:
+
+1. the press comes from a user in `allowed_user_ids`, in their own private chat, on the very message that is open now;
+2. a press counts once;
+3. the screen is read again and must show the same dialog (the same fingerprint: pane, kind of dialog, options). Otherwise – «Уже неактуально» and not a single key;
+4. arrows move the cursor to the option, the screen is read once more, the cursor must be on that option – only then one Enter.
+
+A dialog that grants something (folder trust, bypass mode) asks for a second press «Да, выбрать» and is never pressed by the plugin itself, on a timeout either.
+
+**Text that looks like a dialog.** A web page or a file can print an exact copy of a dialog. Such text never becomes buttons: a dialog replaces the input box and is the last block of the screen under a full-width rule, while tool output sits above the input box and is indented. Trust dialogs are accepted only on an empty screen (before the session starts, when nothing can print yet), pickers only right under their own command (`❯ /model`). Whatever does not match the table whole goes out as text with the keypad, and the owner reads the screen.
+
+**Switch on.** In the plugin's `config.json`:
+
+```json
+{
+  "dialogs": {
+    "watchdog": { "enabled": true },
+    "relay": { "enabled": true }
+  }
+}
+```
+
+`watchdog` is the watchdog, `relay` is the buttons for known menus (it does nothing without the watchdog). Other keys: `watchdog.after_ms` (20000), `watchdog.poll_ms` (5000), `relay.after_ms` (3000), `picker_timeout_ms` (300000). Messages go to the owner's private chat: the first id of `owner_chat_ids` (or `allowed_user_ids`) that is also in `allowed_user_ids`. The screen is read from the same tmux pane `/keys` presses into.
+
+**Is a restart needed.** Yes, one: the config and the plugin code are read when the channel starts. There are no new hooks; the agent's `settings.json` does not change.
+
+**Switch off:** `dialogs.watchdog.enabled = false` (or remove the block) and restart.
+
+**Limits:**
+
+- Dialogs before the session starts (folder trust, bypass mode) are seen only when the plugin is already running. The plugin is started by the Claude Code session itself, so it is not there yet on the very first screen: these dialogs are still handled by the start script (`scripts/confirm-startup-screen.sh`) or the settings. The buttons for them work only when such a dialog comes up while the plugin is already running.
+- The menu table is tied to the look of the 2.1.354 screens. After a Claude Code update an unfamiliar menu arrives as text with the keypad, not as buttons.
+- Not checked on a live session: whether a digit alone confirms a choice (so digits are not used), the MCP server approval screen (so text and keypad only), arrow movement in the conversation list (when the cursor does not land on the option, Enter is not pressed).
+- The «More models» row of the model picker is not offered as a button.
 
 ### Secret-path allowlist for the permission gate (`DASHI_SECRET_PATH_ALLOWLIST`)
 

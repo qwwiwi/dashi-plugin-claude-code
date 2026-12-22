@@ -16,11 +16,28 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Added
+- Dialogs on the session's screen (`dialogs` in the config, off by default).
+  The watchdog (`dialogs.watchdog`) reads the agent's pane every 5 s; a dialog
+  with no card in Telegram gives the owner ONE message within a minute: the
+  redacted text of the screen and the `/keys` keypad. With `dialogs.relay` a
+  menu from the table in `plugin/src/dialogs/detector.ts` (model, effort and
+  resume pickers, folder trust, the bypass-mode warning; screens of Claude Code
+  2.1.354) arrives as «Сессия ждёт выбора» with one button per option. A press
+  is applied only by the owner, in the private chat, once, and only while the
+  same dialog is still on the screen (fingerprint check, arrows, cursor check,
+  Enter); otherwise «Уже неактуально» and no key. Folder trust and bypass mode
+  need a second press and are never answered automatically; a picker nobody
+  answered is closed with Esc after `dialogs.picker_timeout_ms`. Text printed
+  by a tool never becomes buttons: a dialog must replace the input box and be
+  the last block of the screen. One message per dialog, a reminder only after
+  10 minutes and after 1 hour; silent while a card of the ask hook or of the
+  permission gate is pending. Also reports a session that works for 2 minutes
+  with no hook events. README "Dialogs on the session's screen".
 - `PermissionRequest` hook (`scripts/permission-request-hook.ts`, opt-in via
   `install-hooks.sh --permission-request`): the permission dialogs Claude Code
   itself raises (its built-in safety checks survive `bypassPermissions`) reach
-  the owner's private chat as the existing "Запрос подтверждения" card with
-  Allow / Deny, and the press decides the dialog. The hook has no rules of its
+  the owner's private chat as the permission card with «Разрешить» /
+  «Отклонить», and the press decides the dialog. The hook has no rules of its
   own: nothing that runs without a dialog starts asking. Plugin down, an error,
   a malformed answer or a timeout always deny with a message for the agent, and
   the card is marked expired; there is no "always allow". A request the hook
@@ -85,6 +102,13 @@ retroactively marks the state of `main` on 2026-06-14.
 - `docs/07-startup-screen-confirm.md`.
 
 ### Changed
+- Permission card look: bold «Нужно твоё разрешение», one sentence of what
+  will happen, the exact command in a code block, the line «Без ответа N минут
+  – не выполняю.» with the real timeout, and one row of two buttons,
+  «Разрешить» (green) and «Отклонить» (red). Folder, arguments, the notes on
+  hidden and cut text, the agent's words and a given reason stay on the card;
+  the filler reason line for `PermissionRequest` is gone. The press checks are
+  unchanged.
 - Permission card content: the plain-words description of the call, then the
   exact command or path in a code block, then the reason. The card redacts
   secrets itself. A command longer than the card shows is marked as cut and

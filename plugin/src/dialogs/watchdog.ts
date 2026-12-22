@@ -155,6 +155,12 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
       // A known menu with the buttons switched off is shown as it is printed.
       const alert = buildScreenAlert(det.text, deps.secrets)
       tr.messageId = await send(alert.html, { keyboard: alert.keyboard })
+      if (tr.messageId === undefined) {
+        // Not delivered: the owner still knows nothing. The next try waits
+        // for the gap between text alerts.
+        tr.alertedAt = undefined
+        return
+      }
       log.info('dialog watchdog: screen alert sent', { kind: det.kind })
       return
     }
