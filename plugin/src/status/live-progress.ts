@@ -207,6 +207,8 @@ interface ChatState {
   // The turn that runs now, as far as the events told us.
   turnId: string | null
   turnStartedAtMs: number
+  // A tool event of the current turn has arrived (not only its prompt).
+  turnSawTool: boolean
   // Turns that stopped or were replaced, oldest first.
   doneTurns: string[]
   seenStarts: Set<string>
@@ -269,8 +271,9 @@ function seenBefore(set: Set<string>, id: string): boolean {
   return false
 }
 
-// 'busy' = refused locally, nothing reached Telegram.
-type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'failed'
+// 'busy' = refused locally, nothing reached Telegram. 'gone' = Telegram says
+// the message does not exist. 'forbidden' = the chat refuses the bot.
+type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'forbidden' | 'failed'
 
 export class LiveProgress {
   private readonly api: LiveTelegramApi
@@ -386,12 +389,14 @@ export class LiveProgress {
       switch (event.kind) {
         case 'tool_start':
           if (!this.admitTurn(chat, event.turnId)) break
+          if (event.turnId !== undefined) chat.turnSawTool = true
           if (seenBefore(chat.seenStarts, event.toolUseId)) break
           this.onToolStart(chat, event, event.subagent === true)
           break
         case 'tool_end':
           if (event.subagent === true) break
           if (!this.admitTurn(chat, event.turnId)) break
+          if (event.turnId !== undefined) chat.turnSawTool = true
           if (seenBefore(chat.seenEnds, event.toolUseId)) break
           this.onToolEnd(chat, event.toolUseId)
           break
@@ -476,6 +481,10 @@ export class LiveProgress {
     if (turn === undefined || turn === chat.turnId) return true
     if (chat.doneTurns.includes(turn)) return false
     const now = this.now()
+    // A turn known only by its prompt, replaced before any tool call: the
+    // prompt and the tool events may simply name the same turn differently,
+    // so what the owner message armed is not lost.
+    const carryArm = chat.turnId !== null && chat.armedTurn === chat.turnId && !chat.turnSawTool
     if (chat.turnId !== null) {
       // The previous turn never reported its Stop (interrupted): it ends here.
       this.markDone(chat, chat.turnId)
@@ -485,7 +494,8 @@ export class LiveProgress {
     }
     chat.turnId = turn
     chat.turnStartedAtMs = now
-    if (chat.armPending && now - chat.armPendingAtMs <= ARM_PENDING_MS) chat.armedTurn = turn
+    chat.turnSawTool = false
+    if (carryArm || (chat.armPending && now - chat.armPendingAtMs <= ARM_PENDING_MS)) chat.armedTurn = turn
     chat.armPending = false
     return true
   }
@@ -540,6 +550,7 @@ export class LiveProgress {
         armedTurn: null,
         turnId: null,
         turnStartedAtMs: 0,
+        turnSawTool: false,
         doneTurns: [],
         seenStarts: new Set(),
         seenEnds: new Set(),
@@ -884,7 +895,7 @@ export class LiveProgress {
       }
       this.warn(`live message ${what} failed (ignored)`, err, chat.chatId)
       if (cls.kind === 'message_gone') return 'gone'
-      return 'failed'
+      return cls.kind === 'forbidden' ? 'forbidden' : 'failed'
     }
   }
 
@@ -907,7 +918,7 @@ export class LiveProgress {
         segment.lastText = text
         this.rememberOpen(chat.chatId, sent.message_id, segment.startedAtMs)
       })
-      if (outcome === 'gone') segment.dead = true
+      if (outcome === 'gone' || outcome === 'forbidden') segment.dead = true
     } else {
       const messageId = segment.messageId
       outcome = await this.call(chat, 'edit', async () => {
@@ -922,6 +933,9 @@ export class LiveProgress {
         segment.dead = true
         this.forgetOpen(chat.chatId, messageId)
       }
+      // The chat refuses the bot: no more calls for this segment. The message
+      // may still exist, so its record stays for a later start.
+      if (outcome === 'forbidden') segment.dead = true
     }
     // Refused locally because a reply waits: the same content is tried again
     // after the short pause `call` set, without waiting for a new event.
@@ -957,7 +971,8 @@ export class LiveProgress {
         if ('fallback' in res) needHtml = true
       })
       // Rich unavailable, or the rich edit failed for a reason other than a
-      // 429 or a local refusal: the plain HTML form carries the same content.
+      // 429, a local refusal or a chat that refuses us: the plain HTML form
+      // carries the same content.
       if (needHtml || outcome === 'failed') {
         outcome = await this.call(chat, 'fold', () =>
           this.api.editMessageText(chat.chatId, messageId, renderFoldedHtml(view, closedAt, this.redact), {

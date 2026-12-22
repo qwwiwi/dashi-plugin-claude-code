@@ -15,6 +15,27 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Fixed
+- Live message, review fixes before the first release. Replies come first: a
+  live-message call stays out of the per-chat reply queue, takes no token a
+  reply needs and goes out only when no reply waits and the chat budget is
+  full; a 429 on it silences the live message for `retry_after`, and a reply
+  made meanwhile waits the same `retry_after` and keeps all its attempts. Step
+  descriptions pass the masking of ordinary replies (patterns and the exact
+  values of our secrets), and a description with a path, a command, an address
+  or an id in any alphabet falls back to the fixed label. Events of the live
+  feeders are marked (`TELEGRAM_HOOK_SOURCE=live`) and never reach the classic
+  status bubble, the progress card or the memory writer. The installer touches
+  only entries with its own marker on `MessageDisplay` / `PreCompact`. Events
+  carry their turn (`prompt_id`): a repeated event counts once, a late Stop of
+  an older turn changes nothing, a step with no end folds after 15 minutes of
+  silence. A segment keeps its last 50 steps plus a counter; folds are paced
+  like edits; an open-message record is dropped only when Telegram confirmed
+  the fold or says the message is gone. `--live-sentences` is experimental and
+  off by default (a sentence may arrive after the step it precedes); a re-run
+  keeps an earlier explicit opt-in, `--no-live-sentences` removes it. With
+  `live_progress.enabled: false` nothing is recovered at start.
+
 ### Added
 - Live message hooks and sentences: `install-hooks.sh --live-progress` registers
   the step feeders the live message needs (async `PreToolUse` / `PostToolUse`

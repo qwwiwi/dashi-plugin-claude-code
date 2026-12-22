@@ -181,6 +181,16 @@ describe('events of another turn (N1)', () => {
     expect(lastText(rig)).toContain('Шаг по новому сообщению')
   })
 
+  test('a prompt whose id differs from the id of its tool calls does not hide the steps', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    // The prompt event names one id, the tool events of the same turn another.
+    rig.live.handleEvent(OWNER, prompt('P'))
+    step(rig, 'Шаг по сообщению владельца', 'T', 't1')
+    await rig.clock.advance(10_000)
+    expect(lastText(rig)).toContain('Шаг по сообщению владельца')
+  })
+
   test('a step without an end is closed after 15 minutes without any event, and the message folds', async () => {
     const rig = makeRig()
     rig.live.onOwnerMessage(OWNER)
@@ -294,6 +304,29 @@ describe('bounds, cleanup and recovery (N2)', () => {
     await gone.live.recoverOrphans()
     await flushMicrotasks()
     expect(openRecords(gone)).toEqual([])
+  })
+
+  test('a chat that refuses the bot gets no more calls for the segment, and the record stays', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, bash('Первый шаг', 'f1'))
+    await rig.clock.advance(7_000)
+    const forbidden = new Error('Forbidden: bot was blocked by the user') as Error & {
+      error_code: number
+      description: string
+    }
+    forbidden.error_code = 403
+    forbidden.description = 'Forbidden: bot was blocked by the user'
+    rig.api.fail.editMessageText = [forbidden]
+    rig.live.handleEvent(OWNER, toolEnd('Bash', 'f1'))
+    await rig.clock.advance(7_000)
+    const before = rig.api.calls.length
+    rig.live.handleEvent(OWNER, bash('Второй шаг', 'f2'))
+    rig.live.handleEvent(OWNER, bash('Третий шаг', 'f3'))
+    await rig.clock.advance(MINUTE)
+    expect(rig.api.calls).toHaveLength(before)
+    // Telegram did not say the message is gone: it stays recoverable.
+    expect(openRecords(rig)).toHaveLength(1)
   })
 
   test('recovery of several messages is paced like edits', async () => {
