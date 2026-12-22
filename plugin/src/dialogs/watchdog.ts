@@ -1,0 +1,224 @@
+// Dialog watchdog: the session must never stand on a screen dialog unnoticed.
+//
+// Every few seconds it reads the agent's pane (the caller owns the timer and
+// the capture) and runs the detector over it.
+//
+//   A. A dialog is on the screen and no card in Telegram covers it:
+//      - a known menu goes out as a card with option buttons (the relay);
+//      - anything else, after `afterMs`, goes out ONCE as the redacted text of
+//        the screen with the /keys keypad. Nothing is guessed from the text.
+//      While a card of the ask hook or of the permission gate is pending the
+//      watchdog stays silent: that card is the question.
+//   C. The session works but no hook event came since it started working:
+//      hooks are probably not registered, so steps and questions would not
+//      reach Telegram. One notice.
+//
+// No series: one message per dialog, a short repeat only when the same dialog
+// still blocks the session after 10 minutes and after 1 hour, and hard caps
+// on top (a screen that keeps changing must not flood the chat).
+//
+// The watchdog itself presses nothing. Keys are pressed only by the relay
+// (owner's press, fingerprint procedure) and by the owner's /keys keypad.
+
+import { classifyPane } from '../commands/keys.js'
+import type { TelegramApi } from '../channel/tools.js'
+import type { Logger } from '../log.js'
+import { detectDialog, type Detection } from './detector.js'
+import type { DialogRelay } from './relay.js'
+import { NO_HOOKS_TEXT, buildScreenAlert, reminderText } from './ui.js'
+
+export interface DialogWatchdogDeps {
+  log: Logger
+  telegramApi: Pick<TelegramApi, 'sendMessage'>
+  /** The owner's private chat. */
+  chatId: string
+  /** Which pane is watched; part of every fingerprint. */
+  paneId: string
+  /** Visible text of the pane now; '' when it cannot be read. */
+  capture(): Promise<string>
+  /** Cards with option buttons. Absent: every dialog is text with the keypad. */
+  relay?: DialogRelay
+  /** True while a card of the ask hook or of the permission gate waits. */
+  pendingCards(): boolean
+  secrets: ReadonlyArray<string>
+  /** How long a dialog must stay before the text alert. */
+  afterMs: number
+  /** How long a known menu must stay before its card. */
+  menuAfterMs: number
+  now?: () => number
+}
+
+export interface DialogWatchdog {
+  /** One round: capture, detect, tell the owner when it is time. */
+  tick(): Promise<void>
+  /** A hook event arrived from the session. */
+  noteHookEvent(): void
+  /** True while a dialog the owner was told about still blocks the session. */
+  hasOpenAlert(): boolean
+}
+
+const MINUTE = 60_000
+const REMINDER_1_MS = 10 * MINUTE
+const REMINDER_2_MS = 60 * MINUTE
+// A dialog missing from the screen for less than this is still the same
+// dialog (a capture can land in the middle of a redraw).
+const GONE_GRACE_MS = 12_000
+// Caps on what the watchdog may send, whatever the screen does.
+const TEXT_ALERT_GAP_MS = MINUTE
+const TEXT_ALERTS_PER_HOUR = 6
+const CARDS_PER_HOUR = 20
+// Trigger C.
+const NO_HOOKS_AFTER_MS = 120_000
+const NO_HOOKS_GAP_MS = 60 * MINUTE
+// A hook event this long before the session was first seen working belongs
+// to that work (the capture runs every few seconds, the hook fires at once).
+const HOOK_SLACK_MS = 15_000
+
+interface Track {
+  fingerprint: string
+  since: number
+  alertedAt: number | undefined
+  messageId: number | undefined
+  reminders: 0 | 1 | 2
+  /** When the dialog was last missing from the screen, if it is now. */
+  goneSince: number | undefined
+}
+
+export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
+  const { log, telegramApi, relay } = deps
+  const now = deps.now ?? (() => Date.now())
+
+  let track: Track | undefined
+  let running = false
+  const textAlertTimes: number[] = []
+  const cardTimes: number[] = []
+
+  let busySince: number | undefined
+  let busyReported = false
+  let lastHookAt: number | undefined
+  let lastNoHooksAt: number | undefined
+
+  function underCap(times: number[], perHour: number, minGapMs: number, t: number): boolean {
+    while (times.length > 0 && t - times[0]! >= 60 * MINUTE) times.shift()
+    if (times.length >= perHour) return false
+    const last = times[times.length - 1]
+    return last === undefined || t - last >= minGapMs
+  }
+
+  async function send(
+    html: string,
+    extra: { keyboard?: ReturnType<typeof buildScreenAlert>['keyboard']; replyTo?: number } = {},
+  ): Promise<number | undefined> {
+    try {
+      const sent = await telegramApi.sendMessage(deps.chatId, html, {
+        parse_mode: 'HTML',
+        ...(extra.keyboard !== undefined ? { reply_markup: extra.keyboard } : {}),
+        ...(extra.replyTo !== undefined ? { reply_to_message_id: extra.replyTo } : {}),
+      })
+      return sent.message_id
+    } catch (err) {
+      log.warn('dialog watchdog: send failed', { error: err instanceof Error ? err.message : String(err) })
+      return undefined
+    }
+  }
+
+  async function onDialog(det: Exclude<Detection, { kind: 'none' }>, t: number): Promise<void> {
+    if (track === undefined || track.fingerprint !== det.fingerprint) {
+      track = {
+        fingerprint: det.fingerprint,
+        since: t,
+        alertedAt: undefined,
+        messageId: undefined,
+        reminders: 0,
+        goneSince: undefined,
+      }
+    }
+    const tr = track
+    tr.goneSince = undefined
+    // The question already has its card: the ask hook's or the gate's.
+    if (deps.pendingCards()) return
+
+    if (tr.alertedAt === undefined) {
+      const waited = t - tr.since
+      if (det.kind === 'menu' && relay !== undefined) {
+        if (waited < deps.menuAfterMs || !underCap(cardTimes, CARDS_PER_HOUR, 0, t)) return
+        // Marked before the send: a slow send must not let the next round in.
+        tr.alertedAt = t
+        cardTimes.push(t)
+        tr.messageId = await relay.open(det)
+        if (tr.messageId === undefined) tr.alertedAt = undefined
+        return
+      }
+      if (waited < deps.afterMs || !underCap(textAlertTimes, TEXT_ALERTS_PER_HOUR, TEXT_ALERT_GAP_MS, t)) return
+      tr.alertedAt = t
+      textAlertTimes.push(t)
+      // A known menu with the buttons switched off is shown as it is printed.
+      const alert = buildScreenAlert(det.text, deps.secrets)
+      tr.messageId = await send(alert.html, { keyboard: alert.keyboard })
+      log.info('dialog watchdog: screen alert sent', { kind: det.kind })
+      return
+    }
+
+    const blocked = t - tr.alertedAt
+    const due: 0 | 1 | 2 =
+      tr.reminders === 0 && blocked >= REMINDER_1_MS ? 1 : tr.reminders === 1 && blocked >= REMINDER_2_MS ? 2 : 0
+    if (due === 0) return
+    tr.reminders = due
+    await send(reminderText(due), tr.messageId !== undefined ? { replyTo: tr.messageId } : {})
+  }
+
+  function onNoDialog(t: number): void {
+    if (track === undefined) return
+    track.goneSince ??= t
+    if (t - track.goneSince >= GONE_GRACE_MS) track = undefined
+  }
+
+  async function watchHooks(text: string, dialog: boolean, t: number): Promise<void> {
+    if (dialog || classifyPane(text) !== 'busy') {
+      busySince = undefined
+      busyReported = false
+      return
+    }
+    busySince ??= t
+    if (busyReported || t - busySince < NO_HOOKS_AFTER_MS) return
+    if (lastHookAt !== undefined && lastHookAt >= busySince - HOOK_SLACK_MS) return
+    busyReported = true
+    if (lastNoHooksAt !== undefined && t - lastNoHooksAt < NO_HOOKS_GAP_MS) return
+    lastNoHooksAt = t
+    await send(NO_HOOKS_TEXT)
+    log.warn('dialog watchdog: session busy with no hook events', { busy_ms: t - busySince })
+  }
+
+  async function tick(): Promise<void> {
+    if (running) return
+    running = true
+    try {
+      const text = await deps.capture()
+      // An unreadable pane says nothing either way.
+      if (text === '') return
+      const t = now()
+      const det = detectDialog(text, deps.paneId)
+      if (det.kind === 'none') {
+        onNoDialog(t)
+        // The card is closed only when the dialog is really gone.
+        if (track === undefined) await relay?.sync(det)
+      } else {
+        await relay?.sync(det)
+        await onDialog(det, t)
+      }
+      await watchHooks(text, det.kind !== 'none', t)
+    } catch (err) {
+      log.warn('dialog watchdog: round failed', { error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      running = false
+    }
+  }
+
+  return {
+    tick,
+    noteHookEvent: () => {
+      lastHookAt = now()
+    },
+    hasOpenAlert: () => track !== undefined && track.alertedAt !== undefined,
+  }
+}

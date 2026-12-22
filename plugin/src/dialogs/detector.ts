@@ -64,6 +64,8 @@ export interface MenuDialog {
   risk: DialogRisk
   /** Esc leaves the dialog and changes nothing. */
   escCloses: boolean
+  /** The dialog as printed, to be redacted before it leaves the process. */
+  text: string
   fingerprint: string
 }
 
@@ -132,7 +134,7 @@ function clipLabel(s: string): string {
   return one.length > MAX_LABEL ? `${one.slice(0, MAX_LABEL - 1)}…` : one
 }
 
-type Draft = Omit<MenuDialog, 'kind' | 'fingerprint'>
+type Draft = Omit<MenuDialog, 'kind' | 'fingerprint' | 'text'>
 
 function lastNonBlank(lines: readonly string[]): string {
   for (let i = lines.length - 1; i >= 0; i--) if (lines[i]!.trim() !== '') return lines[i]!
@@ -393,12 +395,14 @@ export function detectDialog(paneText: string, paneId = ''): Detection {
   const bottom = s.content.slice(-HINT_LINES).join('\n')
   if (COMPOSER_FOOTER.some((f) => bottom.includes(f))) return { kind: 'none' }
 
+  const text = s.block.slice(-MAX_SCREEN_LINES).join('\n').replace(/^\n+/, '')
   for (const match of SIGNATURES) {
     const draft = match(s)
     if (draft) {
       return {
         kind: 'menu',
         ...draft,
+        text,
         fingerprint: fingerprintOf([
           paneId,
           draft.signature,
@@ -414,7 +418,7 @@ export function detectDialog(paneText: string, paneId = ''): Detection {
   const normalised = s.content.map((l) => l.replace(/❯/g, ' ').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim())
   return {
     kind: 'screen',
-    text: s.block.slice(-MAX_SCREEN_LINES).join('\n').replace(/^\n+/, ''),
+    text,
     fingerprint: fingerprintOf([paneId, 'screen', ...normalised]),
   }
 }

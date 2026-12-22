@@ -169,6 +169,9 @@ export interface WebhookDeps {
   // Its methods are sync + best-effort (they catch internally). Optional —
   // absent = legacy event-only path.
   taskRealityMirror?: TaskRealityMirrorForWebhook
+  // Dialog watchdog: told about every Claude hook event of a chat, so it can
+  // notice a session that works while no events arrive. Sync, must not throw.
+  onHookEvent?: (chatId: string) => void
   // PR-A3 (M3 fix): InboundWatcher — on session_stop the webhook clears
   // the per-chat debounce marker so a fresh session can auto-reply on its
   // very first inbound message without waiting for the previous session's
@@ -453,6 +456,11 @@ async function handleRequest(
   // Branch on payload variant. Discriminator was set by the Zod transform
   // so we don't have to re-sniff fields here.
   if (payload.kind === 'claude_hook') {
+    try {
+      deps.onHookEvent?.(String(payload.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
     // Capture the latest session facts (transcript_path + model) so /status and
     // the context HUD can read them. transcript_path + session_id ride on every
     // hook; model rides on SessionStart and Stop. Pure in-memory record.

@@ -429,6 +429,36 @@ export const AppConfigSchema = z.object({
       })
     }
   }).optional(),
+  // Dialogs on the session's screen (2026-12). The watchdog reads the agent's
+  // pane every `poll_ms` and tells the owner when the session waits on a
+  // dialog that no card in Telegram covers: after `after_ms` one message with
+  // the redacted text of the screen and the /keys keypad. With `relay` on, a
+  // dialog from the table in dialogs/detector.ts arrives as option buttons
+  // instead, once it stayed for `relay.after_ms`.
+  //
+  // Default OFF, both. The buttons need the watchdog (it owns the capture
+  // loop): `relay.enabled` alone does nothing.
+  //
+  // The bounds keep the promise «the owner hears within a minute»:
+  // after_ms + poll_ms never exceeds 45 s.
+  //
+  // `picker_timeout_ms`: a picker (model, effort, resume) nobody answered is
+  // closed with Esc, which changes nothing. Trust and bypass-mode dialogs are
+  // never answered automatically.
+  //
+  // OPTIONAL block (no `.default({})`), resolved by resolveDialogsConfig.
+  dialogs: z.object({
+    watchdog: z.object({
+      enabled: z.boolean().default(false),
+      after_ms: z.number().int().min(5_000).max(30_000).default(20_000),
+      poll_ms: z.number().int().min(1_000).max(15_000).default(5_000),
+    }).default({}),
+    relay: z.object({
+      enabled: z.boolean().default(false),
+      after_ms: z.number().int().min(0).max(30_000).default(3_000),
+    }).default({}),
+    picker_timeout_ms: z.number().int().min(30_000).max(3_600_000).default(300_000),
+  }).optional(),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
 
@@ -880,6 +910,31 @@ export function resolvePermissionGateAllowedUserIds(
 // `allowed_user_ids` (the owner DM allowlist). Callers MUST go through
 // this helper so the fallback lives in exactly one place.
 // ─────────────────────────────────────────────────────────────────────
+
+export interface DialogsConfig {
+  watchdogEnabled: boolean
+  /** Option buttons for known menus; needs the watchdog. */
+  relayEnabled: boolean
+  afterMs: number
+  pollMs: number
+  menuAfterMs: number
+  pickerTimeoutMs: number
+}
+
+// resolveDialogsConfig — the `dialogs` block with its defaults. A missing
+// block means everything is off.
+export function resolveDialogsConfig(config: AppConfig): DialogsConfig {
+  const d = config.dialogs
+  const watchdogEnabled = d?.watchdog.enabled ?? false
+  return {
+    watchdogEnabled,
+    relayEnabled: watchdogEnabled && (d?.relay.enabled ?? false),
+    afterMs: d?.watchdog.after_ms ?? 20_000,
+    pollMs: d?.watchdog.poll_ms ?? 5_000,
+    menuAfterMs: d?.relay.after_ms ?? 3_000,
+    pickerTimeoutMs: d?.picker_timeout_ms ?? 300_000,
+  }
+}
 
 // resolveGuestModeEnabled — whether Guest Mode handling is active. The
 // `guest_mode` block is optional; a missing block means OFF (unlike `hud`,

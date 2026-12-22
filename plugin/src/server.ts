@@ -103,6 +103,7 @@ import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { BOT_COMMANDS } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
+import { createDialogWatch, dlgContextOf, type DialogWatch } from './dialogs/index.js'
 import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
 import { handleNewqCallback } from './telegram/newq-confirm-ui.js'
 import { registerOwnerScopedCommands } from './telegram/command-scope.js'
@@ -665,6 +666,8 @@ function resolveTaskReconcilerEnabled(): boolean {
 // list renders in that same pane) and captures a wider window (200 lines) so a
 // long list is always in view. Owner-DM-gated; each sink also gates internally.
 let taskRealityMirror: TaskRealityMirror | undefined
+// Set further down, once the pane and the card relays exist.
+let dialogWatch: DialogWatch | undefined
 if (resolveTaskReconcilerEnabled()) {
   const paneTarget = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
   const ownerSet = new Set(hudOwnerChatIds.map(String))
@@ -707,7 +710,21 @@ if (resolveTaskReconcilerEnabled()) {
     // late lifecycle stragglers can't roll the epoch back (review r3 #1).
     stateDir: statePaths.root,
     isOwnerChat: isReconcilerOwnerChat,
-    liveness: heartbeatMonitor,
+    // While the dialog watchdog has told the owner about a dialog that blocks
+    // the session, the frozen screen is explained: the pane is fed to the
+    // dead-man as idle, so «сессия молчит» does not come on top of it.
+    liveness: {
+      observePane: (chatId, paneText, nowMs, turnActive) =>
+        heartbeatMonitor.observePane(
+          chatId,
+          paneText,
+          nowMs,
+          turnActive && dialogWatch?.watchdog.hasOpenAlert() !== true,
+        ),
+      evaluate: (chatId, ctx) => heartbeatMonitor.evaluate(chatId, ctx),
+      onTurnEnd: (chatId) => heartbeatMonitor.onTurnEnd(chatId),
+      onChatGone: (chatId) => heartbeatMonitor.onChatGone(chatId),
+    },
   })
   log.info('task reality mirror configured', { pane_target: paneTarget })
   const shutdownReality = (): void => taskRealityMirror?.stop()
@@ -1079,6 +1096,19 @@ bot.on('callback_query:data', async ctx => {
     }
     return
   }
+  // Dialog cards (dlg:*): a press on a menu from the session's screen. All
+  // checks (owner, private chat, the same dialog still open) are in the relay.
+  if (data.startsWith('dlg:')) {
+    try {
+      const handled = (await dialogWatch?.relay?.handleCallback(dlgContextOf(ctx))) ?? false
+      if (!handled) await ctx.answerCallbackQuery({ text: 'Уже неактуально' })
+    } catch (err) {
+      log.error('dlg callback_query handler threw', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    return
+  }
   if (data.startsWith('ask:')) {
     const askCtx: AskCallbackContext = {
       callbackQuery: { data },
@@ -1298,6 +1328,26 @@ if (tmuxKeysTarget === undefined) {
     socket: tmuxKeysTarget.socketPath ?? tmuxKeysTarget.socketName ?? 'default',
     via,
   })
+}
+
+// Dialogs on the session's screen (default OFF, config `dialogs`): the
+// watchdog reads the pane and tells the owner when the session waits on a
+// dialog no card covers; known menus arrive as option buttons (`dlg:*`). A
+// pending card of the ask hook or of the permission gate IS the question, so
+// the watchdog stays silent while one waits.
+dialogWatch = createDialogWatch({
+  config,
+  log,
+  telegramApi,
+  ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
+  secrets: apiSecrets,
+  pendingCards: () => permissionGateRelay.pendingCount() > 0 || askUserQuestionRelay.pendingCount() > 0,
+})
+if (dialogWatch !== undefined) {
+  const watch = dialogWatch
+  watch.start()
+  process.once('SIGINT', () => watch.stop())
+  process.once('SIGTERM', () => watch.stop())
 }
 
 // Model-free status card (default OFF): the plugin runs the configured command
@@ -1554,6 +1604,13 @@ try {
     progressReporter,
     taskMirror,
     ...(taskRealityMirror !== undefined ? { taskRealityMirror } : {}),
+    ...(dialogWatch !== undefined
+      ? {
+          onHookEvent: (chatId: string) => {
+            if (chatId === dialogWatch?.chatId) dialogWatch.watchdog.noteHookEvent()
+          },
+        }
+      : {}),
     watcher: inboundWatcher,
     ...(memoryWriter !== undefined ? { memoryWriter } : {}),
     // PRX-1 TASK-3 (2026-05-27): AskUserQuestion HTTP relay routes.
