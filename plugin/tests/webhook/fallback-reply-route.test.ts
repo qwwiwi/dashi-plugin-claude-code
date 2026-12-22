@@ -449,22 +449,43 @@ describe('POST /hooks/fallback-reply — a partly delivered answer', () => {
       },
     })
     const text = `> first\n\n${'ж'.repeat(4000)}`
-    const one = await post(h, { chat_id: WARCHIEF_ID, text })
+    const one = await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-1' })
     expect(await one.json()).toEqual({ status: 'send_failed' })
     expect(sent.length).toBe(1)
     expect(sent[0]).toContain('first')
 
     failSecond = false
-    const two = await post(h, { chat_id: WARCHIEF_ID, text })
+    const two = await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-1' })
     expect(await two.json()).toEqual({ status: 'sent' })
     expect(sent.length).toBe(2)
     expect(sent.filter((s) => s.includes('first')).length).toBe(1)
     expect(sent[1]).toContain('жжж')
 
     // Delivered in full: the same text later is a new answer, sent from the start.
-    const three = await post(h, { chat_id: WARCHIEF_ID, text })
+    const three = await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-1' })
     expect(await three.json()).toEqual({ status: 'sent' })
     expect(sent.length).toBe(4)
+  })
+
+  test('the same text of another turn, or with no turn named, is sent whole', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const sent: string[] = []
+    let failSecond = true
+    const { h } = await start({
+      sendMessage: async (_chatId, body) => {
+        if (failSecond && sent.length === 1) throw new Error('network down')
+        sent.push(body)
+      },
+    })
+    const text = `> again\n\n${'ж'.repeat(4000)}`
+    await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-2' })
+    expect(sent.length).toBe(1)
+    failSecond = false
+    await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-3' })
+    expect(sent.length).toBe(3)
+    await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(sent.length).toBe(5)
+    expect(sent.filter((s) => s.includes('again')).length).toBe(3)
   })
 
   test('nothing delivered: the repeat starts from the first message', async () => {

@@ -561,7 +561,7 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
     const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
     try {
       await runHook(route.port, join(dir, 'state.json'), transcriptPath)
-      expect(route.received[0]).toEqual({ chat_id: '164795011', text })
+      expect(route.received[0]).toEqual({ chat_id: '164795011', text, turn: 'u1' })
     } finally {
       await route.close()
     }
@@ -633,7 +633,7 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
       expect(r.code).toBe(0) // fail-safe exit
       // The route WAS hit (a send was attempted)…
       expect(route.received.length).toBe(1)
-      expect(route.received[0]).toEqual({ chat_id: '164795011', text: 'final answer' })
+      expect(route.received[0]).toEqual({ chat_id: '164795011', text: 'final answer', turn: 'u1' })
       // …but dedup must NOT be written, so a repeat Stop fire retries.
       let persisted = false
       try {

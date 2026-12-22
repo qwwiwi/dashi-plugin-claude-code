@@ -123,6 +123,8 @@ export interface FallbackBody {
   readonly cut_tail?: string
   /** The cut-off part was longer than `cut_tail`. */
   readonly cut_more?: boolean
+  /** Names the turn, so a repeat of the same answer can be told from a new one. */
+  readonly turn?: string
 }
 
 /**
@@ -771,7 +773,7 @@ async function main(): Promise<void> {
   // rather than 400-dropping at the route's schema cap. The server masks the
   // text (it knows the configured secrets); see fallbackBody.
   const body = fallbackBody(text, [env.TELEGRAM_BOT_TOKEN ?? '', env.TELEGRAM_WEBHOOK_TOKEN ?? ''])
-  const ok = await postFallback(config as FallbackConfig, chatId, body)
+  const ok = await postFallback(config as FallbackConfig, chatId, { ...body, turn: token })
   if (ok && statePath) persistDedupState(statePath, next)
 }
 

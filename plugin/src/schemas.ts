@@ -119,6 +119,9 @@ export const FallbackReplyRouteRequestSchema = z.object({
   // through. `cut_more`: the cut part was longer than `cut_tail`.
   cut_tail: z.string().max(4096).optional(),
   cut_more: z.boolean().optional(),
+  // The hook's name for the turn (its dedup token). A repeat with the same
+  // name is the same answer asked for again after a failed send.
+  turn: z.string().min(1).max(256).optional(),
 })
 export type FallbackReplyRouteRequest = z.infer<typeof FallbackReplyRouteRequestSchema>
 

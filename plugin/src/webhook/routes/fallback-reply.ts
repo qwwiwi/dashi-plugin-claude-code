@@ -170,14 +170,19 @@ export async function handleFallbackReply(
     }
   }
 
-  const key = partialKey(payload.chat_id, `${payload.text}\u0000${payload.cut_tail ?? ''}`)
+  // Only a request that names its turn can be continued: the same text
+  // without a name, or under another name, is a new answer.
+  const key =
+    payload.turn !== undefined
+      ? partialKey(payload.chat_id, `${payload.turn}\u0000${payload.text}\u0000${payload.cut_tail ?? ''}`)
+      : undefined
   let delivered = 0
   try {
     // Like an ordinary reply: mask the whole source, render, split, and send a
     // chunk Telegram refuses (nothing delivered) once more as plain text.
     const redact = deps.redact ?? ((text: string): string => redactSecrets(text))
     const chunks = splitMessage(markdownToTelegramHtml(maskedSource(payload, redact)))
-    const already = partialDeliveries.get(key)
+    const already = key !== undefined ? partialDeliveries.get(key) : undefined
     const from =
       already !== undefined && Date.now() - already.at < PARTIAL_TTL_MS && already.sent < chunks.length
         ? already.sent
@@ -196,9 +201,9 @@ export async function handleFallbackReply(
       }
       delivered++
     }
-    partialDeliveries.delete(key)
+    if (key !== undefined) partialDeliveries.delete(key)
   } catch (err) {
-    if (delivered > 0) rememberPartial(key, delivered, Date.now())
+    if (key !== undefined && delivered > 0) rememberPartial(key, delivered, Date.now())
     // A failed send must never wedge the hook. We log and answer 200 (not 5xx)
     // with an explicit {status:'send_failed'} so the hook can distinguish a
     // real delivery from a failure: it records dedup ONLY on {status:'sent'},
