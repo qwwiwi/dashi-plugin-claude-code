@@ -569,7 +569,7 @@ describe('/mirror command', () => {
     expect(result.replyToTelegram!.text).toContain('usage:')
   })
 
-  test('/mirror on swallows start() throws without crashing handler', async () => {
+  test('/mirror on reports off when start throws and the mirror is off', async () => {
     const failingMirror: NonNullable<OobContext['tmuxMirror']> = {
       async start() {
         throw new Error('boom')
@@ -585,7 +585,7 @@ describe('/mirror command', () => {
     // Must NOT throw.
     const result = await handleOobCommand(parsed, makeCtx({ tmuxMirror: failingMirror }))
     expect(result.command).toBe('mirror')
-    expect(result.replyToTelegram!.text).toContain('on')
+    expect(result.replyToTelegram!.text).toContain('<code>off</code>')
   })
 })
 

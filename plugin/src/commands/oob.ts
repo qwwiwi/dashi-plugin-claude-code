@@ -157,6 +157,8 @@ export interface TmuxMirrorControl {
   reset?(): void
   status(): {
     enabled: boolean
+    disabled?: boolean
+    policyBlocked?: boolean
     messageId?: number
     lastError?: string
     lastPollAt?: number
@@ -791,11 +793,15 @@ export async function handleOobCommand(
             error: err instanceof Error ? err.message : String(err),
           })
         }
+        const s = mirror.status()
+        let text = '<b>зеркало терминала</b> — <code>off</code>'
+        if (s.policyBlocked) text += ': запрещено политикой чата.'
+        else if (s.enabled && !s.disabled) text = '<b>зеркало терминала</b> — <code>on</code>'
         return {
           handled: true,
           command: 'mirror',
           replyToTelegram: {
-            text: '<b>зеркало терминала</b> — <code>on</code>',
+            text,
             parseMode: 'HTML',
           },
         }
@@ -823,7 +829,7 @@ export async function handleOobCommand(
       const s = mirror.status()
       const lines = [
         '<b>зеркало терминала — статус</b>',
-        `enabled: <code>${s.enabled ? 'on' : 'off'}</code>`,
+        `enabled: <code>${s.enabled && !s.disabled && !s.policyBlocked ? 'on' : 'off'}</code>`,
       ]
       if (s.messageId !== undefined) lines.push(`message_id: <code>${s.messageId}</code>`)
       if (s.lastPollAt !== undefined) {

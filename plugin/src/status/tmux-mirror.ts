@@ -56,6 +56,7 @@ import {
   shouldMirrorTmuxForChat,
   type MultichatPolicy,
 } from '../chats/policy-loader.js'
+import { isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import {
   filterPane,
@@ -166,10 +167,8 @@ export interface TmuxMirrorOptions {
   // the raw one differs, refresh after this long anyway. Default 300_000.
   // 0 disables the refresh.
   forceRefreshMs?: number
-  // Set next to the live message (live_progress.with_mirror): the delete of
-  // bump() is a background call, so a 429 answered to the OTHER surface keeps
-  // the mirror on screen instead of removing a message it cannot send again.
-  bumpObeysFloodGate?: boolean
+  // Use the live message's reply-safe path and replace before deleting.
+  withLiveProgress?: boolean
 }
 
 export interface TmuxMirrorStatus {
@@ -180,6 +179,7 @@ export interface TmuxMirrorStatus {
   // and tests can distinguish "the mirror is off because we asked it
   // to stop" from "the mirror is off because Telegram refuses".
   disabled?: boolean
+  policyBlocked?: boolean
   messageId?: number
   lastHash?: string
   lastError?: string
@@ -193,6 +193,8 @@ export interface TmuxMirrorStatus {
 // marks every mirror call as non-essential for the rate-limited layer's
 // flood gate (skipped while a 429 is active, never retried in-process).
 const HTML_OPTS = { parse_mode: 'HTML' as const, background: true }
+const PROGRESS_OPTS = { background: true, progress: true }
+const PROGRESS_HTML_OPTS = { ...HTML_OPTS, ...PROGRESS_OPTS }
 
 export const DEFAULT_MIN_EDIT_INTERVAL_MS = 20_000
 export const DEFAULT_MAX_EDITS_PER_MINUTE = 3
@@ -368,7 +370,10 @@ export class TmuxMirror {
   // In-flight guard: while a poll is processing (capture + send/edit),
   // overlapping calls return early. Combined with hash-dedup this keeps
   // Telegram traffic O(1) per pane change rather than O(N) per poll.
-  private inFlight = false
+  private activePoll: Promise<void> | undefined
+  private stopping: Promise<void> | undefined
+  // Retired messages remain here until Telegram confirms their absence.
+  private readonly pendingDeletes = new Set<number>()
   // 429 pause: no Telegram I/O (and no capture) while now() < pausedUntil.
   private pausedUntil = 0
   // Timestamps (this.now()) of recent edit ATTEMPTS — every attempt hits the
@@ -382,7 +387,7 @@ export class TmuxMirror {
   private lastRawHash: string | undefined
   private lastShownAt: number | undefined
   private readonly forceRefreshMs: number
-  private readonly bumpObeysFloodGate: boolean
+  private readonly withLiveProgress: boolean
 
   constructor(opts: TmuxMirrorOptions) {
     this.api = opts.api
@@ -403,7 +408,7 @@ export class TmuxMirror {
     this.minEditIntervalMs = opts.minEditIntervalMs ?? DEFAULT_MIN_EDIT_INTERVAL_MS
     this.maxEditsPerMinute = opts.maxEditsPerMinute ?? DEFAULT_MAX_EDITS_PER_MINUTE
     this.forceRefreshMs = opts.forceRefreshMs ?? DEFAULT_FORCE_REFRESH_MS
-    this.bumpObeysFloodGate = opts.bumpObeysFloodGate ?? false
+    this.withLiveProgress = opts.withLiveProgress ?? false
   }
 
   private isPaused(): boolean {
@@ -434,8 +439,7 @@ export class TmuxMirror {
 
   // Per-chat fail-closed gate. Returns `false` when the configured
   // chatId is not allowed to receive the rolling tmux mirror — every
-  // public method bails out on this signal so misconfigured public
-  // groups never receive pane content.
+  // operation that posts or edits pane content bails out on this signal.
   private isMirrorAllowed(): boolean {
     return shouldMirrorTmuxForChat(this.policy, this.chatId)
   }
@@ -503,6 +507,7 @@ export class TmuxMirror {
     // undefined.
     const out: TmuxMirrorStatus = { enabled: this.enabled }
     if (this.disabled) out.disabled = true
+    if (!this.isMirrorAllowed()) out.policyBlocked = true
     if (this.messageId !== undefined) out.messageId = this.messageId
     if (this.lastHash !== undefined) out.lastHash = this.lastHash
     if (this.lastError !== undefined) out.lastError = this.lastError
@@ -512,6 +517,7 @@ export class TmuxMirror {
   }
 
   async start(): Promise<void> {
+    if (this.stopping) await this.stopping
     if (!this.isMirrorAllowed()) {
       // Policy says no mirror for this chat (typically a public group).
       // Log once on the first start() so an operator can see why the
@@ -519,15 +525,18 @@ export class TmuxMirror {
       this.log.info('tmux mirror disabled for this chat (policy)', {
         chat_id: this.chatId,
       })
+      await this.runPoll('cleanup')
       return
     }
-    if (this.disabled) return
-    if (this.enabled) return
+    if (this.disabled || this.enabled) {
+      await this.runPoll('cleanup')
+      return
+    }
     this.enabled = true
     // First poll runs synchronously inside start() so the caller can
     // observe the initial message_id (and tests can assert on it without
     // waiting on the interval).
-    await this.onPoll()
+    await this.runPoll('start')
     // stop() could have been called while the first poll was awaiting.
     // Don't arm the interval in that case — it would just spin forever
     // bailing out at the enabled-check inside onPoll.
@@ -552,14 +561,14 @@ export class TmuxMirror {
     }, this.pollIntervalMs)
   }
 
-  // Drop the current rolling message and immediately re-send a fresh
-  // one so the mirror is anchored at the bottom of the chat again.
+  // Re-anchor the rolling message at the bottom of the chat. Coexistence
+  // keeps the current message until Telegram accepts the replacement.
   // Triggered by Telegram-side events (e.g. an incoming warchief
   // message scrolled the mirror up the conversation). The method is
   // idempotent on a disabled or empty mirror — both states are no-ops.
   //
   // Debounce: a burst of inbound messages (multi-part voice replies,
-  // album bursts) would otherwise issue one delete+send per message
+  // album bursts) would otherwise issue one replacement per message
   // and hit safe-telegram-api's per-chat rate limit. We collapse calls
   // within BUMP_DEBOUNCE_MS to a single bump.
   //
@@ -572,8 +581,7 @@ export class TmuxMirror {
     if (!this.isMirrorAllowed()) return
     if (!this.enabled) return
     if (this.disabled) return
-    // 429 pause: a delete+resend would hit the same flood. The mirror stays
-    // where it is; polling resumes once the pause expires.
+    // During a 429 pause the mirror stays where it is.
     if (this.isPaused()) return
     // Debounce: skip if we just bumped. Note: we DO clear the inbound
     // signal even when skipping — the goal is just to coalesce.
@@ -583,32 +591,14 @@ export class TmuxMirror {
     }
     this.lastBumpAt = t
 
-    if (this.messageId !== undefined) {
+    if (!this.withLiveProgress && this.messageId !== undefined) {
       const old = this.messageId
-      const shown = { hash: this.lastHash, rawHash: this.lastRawHash }
       this.messageId = undefined
       this.lastHash = undefined
       this.lastRawHash = undefined
       try {
-        await this.api.deleteMessage(
-          this.chatId,
-          old,
-          this.bumpObeysFloodGate ? { background: true } : undefined,
-        )
+        await this.api.deleteMessage(this.chatId, old)
       } catch (err) {
-        const cls = classifyEditError(err)
-        if (this.bumpObeysFloodGate && cls.kind === 'flood') {
-          this.pauseForFlood(cls.retryAfterSec)
-          // Nothing was deleted: the message on screen stays the mirror.
-          if (this.enabled && this.messageId === undefined) {
-            this.messageId = old
-            this.lastHash = shown.hash
-            this.lastRawHash = shown.rawHash
-          }
-          return
-        }
-        // Best-effort — Telegram may have already removed it, or the
-        // bot may lack permission in a group. We still want the resend.
         this.log.warn('tmux mirror bump delete failed (ignored)', {
           chat_id: this.chatId,
           message_id: old,
@@ -636,11 +626,11 @@ export class TmuxMirror {
     // clock Date.now() makes the bound deterministic and unrelated
     // to the test clock.
     const waitStart = Date.now()
-    while (this.inFlight && Date.now() - waitStart < BUMP_WAIT_MAX_MS) {
+    while (this.activePoll && Date.now() - waitStart < BUMP_WAIT_MAX_MS) {
       await new Promise<void>((r) => setTimeout(r, BUMP_WAIT_TICK_MS))
       if (!this.enabled) return
     }
-    await this.onPoll()
+    await this.runPoll(this.withLiveProgress ? 'bump' : 'poll')
   }
 
   // Re-arm a mirror that flipped `disabled=true` due to a permanent
@@ -687,6 +677,17 @@ export class TmuxMirror {
     // writes), where fail-closed is correct.
     this.enabled = false
     this.disarmTimer()
+    if (this.withLiveProgress) {
+      // Wait for the accepted ID before taking the cleanup snapshot.
+      if (this.stopping) return this.stopping
+      this.stopping = this.stopWithLiveProgress()
+      try {
+        await this.stopping
+      } finally {
+        this.stopping = undefined
+      }
+      return
+    }
     if (this.messageId !== undefined) {
       try {
         await this.api.deleteMessage(this.chatId, this.messageId)
@@ -702,6 +703,39 @@ export class TmuxMirror {
     }
     this.lastHash = undefined
     this.lastRawHash = undefined
+  }
+
+  private async stopWithLiveProgress(): Promise<void> {
+    await this.activePoll?.catch(() => {
+      // A failed pane capture cannot prevent cleanup of known IDs.
+    })
+    if (this.messageId !== undefined) this.pendingDeletes.add(this.messageId)
+    this.messageId = undefined
+    this.lastHash = undefined
+    this.lastRawHash = undefined
+    await this.deletePendingMessages()
+  }
+
+  private async deletePendingMessages(): Promise<void> {
+    for (const id of this.pendingDeletes) {
+      try {
+        await this.api.deleteMessage(this.chatId, id, PROGRESS_OPTS)
+        this.pendingDeletes.delete(id)
+      } catch (err) {
+        if (isProgressBusyError(err)) continue
+        const failure = classifyEditError(err)
+        if (failure.kind === 'message_gone') {
+          this.pendingDeletes.delete(id)
+          continue
+        }
+        if (failure.kind === 'flood') this.pauseForFlood(failure.retryAfterSec)
+        this.log.warn('tmux mirror delete failed; retained for cleanup', {
+          chat_id: this.chatId,
+          message_id: id,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
   }
 
   // Disarm the polling interval. Shared by stop() and the
@@ -721,87 +755,110 @@ export class TmuxMirror {
     }
   }
 
-  async onPoll(): Promise<void> {
-    if (!this.isMirrorAllowed()) return
-    if (!this.enabled) return
-    if (this.disabled) return
-    if (this.isPaused()) return
-    if (this.inFlight) return
-    this.inFlight = true
+  onPoll(): Promise<void> {
+    return this.runPoll('poll')
+  }
+
+  private async runPoll(kind: 'poll' | 'bump' | 'start' | 'cleanup'): Promise<void> {
+    if (kind === 'cleanup') {
+      if (this.pendingDeletes.size === 0) return
+      await this.activePoll?.catch(() => {
+        // A failed poll does not prevent cleanup on an explicit start.
+      })
+      if (this.pendingDeletes.size === 0) return
+    }
+    if (this.activePoll || this.stopping) return
+    this.activePoll = this.poll(kind)
     try {
-      this.lastPollAt = this.now()
-      // Socket flag must precede the tmux command word.
-      const socketArgs = this.socketName ? ['-L', this.socketName] : []
-      const result = await this.exec([
-        ...socketArgs,
-        'capture-pane',
-        '-p',
-        '-t',
-        this.paneTarget,
-        '-S',
-        `-${this.lineCount}`,
-      ])
-      // stop() may have flipped `enabled` while exec was awaiting. If so,
-      // bail before producing any side effect (send / edit / state change).
-      // Without this, a poll that started moments before stop() would
-      // resurrect `messageId` and leave a ghost message in the chat.
-      if (!this.enabled) return
+      await this.activePoll
+    } finally {
+      this.activePoll = undefined
+    }
+  }
 
-      const rendered = this.buildRendered(result)
-      // Dedup on the NORMALISED body so counter-only ticks are no-ops.
-      const h = hash(normalizeForHash(rendered))
-      const rawH = hash(rendered)
-      if (h === this.lastHash) {
-        // Identical (normalised) body — skip the Telegram round-trip.
-        // Safety net: if only masked counters moved, refresh anyway once
-        // forceRefreshMs has passed since the body on screen was shown.
-        if (rawH === this.lastRawHash) return
-        if (this.forceRefreshMs <= 0) return
-        if (this.lastShownAt !== undefined && this.now() - this.lastShownAt < this.forceRefreshMs) {
-          return
-        }
-      }
+  private async poll(kind: 'poll' | 'bump' | 'start' | 'cleanup'): Promise<void> {
+    if ((kind === 'start' || kind === 'cleanup') && this.pendingDeletes.size > 0) {
+      await this.deletePendingMessages()
+    }
+    if (kind === 'cleanup' || !this.isMirrorAllowed() || !this.enabled || this.disabled || this.isPaused()) return
+    const replace = kind === 'bump'
+    // Bound the number of copies while a retired message awaits cleanup.
+    if (replace && this.pendingDeletes.size > 0) return
+    this.lastPollAt = this.now()
+    // Socket flag must precede the tmux command word.
+    const socketArgs = this.socketName ? ['-L', this.socketName] : []
+    const result = await this.exec([
+      ...socketArgs,
+      'capture-pane',
+      '-p',
+      '-t',
+      this.paneTarget,
+      '-S',
+      `-${this.lineCount}`,
+    ])
+    // stop() may have flipped `enabled` while exec was awaiting. If so,
+    // bail before producing any side effect (send / edit / state change).
+    // Without this, a poll that started moments before stop() would
+    // resurrect `messageId` and leave a ghost message in the chat.
+    if (!this.enabled) return
 
-      if (this.messageId === undefined) {
-        try {
-          const sent = await this.api.sendMessage(this.chatId, rendered, HTML_OPTS)
-          // Late gate: stop() between the await and now would otherwise
-          // leave us with a fresh messageId on a disabled mirror. Delete
-          // the freshly-sent message to keep the contract.
-          if (!this.enabled) {
-            try {
-              await this.api.deleteMessage(this.chatId, sent.message_id)
-            } catch {
-              /* best effort */
-            }
-            return
-          }
-          this.messageId = sent.message_id
-          this.lastHash = h
-          this.lastRawHash = rawH
-          this.lastShownAt = this.now()
-        } catch (err) {
-          this.handleSendError(err)
-        }
+    const rendered = this.buildRendered(result)
+    // Dedup on the NORMALISED body so counter-only ticks are no-ops.
+    const h = hash(normalizeForHash(rendered))
+    const rawH = hash(rendered)
+    if (!replace && h === this.lastHash) {
+      // Identical (normalised) body — skip the Telegram round-trip.
+      // Safety net: if only masked counters moved, refresh anyway once
+      // forceRefreshMs has passed since the body on screen was shown.
+      if (rawH === this.lastRawHash) return
+      if (this.forceRefreshMs <= 0) return
+      if (this.lastShownAt !== undefined && this.now() - this.lastShownAt < this.forceRefreshMs) {
         return
       }
+    }
 
-      // Budget gate. lastHash is left stale on purpose: the change is not
-      // lost, the first poll after the window opens ships the latest pane.
-      const t = this.now()
-      if (!this.editBudgetAvailable(t)) return
-      this.editTimes.push(t)
-      this.lastEditAttemptAt = t
+    const callOpts = this.withLiveProgress ? PROGRESS_HTML_OPTS : HTML_OPTS
+    if (this.messageId === undefined || replace) {
       try {
-        await this.api.editMessageText(this.chatId, this.messageId, rendered, HTML_OPTS)
+        const sent = await this.api.sendMessage(this.chatId, rendered, callOpts)
+        // In legacy mode stop() does not wait for a send in flight.
+        // Coexistence records the accepted ID for stop() to clean up.
+        if (!this.enabled && !this.withLiveProgress) {
+          try {
+            await this.api.deleteMessage(this.chatId, sent.message_id)
+          } catch {
+            /* best effort */
+          }
+          return
+        }
+        const previous = this.messageId
+        this.messageId = sent.message_id
         this.lastHash = h
         this.lastRawHash = rawH
         this.lastShownAt = this.now()
+        if (previous !== undefined) {
+          this.pendingDeletes.add(previous)
+          if (this.enabled) await this.deletePendingMessages()
+        }
       } catch (err) {
-        this.handleEditError(err)
+        if (!isProgressBusyError(err)) this.handleSendError(err)
       }
-    } finally {
-      this.inFlight = false
+      return
+    }
+
+    // Budget gate. lastHash is left stale on purpose: the change is not
+    // lost, the first poll after the window opens ships the latest pane.
+    const t = this.now()
+    if (!this.editBudgetAvailable(t)) return
+    this.editTimes.push(t)
+    this.lastEditAttemptAt = t
+    try {
+      await this.api.editMessageText(this.chatId, this.messageId, rendered, callOpts)
+      this.lastHash = h
+      this.lastRawHash = rawH
+      this.lastShownAt = this.now()
+    } catch (err) {
+      if (!isProgressBusyError(err)) this.handleEditError(err)
     }
   }
 

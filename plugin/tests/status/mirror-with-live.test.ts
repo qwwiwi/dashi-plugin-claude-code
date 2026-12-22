@@ -15,7 +15,7 @@ import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-tele
 import { createReliableTelegramApi } from '../../src/safety/reliable-telegram-api.js'
 import { createRichLatch } from '../../src/safety/rich-latch.js'
 import { createSafeTelegramApi } from '../../src/safety/safe-telegram-api.js'
-import { LiveProgress, mirrorOptionsForLive, startMirrorUnlessLive } from '../../src/status/live-progress.js'
+import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from '../../src/status/live-progress.js'
 import { TmuxMirror } from '../../src/status/tmux-mirror.js'
 import { FakeClock, OWNER, bash, flood, liveConfig, silentLog, toolEnd } from './helpers/live-rig.js'
 
@@ -40,13 +40,16 @@ function makeRig(opts: RigOptions = {}) {
   const surfaceById = new Map<number, Wire['surface']>()
   // One-shot failures by surface and method.
   const failures: Array<{ surface: Wire['surface']; method: Wire['method']; err: Error }> = []
+  const holds: Array<{ surface: Wire['surface']; method: Wire['method']; until: Promise<void> }> = []
   let nextId = 100
   const chatId = opts.chatId ?? OWNER
   const unused = (): never => {
     throw new Error('not used in this test')
   }
-  const record = (method: Wire['method'], surface: Wire['surface'], id: number, text: string): void => {
+  const record = async (method: Wire['method'], surface: Wire['surface'], id: number, text: string): Promise<void> => {
     wire.push({ method, surface, id, text, at: clock.t })
+    const hold = holds.findIndex((h) => h.surface === surface && h.method === method)
+    if (hold >= 0) await holds.splice(hold, 1)[0]!.until
     const i = failures.findIndex((f) => f.surface === surface && f.method === method)
     if (i >= 0) throw failures.splice(i, 1)[0]!.err
   }
@@ -56,18 +59,18 @@ function makeRig(opts: RigOptions = {}) {
       const surface = text.includes('<pre>') ? 'mirror' : text.startsWith('reply') ? 'reply' : 'live'
       const id = nextId++
       surfaceById.set(id, surface)
-      record('sendMessage', surface, id, text)
+      await record('sendMessage', surface, id, text)
       return { message_id: id }
     },
     async editMessageText(_chat, id, text) {
-      record('editMessageText', surfaceOf(id), id, text)
+      await record('editMessageText', surfaceOf(id), id, text)
     },
     async editRichMessage(_chat, id, text) {
-      record('editRichMessage', surfaceOf(id), id, text)
+      await record('editRichMessage', surfaceOf(id), id, text)
       return { ok: true } as const
     },
     async deleteMessage(_chat, id) {
-      record('deleteMessage', surfaceOf(id), id, '')
+      await record('deleteMessage', surfaceOf(id), id, '')
     },
     sendRichMessage: unused,
     sendWidget: unused,
@@ -163,7 +166,13 @@ function makeRig(opts: RigOptions = {}) {
   const failNext = (surface: Wire['surface'], method: Wire['method'], err: Error): void => {
     failures.push({ surface, method, err })
   }
-  return { clock, api, live, mirror, wire, of, boot, work, step, ownerMessage, command, failNext, stateFile }
+  const holdNext = (surface: Wire['surface'], method: Wire['method']): (() => void) => {
+    let release!: () => void
+    const until = new Promise<void>((resolve) => { release = resolve })
+    holds.push({ surface, method, until })
+    return release
+  }
+  return { clock, api, live, mirror, wire, of, boot, work, step, ownerMessage, command, failNext, holdNext, stateFile }
 }
 
 describe('start', () => {
@@ -390,4 +399,140 @@ describe('message order', () => {
     expect(lastLive.id).toBeGreaterThan(lastMirror.id)
     await rig.mirror.stop()
   })
+})
+
+describe('coexistence review regressions', () => {
+  test('F1: boot prefers the live-enabled allowlisted private chat', () => {
+    const rig = makeRig({ withMirror: true })
+    const config = liveConfig({ enabled: true, with_mirror: true })
+    config.allowed_chat_ids = [-10001, 71, OWNER]
+    expect(selectMirrorChat(config, rig.live)).toBe(OWNER)
+    rig.live.setRuntimeEnabled(false)
+    expect(selectMirrorChat(config, rig.live)).toBe(OWNER)
+
+    config.allowed_chat_ids = [-10001, 71]
+    expect(selectMirrorChat(config, rig.live)).toBe('71')
+    config.allowed_chat_ids = [-10001, 0]
+    expect(selectMirrorChat(config, rig.live)).toBe('')
+    const legacy = liveConfig({ enabled: true })
+    legacy.allowed_chat_ids = [-10001, OWNER]
+    expect(selectMirrorChat(legacy, rig.live)).toBe('-10001')
+  })
+
+  test('F2: a reply reaches Telegram while a mirror send is pending', async () => {
+    const rig = makeRig({ withMirror: true })
+    const release = rig.holdNext('mirror', 'sendMessage')
+    const boot = rig.boot()
+    try {
+      await rig.clock.advance(0)
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(1)
+      const reply = rig.api.sendMessage(OWNER, 'reply now', {})
+      await rig.clock.advance(0)
+      const repliesWhileMirrorPending = rig.of('reply', 'sendMessage')
+      release()
+      await reply
+      expect(repliesWhileMirrorPending).toHaveLength(1)
+    } finally {
+      release()
+      await boot
+      await rig.mirror.stop()
+    }
+  })
+
+  test('F2: a mirror edit 429 preserves an ordinary reply retry', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    try {
+      rig.failNext('mirror', 'editMessageText', flood(120))
+      await rig.work(1)
+      expect(rig.of('mirror', 'editMessageText')).toHaveLength(1)
+      rig.failNext('reply', 'sendMessage', flood(1))
+      const reply = rig.api.sendMessage(OWNER, 'reply with retry', {}).catch((err: unknown) => err)
+      await rig.clock.advance(1000)
+      expect(await reply).toMatchObject({ message_id: expect.any(Number) })
+      expect(rig.of('reply', 'sendMessage')).toHaveLength(2)
+    } finally {
+      await rig.mirror.stop()
+    }
+  })
+
+  test('F3: /mirror on reports the policy refusal and status remains off', async () => {
+    const policy = { chats: { [OWNER]: { tmux_mirror: false, live_progress: true } } } as unknown as MultichatPolicy
+    const rig = makeRig({ withMirror: true, policy })
+    expect(await rig.command('/mirror on')).toContain('политик')
+    expect(await rig.command('/mirror status')).toContain('<code>off</code>')
+    expect(rig.of('mirror')).toEqual([])
+  })
+
+  test('F5: bump keeps the old message on refusal and sends before deleting on success', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    try {
+      const old = rig.mirror.status().messageId
+      rig.failNext('mirror', 'sendMessage', flood(120))
+      await rig.ownerMessage()
+      expect(rig.of('mirror', 'deleteMessage')).toEqual([])
+      expect(rig.mirror.status().messageId).toBe(old)
+
+      await rig.clock.advance(120_000)
+      const after = rig.wire.length
+      await rig.ownerMessage()
+      expect(rig.wire.slice(after).map((call) => call.method)).toEqual(['sendMessage', 'deleteMessage'])
+      expect(rig.wire.at(-1)?.id).toBe(old)
+    } finally {
+      await rig.mirror.stop()
+    }
+  })
+
+  test('F6: stop waits for a bump send and deletes both messages', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    const old = rig.mirror.status().messageId
+    const release = rig.holdNext('mirror', 'sendMessage')
+    const bump = rig.mirror.bump()
+    await rig.clock.advance(0)
+    const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id
+    let stopped = false
+    const stop = rig.mirror.stop().then(() => { stopped = true })
+    await rig.clock.advance(0)
+    const stoppedBeforeAcceptance = stopped
+    release()
+    await Promise.all([bump, stop])
+    expect(stoppedBeforeAcceptance).toBe(false)
+    expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old, replacement])
+    expect(rig.mirror.status().messageId).toBeUndefined()
+  })
+
+  for (const next of ['start', 'stop'] as const) {
+    test(`F6: stop retries every unconfirmed deletion on the next ${next}`, async () => {
+      const rig = makeRig({ withMirror: true })
+      await rig.boot()
+      const old = rig.mirror.status().messageId
+      const release = rig.holdNext('mirror', 'deleteMessage')
+      rig.failNext('mirror', 'deleteMessage', flood(120))
+      const bump = rig.mirror.bump()
+      await rig.clock.advance(0)
+      const stop = rig.mirror.stop()
+      release()
+      await Promise.all([bump, stop])
+
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+      const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id
+      expect(replacement).not.toBe(old)
+      await rig.clock.advance(120_000)
+      try {
+        await rig.mirror[next]()
+        expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old, old, replacement])
+        if (next === 'start') {
+          expect(rig.mirror.status().messageId).toBe(rig.of('mirror', 'sendMessage').at(-1)?.id)
+          expect(rig.mirror.status().messageId).not.toBe(replacement)
+        } else {
+          expect(rig.mirror.status().messageId).toBeUndefined()
+        }
+      } finally {
+        await rig.mirror.stop()
+      }
+      expect(rig.of('mirror', 'deleteMessage')).toHaveLength(next === 'start' ? 4 : 3)
+    })
+  }
 })

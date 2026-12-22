@@ -23,13 +23,20 @@ retroactively marks the state of `main` on 2026-06-14.
   and `/mirror` then switch separately. Each keeps its own `policy.yaml` flag
   and edit limits; no limit is raised, and there is no shared edit budget, so
   one chat can get up to 9 edits a minute with the default limits.
-  Without the key nothing changes. Older versions ignore the key, so it may
-  stay in the config after a rollback.
+  Older versions ignore the key, so it may stay in the config after a rollback.
 
 ### Fixed
-- With `with_mirror`: a 429 on the live message no longer makes the next owner
-  message delete the terminal mirror, which could not be sent again until
-  `retry_after` ended.
+- With `with_mirror`, the mirror starts only in an allowlisted private chat,
+  with preference for a chat eligible for live progress.
+- Mirror updates in this mode use the live message's background path, leaving
+  ordinary replies their queue and 429 retries. The two background surfaces
+  pause together after a 429.
+- `/mirror on` reports the effective state and explains a policy refusal.
+  In coexistence mode, `/mirror` and `/live` preserve the current live segment
+  unless the live switch itself closes it.
+- In coexistence mode, a bump keeps the old mirror until Telegram accepts its
+  replacement. Stopping waits for an in-flight bump and keeps track of any
+  unconfirmed deletions for the next mirror start or stop.
 
 ## [1.5.0] — 2026-12-22
 

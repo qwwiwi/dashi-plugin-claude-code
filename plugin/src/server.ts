@@ -62,7 +62,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
-import { LiveProgress, mirrorOptionsForLive, startMirrorUnlessLive } from './status/live-progress.js'
+import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
 import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidgetService } from './status/status-widget.js'
@@ -632,9 +632,11 @@ function resolveDefaultPaneTarget(): string {
 let tmuxMirror: TmuxMirror | null = null
 if (config.tmux_mirror.enabled) {
   const target = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
-  const mirrorChatId = String(config.allowed_chat_ids[0] ?? '')
+  const mirrorChatId = selectMirrorChat(config, liveProgress)
   if (mirrorChatId === '') {
-    log.warn('tmux mirror enabled but no allowed_chat_ids configured — skipping')
+    log.warn(resolveLiveProgressConfig(config).with_mirror
+      ? 'tmux mirror enabled but no allowlisted private chat — skipping'
+      : 'tmux mirror enabled but no allowed_chat_ids configured — skipping')
   } else {
     // Multichat gate: the mirror gates fail-closed against its own
     // `chatId` via `shouldMirrorTmuxForChat(policy, chatId)` on every

@@ -279,6 +279,14 @@ function seenBefore(set: Set<string>, id: string): boolean {
 // the message does not exist. 'forbidden' = the chat refuses the bot.
 type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'forbidden' | 'failed'
 
+// Select the configured destination for the terminal mirror.
+export function selectMirrorChat(config: AppConfig, live: LiveProgress): string {
+  if (!resolveLiveProgressConfig(config).with_mirror) return String(config.allowed_chat_ids[0] ?? '')
+  const privateChats = config.allowed_chat_ids.map(String).filter((id) => PRIVATE_CHAT_ID_RE.test(id))
+  // Keep the destination stable across the persisted /live runtime switch.
+  return privateChats.find((id) => live.eligibleChat(id)) ?? privateChats[0] ?? ''
+}
+
 // Boot decision for the terminal mirror next to the live message. The mirror's
 // own chat gate (`tmux_mirror` in the policy) applies inside `start()`.
 export function startMirrorUnlessLive(
@@ -299,9 +307,8 @@ export function startMirrorUnlessLive(
 }
 
 // What the mirror needs to know about the live message next to it.
-export function mirrorOptionsForLive(config: AppConfig): { bumpObeysFloodGate: boolean } {
-  const live = resolveLiveProgressConfig(config)
-  return { bumpObeysFloodGate: live.enabled && live.with_mirror }
+export function mirrorOptionsForLive(config: AppConfig): { withLiveProgress: boolean } {
+  return { withLiveProgress: resolveLiveProgressConfig(config).with_mirror }
 }
 
 export class LiveProgress {
