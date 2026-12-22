@@ -305,7 +305,8 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     c.confirm = undefined
     const said = await apply(c, action.index)
     // Nothing was chosen and the card is open again: back to the options.
-    if (c.state === 'open' && grants) await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
+    // (apply changes the state; the compiler still sees 'applying' here)
+    if ((c.state as CardState) === 'open' && grants) await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
     await toast(said)
     return true
   }
