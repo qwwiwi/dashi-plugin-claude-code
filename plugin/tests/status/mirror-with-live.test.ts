@@ -310,10 +310,10 @@ describe('pending mirror deletions on bump', () => {
     const rig = makeRig({ withMirror: true })
     await rig.boot()
     try {
-      const old = rig.mirror.status().messageId
+      const old = rig.mirror.status().messageId!
       rig.failNext('mirror', 'deleteMessage', new Error('network error'))
       await rig.ownerMessage()
-      const current = rig.mirror.status().messageId
+      const current = rig.mirror.status().messageId!
       expect(current).not.toBe(old)
       expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
 
@@ -323,7 +323,7 @@ describe('pending mirror deletions on bump', () => {
 
       const before = rig.of('mirror').length
       await rig.ownerMessage()
-      const moved = rig.mirror.status().messageId
+      const moved = rig.mirror.status().messageId!
       expect(moved).not.toBe(current)
       expect(rig.of('mirror').slice(before).map(({ method, id }) => [method, id])).toEqual([
         ['deleteMessage', old],
@@ -338,12 +338,12 @@ describe('pending mirror deletions on bump', () => {
   test('the next bump moves the mirror and forgets a deletion refused twice', async () => {
     const rig = makeRig({ withMirror: true })
     await rig.boot()
-    const old = rig.mirror.status().messageId
+    const old = rig.mirror.status().messageId!
     const refusal = Object.assign(new Error("Bad Request: message can't be deleted"), { error_code: 400 })
     try {
       rig.failNext('mirror', 'deleteMessage', refusal)
       await rig.ownerMessage()
-      const current = rig.mirror.status().messageId
+      const current = rig.mirror.status().messageId!
       expect(current).not.toBe(old)
 
       await rig.clock.advance(2_000)
@@ -361,10 +361,10 @@ describe('pending mirror deletions on bump', () => {
     const rig = makeRig({ withMirror: true })
     await rig.boot()
     try {
-      const old = rig.mirror.status().messageId
+      const old = rig.mirror.status().messageId!
       rig.failNext('mirror', 'deleteMessage', new Error('network error'))
       await rig.ownerMessage()
-      const current = rig.mirror.status().messageId
+      const current = rig.mirror.status().messageId!
       const sent = rig.of('mirror', 'sendMessage').length
 
       await rig.clock.advance(2_000)
@@ -548,7 +548,7 @@ describe('coexistence review regressions', () => {
     const rig = makeRig({ withMirror: true })
     await rig.boot()
     try {
-      const old = rig.mirror.status().messageId
+      const old = rig.mirror.status().messageId!
       rig.failNext('mirror', 'sendMessage', flood(120))
       await rig.ownerMessage()
       expect(rig.of('mirror', 'deleteMessage')).toEqual([])
@@ -567,11 +567,11 @@ describe('coexistence review regressions', () => {
   test('F6: stop waits for a bump send and deletes both messages', async () => {
     const rig = makeRig({ withMirror: true })
     await rig.boot()
-    const old = rig.mirror.status().messageId
+    const old = rig.mirror.status().messageId!
     const release = rig.holdNext('mirror', 'sendMessage')
     const bump = rig.mirror.bump()
     await rig.clock.advance(0)
-    const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id
+    const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id as number
     let stopped = false
     const stop = rig.mirror.stop().then(() => { stopped = true })
     await rig.clock.advance(0)
@@ -587,7 +587,7 @@ describe('coexistence review regressions', () => {
     test(`F6: stop retries every unconfirmed deletion on the next ${next}`, async () => {
       const rig = makeRig({ withMirror: true })
       await rig.boot()
-      const old = rig.mirror.status().messageId
+      const old = rig.mirror.status().messageId!
       const release = rig.holdNext('mirror', 'deleteMessage')
       rig.failNext('mirror', 'deleteMessage', flood(120))
       const bump = rig.mirror.bump()
@@ -597,7 +597,7 @@ describe('coexistence review regressions', () => {
       await Promise.all([bump, stop])
 
       expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
-      const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id
+      const replacement = rig.of('mirror', 'sendMessage').at(-1)?.id as number
       expect(replacement).not.toBe(old)
       await rig.clock.advance(120_000)
       try {
