@@ -67,6 +67,7 @@ import {
   wrapGuestBlock,
 } from '../format/guest-layout.js'
 import { splitMessage, TELEGRAM_MAX_MESSAGE } from '../format/chunk.js'
+import { stripQuoteMarkers } from '../format/quote.js'
 import { assertSendableFile, isPhotoExtension } from '../security/paths.js'
 import {
   buildRichMessagePayload,
@@ -899,6 +900,19 @@ async function deliverComponent(api: TelegramApi, d: ComponentDelivery): Promise
   }
 }
 
+// Stand-ins for quotes made from markdown, while the guest path strips the
+// blockquote tags the model wrote.
+const GUEST_QUOTE_MARKS: readonly [string, string] = ['\uE001', '\uE002']
+
+// Plain-text form of a rendered chunk: tags dropped, link urls kept.
+function quoteChunkToPlain(html: string): string {
+  return htmlToPlainText(
+    html.replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_all, url: string, label: string) =>
+      label === url ? label : `${label} (${url})`,
+    ),
+  )
+}
+
 function textFallbackResult(component: ComponentName, out: { messageId: number; reason: string; unthreaded: boolean }): string {
   const thread = out.unthreaded ? ' It was sent without threading: the reply_to message was not found.' : ''
   return (
@@ -963,9 +977,14 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // attribute-carrying quote can downgrade the whole answer, and
           // the layout is ours to choose. Escaped `&lt;blockquote&gt;`
           // is text and stays.
+          // Quotes made from markdown «> » lines are ours, not the model's: they
+          // are marked while the tags are stripped, then restored. A collapsed
+          // answer drops them too (no quote inside the expandable one).
           const body =
             guestFormat === 'html'
-              ? stripBlockquoteTags(markdownToTelegramHtml(args.text))
+              ? stripBlockquoteTags(markdownToTelegramHtml(args.text, GUEST_QUOTE_MARKS))
+                  .replaceAll(GUEST_QUOTE_MARKS[0], '<blockquote>')
+                  .replaceAll(GUEST_QUOTE_MARKS[1], '</blockquote>')
               : args.text
           // Layout (#861): a long HTML answer becomes ONE collapsed
           // expandable quote. The cut happens on the INNER text with a
@@ -977,7 +996,10 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             guestFormat === 'html' &&
             shouldCollapseGuestAnswer(body, resolveGuestCollapseThreshold(config))
           const innerMax = collapse ? GUEST_INNER_MAX : TELEGRAM_MAX_MESSAGE
-          const chunks = splitMessage(collapse ? body.trim() : body, collapse ? GUEST_INNER_MAX : undefined)
+          const chunks = splitMessage(
+            collapse ? stripBlockquoteTags(body).trim() : body,
+            collapse ? GUEST_INNER_MAX : undefined,
+          )
           const rawFirst = chunks[0]
           const first =
             rawFirst === undefined
@@ -995,7 +1017,8 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // a public foreign chat reads worse than unrendered markdown.
           // Tags the model wrote are stripped (and entities decoded) so the
           // fallback shows neither visible tags nor literal &lt;…&gt;.
-          const plainSource = guestFormat === 'html' ? htmlToPlainText(args.text) : args.text
+          const unquoted = guestFormat === 'text' ? args.text : stripQuoteMarkers(args.text)
+          const plainSource = guestFormat === 'html' ? htmlToPlainText(unquoted) : unquoted
           const plainBody = boundPlain(
             plainSource.trim() === '' ? htmlToPlainText(single) : plainSource,
             TELEGRAM_MAX_MESSAGE,
@@ -1301,7 +1324,9 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                 })
                 const plainOpts: SendMessageOpts = {}
                 if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
-                const out = await telegramApi.sendMessage(args.chat_id, chunk, plainOpts)
+                // A quote cannot exist without markup: send its text, not tags.
+                const plain = chunk.includes('<blockquote') ? quoteChunkToPlain(chunk) : chunk
+                const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
                 sentIds.push(out.message_id)
               } else {
                 throw err
@@ -1501,7 +1526,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           log.warn('telegram HTML parse failed on edit, retrying as plain text', {
             error: err instanceof Error ? err.message : String(err),
           })
-          await telegramApi.editMessageText(args.chat_id, messageId, args.text, {})
+          await telegramApi.editMessageText(args.chat_id, messageId, stripQuoteMarkers(args.text), {})
         }
         return { content: [{ type: 'text', text: `edited (id: ${args.message_id})` }] }
       }

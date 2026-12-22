@@ -34,7 +34,13 @@ import type {
   TelegramApi,
 } from '../channel/tools.js'
 import { redactSecrets, urlCarriesSecret } from './redact.js'
-import { boundPlain, htmlToPlainText, truncateHtmlBalanced } from '../format/guest-layout.js'
+import {
+  boundPlain,
+  htmlToPlainText,
+  stripBlockquoteTags,
+  truncateHtmlBalanced,
+} from '../format/guest-layout.js'
+import { escapeHtml } from '../format/html.js'
 import { TELEGRAM_MAX_MESSAGE } from '../format/chunk.js'
 import { validateTelegramHtml } from './html-validator.js'
 import { richErrorClass, isNotModifiedError } from '../format/rich.js'
@@ -139,7 +145,11 @@ export function createSafeTelegramApi(
       // ctx — even after redaction it may carry sensitive context the
       // caller didn't whitelist.
       log.warn('telegram html downgrade', { reason: validated.reason ?? 'unknown' })
-      return { text: validated.text, parseMode: undefined }
+      // The downgrade shows markup as text; quote tags would only add noise.
+      const text = redacted.includes('<blockquote')
+        ? escapeHtml(stripBlockquoteTags(redacted))
+        : validated.text
+      return { text, parseMode: undefined }
     }
     return { text: validated.text, parseMode }
   }

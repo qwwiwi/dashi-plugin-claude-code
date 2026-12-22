@@ -306,3 +306,12 @@ describe('POST /hooks/fallback-reply — ask-guard', () => {
     expect(calls.length).toBe(1)
   })
 })
+
+describe('POST /hooks/fallback-reply — markdown quotes', () => {
+  test('the plain-text send carries no «>» markers', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const { h, calls } = await start()
+    await post(h, { chat_id: WARCHIEF_ID, text: '> one\n>\n> two\nthree > two' })
+    expect(calls).toEqual([{ chatId: WARCHIEF_ID, text: 'one\n\ntwo\nthree > two' }])
+  })
+})

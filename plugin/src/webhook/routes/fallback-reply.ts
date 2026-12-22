@@ -4,6 +4,7 @@
 import type { IncomingMessage, ServerResponse } from 'http'
 
 import { redactToken, resolveAskGuardMode } from '../../config.js'
+import { stripQuoteMarkers } from '../../format/quote.js'
 import { activeLeases, loadAutonomyState } from '../../autonomy/store.js'
 import { analyzeAskDetailed } from '../../safety/ask-guard.js'
 import { FallbackReplyRouteRequestSchema } from '../../schemas.js'
@@ -121,7 +122,8 @@ export async function handleFallbackReply(
   }
 
   try {
-    await sendMessage(payload.chat_id, payload.text)
+    // Plain-text send: a markdown quote would arrive as raw «>» characters.
+    await sendMessage(payload.chat_id, stripQuoteMarkers(payload.text))
   } catch (err) {
     // A failed send must never wedge the hook. We log and answer 200 (not 5xx)
     // with an explicit {status:'send_failed'} so the hook can distinguish a

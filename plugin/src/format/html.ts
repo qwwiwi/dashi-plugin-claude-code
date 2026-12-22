@@ -13,6 +13,8 @@
 // characters should NOT become <i>, otherwise identifiers like `foo_bar_baz`
 // or `r * x` get mangled. We use lookbehind/lookahead on word boundaries.
 
+import { splitQuotes } from './quote.js'
+
 // ─────────────────────────────────────────────────────────────────────
 // Escaping
 // ─────────────────────────────────────────────────────────────────────
@@ -241,7 +243,7 @@ interface SafeTagToken {
   closing: boolean
 }
 
-function stashSafeTags(input: string, store: Placeholder[]): string {
+function stashSafeTags(input: string, store: Placeholder[], dropQuoteTags: boolean): string {
   // Tokenize safe-tag candidates with positions, then keep only tags that
   // form properly-nested OPEN/CLOSE pairs (void <br> always kept, closing
   // </br> never). Everything else falls through to the escape pass.
@@ -299,10 +301,12 @@ function stashSafeTags(input: string, store: Placeholder[]): string {
   tokens.forEach((t, idx) => {
     if (!keep.has(idx)) return
     out += input.slice(cursor, t.start)
+    cursor = t.end
+    // Inside a markdown quote a second quote would nest; keep its text only.
+    if (dropQuoteTags && t.name === 'blockquote') return
     const key = sentinel('TG', store.length)
     store.push({ key, html: t.raw })
     out += key
-    cursor = t.end
   })
   out += input.slice(cursor)
   return out
@@ -342,10 +346,26 @@ function restoreAll(input: string, stores: Placeholder[][]): string {
  *     survives only as balanced pairs — an unpaired safe tag (a lone
  *     `<pre>` mentioned in prose) is escaped like ordinary text
  *   - snake_case identifiers don't get accidentally italicized
+ *   - consecutive «> » lines become ONE <blockquote> (format/quote.ts)
+ *
+ * `quoteTags` lets a caller mark the quotes made from markdown with its own
+ * open/close pair, to tell them apart from tags the agent wrote.
  */
-export function markdownToTelegramHtml(text: string): string {
+export function markdownToTelegramHtml(
+  text: string,
+  quoteTags: readonly [string, string] = ['<blockquote>', '</blockquote>'],
+): string {
   if (!text) return text
+  return splitQuotes(text)
+    .map(s =>
+      s.kind === 'quote'
+        ? `${quoteTags[0]}${renderMarkdown(s.text, true)}${quoteTags[1]}`
+        : renderMarkdown(s.text, false),
+    )
+    .join('')
+}
 
+function renderMarkdown(text: string, insideQuote: boolean): string {
   const codeStore: Placeholder[] = []
   const tableStore: Placeholder[] = []
   const inlineStore: Placeholder[] = []
@@ -361,7 +381,7 @@ export function markdownToTelegramHtml(text: string): string {
   // 4. Markdown links → <a> placeholders BEFORE escaping (avoid double-escape).
   work = stashMdLinks(work, linkStore)
   // 5. Stash agent's safe HTML tags so escaping doesn't mangle them.
-  work = stashSafeTags(work, tagStore)
+  work = stashSafeTags(work, tagStore, insideQuote)
 
   // 5. Escape remaining raw text.
   work = work
