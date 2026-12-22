@@ -95,7 +95,7 @@ describe('the commit rule', () => {
     await threeSteps(rig)
     say(rig, 'Сейчас отвечу владельцу.', { messageId: 'msg_2' })
     rig.live.handleEvent(OWNER, reply('Сервер в порядке.'))
-    await flushMicrotasks()
+    await rig.clock.advance(6_000)
     expect(lastText(rig)).toContain('Ход работы: 3 шага')
     expect(lastText(rig)).not.toContain('Сейчас отвечу')
 
@@ -113,7 +113,7 @@ describe('the commit rule', () => {
     expect(rig.api.texts().some((t) => t.includes('Сервер работает'))).toBe(true)
 
     rig.live.handleEvent(OWNER, reply('Сервер  работает, осталось проверить диск. Диск тоже в порядке.'))
-    await flushMicrotasks()
+    await rig.clock.advance(6_000)
     expect(lastText(rig)).toContain('Ход работы: 3 шага')
     expect(lastText(rig)).not.toContain('Сервер работает')
   })
@@ -124,7 +124,7 @@ describe('the commit rule', () => {
     say(rig, 'Сначала посмотрю, что с сервером.')
     await threeSteps(rig)
     rig.live.handleEvent(OWNER, reply('Готово.'))
-    await flushMicrotasks()
+    await rig.clock.advance(6_000)
     expect(lastText(rig)).toBe(
       [
         '<details><summary>Ход работы: 3 шага, 21 сек</summary>',

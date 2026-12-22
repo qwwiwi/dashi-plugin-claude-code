@@ -49,6 +49,7 @@ describe('opening a segment', () => {
     expect(call.opts).toEqual({
       parse_mode: 'HTML',
       background: true,
+      progress: true,
       disable_notification: true,
       skipOutboundStamp: true,
     })
@@ -70,7 +71,8 @@ describe('opening a segment', () => {
     rig.live.onOwnerMessage(OWNER)
     await doneStep(rig, 'Проверить сервер')
     rig.live.handleEvent(OWNER, STOP)
-    await flushMicrotasks()
+    // The close is paced like an edit: it goes out 6 seconds after the send.
+    await rig.clock.advance(6_000)
     const before = rig.api.calls.length
     rig.live.handleEvent(OWNER, bash('Фоновая проверка'))
     await rig.clock.advance(60_000)
@@ -192,7 +194,7 @@ describe('closing a segment', () => {
 
     const last = rig.api.calls[rig.api.calls.length - 1]!
     expect(last.method).toBe('editMessageText')
-    expect(last.opts).toEqual({ parse_mode: 'HTML', background: true })
+    expect(last.opts).toEqual({ parse_mode: 'HTML', background: true, progress: true })
     expect('text' in last ? last.text : '').toBe(
       '<b>Ход работы: 3 шага, 1 мин</b>\n<blockquote expandable>✓ Первый шаг\n✓ Второй шаг\n✓ Третий шаг</blockquote>',
     )
@@ -204,7 +206,8 @@ describe('closing a segment', () => {
     await doneStep(rig, 'Проверить сервер')
     await rig.clock.advance(5_000)
     rig.live.handleEvent(OWNER, STOP)
-    await flushMicrotasks()
+    // Paced like an edit: 6 seconds after the send.
+    await rig.clock.advance(1_000)
 
     expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
     expect(rig.api.calls[1]).toMatchObject({ messageId: 100, opts: { background: true } })
@@ -391,7 +394,8 @@ describe('flood rules', () => {
     await rig.clock.advance(7_000)
     rig.api.fail.editRichMessage = [flood(10), flood(10)]
     rig.live.handleEvent(OWNER, STOP)
-    await flushMicrotasks()
+    // The fold is paced like an edit: 6 seconds after the last one.
+    await rig.clock.advance(6_000)
     const afterFirst = rig.api.calls.length
     expect(rig.api.calls[afterFirst - 1]!.method).toBe('editRichMessage')
     await rig.clock.advance(11_000)
@@ -583,7 +587,7 @@ describe('plugin restart in the middle of a turn', () => {
     rig.live.onOwnerMessage(OWNER)
     await doneStep(rig, 'Первый шаг')
     rig.live.handleEvent(OWNER, STOP)
-    await flushMicrotasks()
+    await rig.clock.advance(6_000)
     expect((JSON.parse(readFileSync(rig.stateFile, 'utf8')) as { open: unknown[] }).open).toEqual([])
   })
 
@@ -619,7 +623,7 @@ describe('the /live switch', () => {
     rig.live.onOwnerMessage(OWNER)
     await doneStep(rig, 'Первый шаг')
     rig.live.setRuntimeEnabled(false)
-    await flushMicrotasks()
+    await rig.clock.advance(6_000)
     expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
     expect(rig.live.enabledFor(OWNER)).toBe(false)
 

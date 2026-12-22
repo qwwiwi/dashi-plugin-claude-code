@@ -34,6 +34,8 @@ export type LiveItem = LiveSentenceItem | LiveStepItem
 export interface LiveSegmentView {
   readonly startedAtMs: number
   readonly items: ReadonlyArray<LiveItem>
+  // Steps older than the ones kept in `items`: counted, not listed.
+  readonly earlierSteps?: number
 }
 
 export const INTERRUPTED_TEXT = '<i>Ход работы прерван перезапуском</i>'
@@ -86,29 +88,44 @@ export function totalSteps(items: ReadonlyArray<LiveItem>): number {
 // Step labels
 // ─────────────────────────────────────────────────────────────────────
 
+/**
+ * The masking applied before anything is rendered. The plugin passes the one
+ * it uses for ordinary replies (secret patterns plus the exact values of our
+ * own secrets); the default knows the patterns only.
+ */
+export type Redact = (text: string) => string
+
 const LABEL_MAX_CHARS = 80
 const CYRILLIC_RE = /[А-Яа-яЁё]/
 // Characters that only a command, a path, an assignment or markup needs.
-const FORBIDDEN_CHARS_RE = /[\n\r\t/\\`=$@~|;&{}[\]<>*#^]/
+const FORBIDDEN_CHARS_RE = /[\n\r\t/\\`=$@~|;&{}[\]<>*#^№]/
 // A run that long is a token, a hash or an identifier, never a word.
-const LONG_RUN_RE = /[A-Za-z0-9_]{24,}/
-// Five digits in a row: an id, a port with a prefix, a date stamp.
-const DIGIT_RUN_RE = /\d{5,}/
-// Latin letters mixed with digits (a commit hash, a job id, a version tag).
-const MIXED_TOKEN_RE = /(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}/
-// name.ext / host.tld: a file name or an address.
-const DOTTED_NAME_RE = /[A-Za-z0-9_-]+\.[A-Za-z]{1,10}(?![А-Яа-яЁё])/
-// Dotted numbers: an IP address or a long version.
-const DOTTED_NUMBER_RE = /\d+\.\d+\.\d+/
+const LONG_RUN_RE = /[\p{L}\p{N}_]{24,}/u
+// Three digits in a row: an id, a phone, a port, a date stamp. A small count
+// («3 отчёта», «12 писем») stays.
+const DIGIT_RUN_RE = /\d{3,}/
+// Letters and digits in one token, in any alphabet (a commit hash, a job id,
+// «абв123», «Д-17»).
+const MIXED_TOKEN_RE = /(?=[\p{L}\p{N}_-]*\p{N})(?=[\p{L}\p{N}_-]*\p{L})[\p{L}\p{N}_-]{2,}/u
+// name.ext / host.tld in any alphabet: a file name or an address.
+const DOTTED_NAME_RE = /[\p{L}\p{N}_-]+\.[\p{L}\p{N}]{1,10}/u
+// Dotted numbers: an IP address or a version.
+const DOTTED_NUMBER_RE = /\d+\.\d+/
 // A command-line flag.
 const FLAG_RE = /(^|\s)--?[A-Za-z]/
+// Two Latin words in a row read as a command («git status», «npm run build»);
+// one Latin word is a product name.
+const LATIN_PHRASE_RE = /[A-Za-z]{2,}[\s-]+[A-Za-z]{2,}/
+// Words that announce a credential: what follows them is not for the screen.
+const CREDENTIAL_WORD_RE =
+  /(?<!\p{L})(парол|токен|секрет|ключ(?!\p{L}{3})|password|passwd|token|secret|credential)/iu
 
 /** True when `text` reads as a human step in Russian and carries nothing technical. */
-export function isHumanStep(text: string): boolean {
-  return isHumanText(text, LABEL_MAX_CHARS)
+export function isHumanStep(text: string, redact: Redact = redactSecrets): boolean {
+  return isHumanText(text, LABEL_MAX_CHARS, redact)
 }
 
-function isHumanText(text: string, maxChars: number): boolean {
+function isHumanText(text: string, maxChars: number, redact: Redact): boolean {
   if (text.length === 0 || text.length > maxChars) return false
   if (!CYRILLIC_RE.test(text)) return false
   if (FORBIDDEN_CHARS_RE.test(text)) return false
@@ -118,8 +135,11 @@ function isHumanText(text: string, maxChars: number): boolean {
   if (DOTTED_NAME_RE.test(text)) return false
   if (DOTTED_NUMBER_RE.test(text)) return false
   if (FLAG_RE.test(text)) return false
-  // A redaction hit means the text carried something secret-shaped.
-  if (redactSecrets(text) !== text) return false
+  if (LATIN_PHRASE_RE.test(text)) return false
+  if (CREDENTIAL_WORD_RE.test(text)) return false
+  // A masking hit means the text carried a secret-shaped string or the exact
+  // value of one of our secrets.
+  if (redact(text) !== text) return false
   return true
 }
 
@@ -142,7 +162,7 @@ const SENTENCE_SPLIT_RE = /(?<=[.!?…])\s+/
  * first; a sentence that still carries anything technical (a path, a file
  * name, an id, an address, a flag, a secret) is dropped whole, never patched.
  */
-export function sentenceFromText(raw: string): string | undefined {
+export function sentenceFromText(raw: string, redact: Redact = redactSecrets): string | undefined {
   const plain = raw
     .replace(FENCED_CODE_RE, ' ')
     .replace(INLINE_CODE_RE, ' ')
@@ -154,7 +174,7 @@ export function sentenceFromText(raw: string): string | undefined {
   const kept: string[] = []
   for (const part of plain.split(SENTENCE_SPLIT_RE).slice(0, SENTENCE_MAX_COUNT)) {
     const sentence = part.trim()
-    if (isHumanText(sentence, Number.MAX_SAFE_INTEGER)) kept.push(sentence)
+    if (isHumanText(sentence, Number.MAX_SAFE_INTEGER, redact)) kept.push(sentence)
   }
   if (kept.length === 0) return undefined
   let text = kept.join(' ')
@@ -167,11 +187,11 @@ export function sentenceFromText(raw: string): string | undefined {
   return text
 }
 
-function humanDescription(toolInput: Record<string, unknown>): string | undefined {
+function humanDescription(toolInput: Record<string, unknown>, redact: Redact): string | undefined {
   const raw = toolInput.description
   if (typeof raw !== 'string') return undefined
   const text = raw.trim()
-  return isHumanStep(text) ? text : undefined
+  return isHumanStep(text, redact) ? text : undefined
 }
 
 const FIXED_LABELS: Readonly<Record<string, string>> = {
@@ -201,9 +221,13 @@ export function isHelperTool(toolName: string): boolean {
  * and only when it passes `isHumanStep`; never the command, a file name, an
  * id or the tool output.
  */
-export function stepLabel(toolName: string, toolInput: Record<string, unknown>): string {
-  if (toolName === 'Bash') return humanDescription(toolInput) ?? STEP_LABEL_COMMAND
-  if (isHelperTool(toolName)) return humanDescription(toolInput) ?? STEP_LABEL_HELPER
+export function stepLabel(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  redact: Redact = redactSecrets,
+): string {
+  if (toolName === 'Bash') return humanDescription(toolInput, redact) ?? STEP_LABEL_COMMAND
+  if (isHelperTool(toolName)) return humanDescription(toolInput, redact) ?? STEP_LABEL_HELPER
   const fixed = FIXED_LABELS[toolName]
   if (fixed !== undefined) return fixed
   if (toolName.startsWith('mcp__dashi-gbrain__')) return 'Записываю в память'
@@ -222,13 +246,13 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-function safeHtml(text: string): string {
-  return escapeHtml(redactSecrets(oneLine(text)))
+function safeHtmlWith(text: string, redact: Redact): string {
+  return escapeHtml(redact(oneLine(text)))
 }
 
 // Rich messages are parsed as markdown with inline HTML: neutralise both.
-function safeMarkdown(text: string): string {
-  const escaped = escapeHtml(redactSecrets(oneLine(text))).replace(/([\\*_[\]`~|])/g, '\\$1')
+function safeMarkdownWith(text: string, redact: Redact): string {
+  const escaped = escapeHtml(redact(oneLine(text))).replace(/([\\*_[\]`~|])/g, '\\$1')
   // A paragraph must not start a markdown block (heading, quote, list).
   return escaped.replace(/^(#|\+|-|\d+[.)])/, '\\$1')
 }
@@ -247,14 +271,17 @@ function stepText(item: LiveStepItem): string {
 // Render with the oldest `dropped` items summarised, growing `dropped` until
 // the text fits. The newest part of a long turn is what the owner wants.
 function fitToLimit(
-  items: ReadonlyArray<LiveItem>,
+  view: LiveSegmentView,
   limit: number,
   render: (shown: ReadonlyArray<LiveItem>, droppedSteps: number, anyDropped: boolean) => string,
 ): string {
+  const items = view.items
+  // Steps the segment no longer keeps one by one count as dropped from the start.
+  const earlier = view.earlierSteps ?? 0
   let dropped = 0
   for (;;) {
     const hidden = items.slice(0, dropped)
-    const text = render(items.slice(dropped), totalSteps(hidden), dropped > 0)
+    const text = render(items.slice(dropped), earlier + totalSteps(hidden), earlier > 0 || dropped > 0)
     if (text.length <= limit || dropped >= items.length) return text.slice(0, limit)
     dropped += Math.max(1, Math.ceil((items.length - dropped) / 8))
   }
@@ -264,15 +291,21 @@ function earlierLine(droppedSteps: number): string {
   return droppedSteps > 0 ? `… раньше: ${stepsCount(droppedSteps)}` : '…'
 }
 
+/** Every step of the segment: the ones shown and the ones only counted. */
+export function viewSteps(view: LiveSegmentView): number {
+  return (view.earlierSteps ?? 0) + totalSteps(view.items)
+}
+
 /** The message while the agent works (HTML parse mode). */
-export function renderWorking(view: LiveSegmentView, nowMs: number): string {
-  const steps = totalSteps(view.items)
+export function renderWorking(view: LiveSegmentView, nowMs: number, redact: Redact = redactSecrets): string {
+  const safeHtml = (text: string): string => safeHtmlWith(text, redact)
+  const steps = viewSteps(view)
   const elapsed = formatDuration(nowMs - view.startedAtMs)
   const footer = steps > 0
     ? `<i>работаю · ${stepsCount(steps)} · ${elapsed}</i>`
     : `<i>работаю · ${elapsed}</i>`
 
-  return fitToLimit(view.items, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+  return fitToLimit(view, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
     const lines: string[] = []
     if (anyDropped) lines.push(`<i>${earlierLine(droppedSteps)}</i>`)
     let doneRun: LiveStepItem[] = []
@@ -299,15 +332,17 @@ export function renderWorking(view: LiveSegmentView, nowMs: number): string {
 }
 
 function foldedTitle(view: LiveSegmentView, nowMs: number): string {
-  const steps = totalSteps(view.items)
+  const steps = viewSteps(view)
   const elapsed = formatDuration(nowMs - view.startedAtMs)
   return steps > 0 ? `Ход работы: ${stepsCount(steps)}, ${elapsed}` : `Ход работы: ${elapsed}`
 }
 
 /** The folded message as a rich (markdown) body: one closed details line. */
-export function renderFoldedRich(view: LiveSegmentView, nowMs: number): string {
+export function renderFoldedRich(view: LiveSegmentView, nowMs: number, redact: Redact = redactSecrets): string {
+  const safeHtml = (text: string): string => safeHtmlWith(text, redact)
+  const safeMarkdown = (text: string): string => safeMarkdownWith(text, redact)
   const title = foldedTitle(view, nowMs)
-  return fitToLimit(view.items, RICH_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+  return fitToLimit(view, RICH_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
     const blocks: string[] = []
     if (anyDropped) blocks.push(earlierLine(droppedSteps))
     let list: string[] = []
@@ -330,9 +365,10 @@ export function renderFoldedRich(view: LiveSegmentView, nowMs: number): string {
 }
 
 /** The folded message as plain HTML: a bold header and one expandable quote. */
-export function renderFoldedHtml(view: LiveSegmentView, nowMs: number): string {
+export function renderFoldedHtml(view: LiveSegmentView, nowMs: number, redact: Redact = redactSecrets): string {
+  const safeHtml = (text: string): string => safeHtmlWith(text, redact)
   const title = foldedTitle(view, nowMs)
-  return fitToLimit(view.items, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+  return fitToLimit(view, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
     const lines: string[] = []
     if (anyDropped) lines.push(earlierLine(droppedSteps))
     for (const item of shown) {

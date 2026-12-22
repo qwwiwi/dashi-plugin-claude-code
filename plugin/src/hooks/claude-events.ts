@@ -36,6 +36,9 @@ export interface ToolStartEvent {
   // True when the hook fired inside a subagent (the payload carried
   // `agent_id`). Absent for the main session.
   readonly subagent?: true
+  // The turn the event came from (`prompt_id` of the hook payload). Absent
+  // when the harness does not send it. Only the live message reads it.
+  readonly turnId?: string
 }
 
 export interface ToolEndEvent {
@@ -49,6 +52,7 @@ export interface ToolEndEvent {
   readonly toolResult?: unknown
   readonly chatId?: string
   readonly subagent?: true
+  readonly turnId?: string
 }
 
 // Phase events flip the status to `reasoning…` without recording a tool
@@ -56,6 +60,7 @@ export interface ToolEndEvent {
 export interface ReasoningEvent {
   readonly kind: 'reasoning'
   readonly chatId?: string
+  readonly turnId?: string
 }
 
 export interface SessionStartEvent {
@@ -67,6 +72,7 @@ export interface SessionStopEvent {
   readonly kind: 'session_stop'
   readonly chatId?: string
   readonly subagent?: true
+  readonly turnId?: string
 }
 
 export type ActivityStatusEvent =
@@ -191,6 +197,11 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
   // A hook that fired inside a subagent carries `agent_id` (common field).
   const subagentProp: { subagent?: true } =
     typeof payload.agent_id === 'string' && payload.agent_id !== '' ? { subagent: true } : {}
+  // The turn the hook fired in. The schemas pass unknown fields through, so
+  // the id is read loosely: an older harness simply does not send it.
+  const promptId = (payload as { prompt_id?: unknown }).prompt_id
+  const turnProp: { turnId?: string } =
+    typeof promptId === 'string' && promptId !== '' ? { turnId: promptId } : {}
   switch (payload.hook_event_name) {
     case 'PreToolUse':
       return {
@@ -200,6 +211,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolUseId: payload.tool_use_id,
         ...chatIdProp,
         ...subagentProp,
+        ...turnProp,
       }
     case 'PostToolUse': {
       const event: ToolEndEvent = {
@@ -209,6 +221,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolUseId: payload.tool_use_id,
         ...chatIdProp,
         ...subagentProp,
+        ...turnProp,
       }
       // exactOptionalPropertyTypes: only attach `toolResult` if defined,
       // otherwise the property must be absent — `undefined` is not allowed.
@@ -217,12 +230,12 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         : event
     }
     case 'Stop':
-      return { kind: 'session_stop', ...chatIdProp, ...subagentProp }
+      return { kind: 'session_stop', ...chatIdProp, ...subagentProp, ...turnProp }
     case 'SessionEnd':
       // Real session end also closes the transient status bubble.
       return { kind: 'session_stop', ...chatIdProp }
     case 'UserPromptSubmit':
-      return { kind: 'reasoning', ...chatIdProp }
+      return { kind: 'reasoning', ...chatIdProp, ...turnProp }
     case 'SessionStart':
       return { kind: 'session_start', ...chatIdProp }
   }

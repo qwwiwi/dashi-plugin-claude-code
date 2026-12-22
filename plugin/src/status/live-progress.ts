@@ -8,18 +8,29 @@
 // moved mid-turn. A turn nobody asked for in the chat (schedule, webhook,
 // task notification) opens nothing: only an owner message arms the chat.
 //
+// Turns. Events carry the turn they came from (`turnId`, the hook's
+// `prompt_id`). An owner message arms the turn that runs or the next one to
+// start; events and a Stop of any other turn change nothing; a tool call is
+// counted once however many times its event arrives. Without turn ids (an
+// older harness) the chat is armed by the owner message and disarmed by Stop.
+//
 // Contract with the session:
 //   * `handleEvent` / `onOwnerMessage` are synchronous and never throw; all
 //     Telegram work runs on a per-chat pump nobody awaits.
-//   * Every call is `background`: skipped while the bot-wide flood gate is
-//     closed and never retried in-process. A 429 pauses the chat for the real
+//   * Every call is `progress`: it stays out of the foreground queue of the
+//     rate-limited layer, which refuses it locally while a reply waits or the
+//     chat has no spare budget. A refusal is tried again a little later and
+//     is not counted as a call. A 429 pauses the chat for the real
 //     retry_after; the failed call is not repeated.
 //   * Edits are event-driven (no timer edits), at least `min_edit_interval_ms`
 //     apart, at most `max_edits_per_min` a minute and `max_edits_per_hour` an
-//     hour per chat.
+//     hour per chat. Folds, deletes and recovery are paced the same way.
 //   * Private owner chat only (see `enabledFor`).
-//   * An open message is recorded on disk; after a plugin restart
-//     `recoverOrphans` folds it as interrupted, so none stays «работаю».
+//   * A segment keeps its last MAX_ITEMS items and a counter of earlier steps.
+//   * A segment with no event for IDLE_CLOSE_MS is closed and folds.
+//   * An open message is recorded on disk. The record is dropped only when
+//     Telegram confirmed the fold or says the message does not exist; after a
+//     plugin restart `recoverOrphans` folds what is left as interrupted.
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -30,6 +41,8 @@ import { resolveLiveProgressConfig, resolveOwnerChatIds } from '../config.js'
 import type { AppConfig, LiveProgressConfig } from '../config.js'
 import type { ActivityStatusEvent } from '../hooks/claude-events.js'
 import type { Logger } from '../log.js'
+import { isFloodGateError, isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
+import { redactSecrets } from '../safety/redact.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import {
   INTERRUPTED_TEXT,
@@ -40,9 +53,16 @@ import {
   sentenceFromText,
   STEP_LABEL_COMPACT,
   stepLabel,
-  totalSteps,
+  viewSteps,
   type LiveItem,
+  type LiveSegmentView,
+  type Redact,
 } from './live-renderer.js'
+
+interface LiveCallOpts {
+  background?: boolean
+  progress?: boolean
+}
 
 // The slice of the Telegram API the live message uses. Structurally
 // compatible with the production `TelegramApi`.
@@ -50,9 +70,8 @@ export interface LiveTelegramApi {
   sendMessage(
     chatId: string,
     text: string,
-    opts: {
+    opts: LiveCallOpts & {
       parse_mode?: 'HTML' | 'MarkdownV2'
-      background?: boolean
       disable_notification?: boolean
       skipOutboundStamp?: boolean
     },
@@ -61,15 +80,15 @@ export interface LiveTelegramApi {
     chatId: string,
     messageId: number,
     text: string,
-    opts: { parse_mode?: 'HTML' | 'MarkdownV2'; background?: boolean },
+    opts: LiveCallOpts & { parse_mode?: 'HTML' | 'MarkdownV2' },
   ): Promise<void>
   editRichMessage(
     chatId: string,
     messageId: number,
     rawMarkdown: string,
-    opts?: { background?: boolean },
+    opts?: LiveCallOpts,
   ): Promise<{ ok: true } | { fallback: true }>
-  deleteMessage(chatId: string, messageId: number, opts?: { background?: boolean }): Promise<void>
+  deleteMessage(chatId: string, messageId: number, opts?: LiveCallOpts): Promise<void>
 }
 
 export interface LiveProgressDeps {
@@ -81,6 +100,9 @@ export interface LiveProgressDeps {
   // Where open messages and the /live switch are remembered. Absent = nothing
   // is persisted (tests, or a state directory that could not be resolved).
   stateFile?: string
+  // The masking of ordinary replies: secret patterns plus the exact values of
+  // our own secrets. Default: the patterns only.
+  redact?: Redact
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -113,14 +135,33 @@ const DEFAULT_FLOOD_PAUSE_MS = 30_000
 // A top-level tool that started this long before the next one and never
 // reported its end (a failed call has no PostToolUse) is treated as finished.
 const STALE_RUNNING_MS = 1500
-const HOUR_MS = 60 * 60 * 1000
+const MINUTE_MS = 60 * 1000
+const HOUR_MS = 60 * MINUTE_MS
 // Displayed text kept while it waits for the tool call that proves it was not
 // the answer: a bound per message and on the number of messages.
 const PENDING_TEXT_MAX_CHARS = 4000
 const PENDING_TEXT_MAX_MESSAGES = 4
 // Ends of tools whose start has not arrived yet (async feeders can swap them).
 const EARLY_ENDS_MAX = 32
-const MINUTE_MS = 60 * 1000
+// Items a segment keeps one by one; older steps are only counted.
+export const MAX_ITEMS = 50
+// A segment with no event for this long is closed: its step never reported an
+// end (a killed tool, a lost feeder, a turn that never stopped).
+export const IDLE_CLOSE_MS = 15 * MINUTE_MS
+// An owner message arms the next turn only when that turn starts this soon.
+const ARM_PENDING_MS = 15 * MINUTE_MS
+// Tool calls and finished turns remembered to recognise repeats and latecomers.
+const SEEN_IDS_MAX = 512
+const DONE_TURNS_MAX = 16
+// Attempts that reached Telegram (or failed on the way) per fold.
+const CLOSE_MAX_ATTEMPTS = 2
+// Local refusals in a row («a reply waits») before a fold or an edit stops
+// trying on its own. Each costs a timer, never an API call.
+const BUSY_MAX_TRIES = 30
+// Folds given up in this process, kept for one more attempt on the next owner message.
+const PARKED_MAX = 5
+// The chat is armed without a turn id (a harness that does not send one).
+const ANON_TURN = ''
 
 interface StepState {
   kind: 'step'
@@ -143,26 +184,42 @@ interface Segment {
   startedAtMs: number
   closedAtMs?: number
   items: ItemState[]
+  // Steps that fell out of `items` (see MAX_ITEMS).
+  earlierSteps: number
   messageId?: number
   lastText?: string
   dirty: boolean
   // The message is gone or the chat refuses us: no more calls for it.
   dead: boolean
-  // A close that hit a 429 is attempted once more after the pause.
-  closeRetried: boolean
+  // Fold attempts that were not local refusals.
+  closeAttempts: number
+  // Local refusals in a row.
+  busyTries: number
 }
 
 interface ChatState {
   chatId: string
-  // An owner message arrived and the turn it started has not stopped yet.
-  armed: boolean
+  // An owner message arrived and no turn has claimed it yet.
+  armPending: boolean
+  armPendingAtMs: number
+  // The turn whose steps are shown: a turn id, ANON_TURN, or null (none).
+  armedTurn: string | null
+  // The turn that runs now, as far as the events told us.
+  turnId: string | null
+  turnStartedAtMs: number
+  // Turns that stopped or were replaced, oldest first.
+  doneTurns: string[]
+  seenStarts: Set<string>
+  seenEnds: Set<string>
   segment: Segment | null
   closing: Segment[]
+  parked: Segment[]
   // Start times of recent Telegram calls (rolling hour), oldest first.
   callTimes: number[]
   pausedUntilMs: number
   pump: Promise<void> | null
   wake: (() => void) | null
+  idleTimer: NodeJS.Timeout | null
   // Displayed text by message id, in arrival order, not yet shown anywhere.
   pendingText: Map<string, string>
   earlyEnds: string[]
@@ -173,6 +230,7 @@ export interface DisplayTextChunk {
   readonly messageId: string
   readonly delta: string
   readonly subagent?: boolean
+  readonly turnId?: string
 }
 
 interface OpenRecord {
@@ -200,7 +258,19 @@ function sentenceRepeated(shown: string, reply: string): boolean {
   return parts.length > 0 && parts.every((part) => reply.includes(part))
 }
 
-type CallOutcome = 'ok' | 'flood' | 'gone' | 'failed'
+// Remember `id` in a bounded set; true when it was already there.
+function seenBefore(set: Set<string>, id: string): boolean {
+  if (set.has(id)) return true
+  set.add(id)
+  if (set.size > SEEN_IDS_MAX) {
+    const oldest = set.values().next()
+    if (oldest.done !== true) set.delete(oldest.value)
+  }
+  return false
+}
+
+// 'busy' = refused locally, nothing reached Telegram.
+type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'failed'
 
 export class LiveProgress {
   private readonly api: LiveTelegramApi
@@ -209,6 +279,7 @@ export class LiveProgress {
   private readonly settings: LiveProgressConfig
   private readonly ownerChatIds: ReadonlySet<string>
   private readonly stateFile: string | undefined
+  private readonly redact: Redact
   private readonly now: () => number
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout
   private readonly clearTimer: (handle: NodeJS.Timeout) => void
@@ -225,6 +296,7 @@ export class LiveProgress {
     this.settings = resolveLiveProgressConfig(deps.config)
     this.ownerChatIds = new Set(resolveOwnerChatIds(deps.config).map((id) => String(id)))
     this.stateFile = deps.stateFile
+    this.redact = deps.redact ?? ((text) => redactSecrets(text))
     this.now = deps.now ?? (() => Date.now())
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
@@ -261,7 +333,8 @@ export class LiveProgress {
     try {
       if (!on) {
         for (const chat of this.chats.values()) {
-          chat.armed = false
+          chat.armPending = false
+          chat.armedTurn = null
           chat.pendingText.clear()
           this.closeSegment(chat)
         }
@@ -285,7 +358,21 @@ export class LiveProgress {
       // Text still waiting belongs to what was said before this message.
       chat.pendingText.clear()
       this.closeSegment(chat)
-      chat.armed = true
+      chat.armPending = true
+      chat.armPendingAtMs = this.now()
+      // A turn already runs: the message most likely lands in it, so the rest
+      // of that turn is shown. The pending mark stays for the turn after it.
+      if (chat.turnId !== null) chat.armedTurn = chat.turnId
+      // Folds given up earlier get one more attempt while the owner is here.
+      if (chat.parked.length > 0) {
+        for (const segment of chat.parked) {
+          segment.closeAttempts = CLOSE_MAX_ATTEMPTS - 1
+          segment.busyTries = 0
+        }
+        chat.closing.push(...chat.parked)
+        chat.parked = []
+        this.kick(chat)
+      }
     } catch (err) {
       this.warn('live owner message failed (ignored)', err, chatId)
     }
@@ -298,24 +385,30 @@ export class LiveProgress {
       const chat = this.chatState(chatId)
       switch (event.kind) {
         case 'tool_start':
-          this.onToolStart(chat, event.toolName, event.toolInput, event.toolUseId, event.subagent === true)
+          if (!this.admitTurn(chat, event.turnId)) break
+          if (seenBefore(chat.seenStarts, event.toolUseId)) break
+          this.onToolStart(chat, event, event.subagent === true)
           break
         case 'tool_end':
-          if (event.subagent !== true) this.onToolEnd(chat, event.toolUseId)
+          if (event.subagent === true) break
+          if (!this.admitTurn(chat, event.turnId)) break
+          if (seenBefore(chat.seenEnds, event.toolUseId)) break
+          this.onToolEnd(chat, event.toolUseId)
           break
         case 'session_stop':
           if (event.subagent === true) break
-          chat.armed = false
-          // Text with no tool call after it was the final answer.
-          chat.pendingText.clear()
-          this.closeSegment(chat)
+          this.onStop(chat, event.turnId)
           break
         case 'reasoning':
+          // A prompt changes nothing on screen, but it tells which turn runs.
+          this.admitTurn(chat, event.turnId)
+          break
         case 'session_start':
-          // A prompt or a (re)started session changes nothing on screen:
-          // segments are driven by owner messages, steps, replies and Stop.
+          // A (re)started session changes nothing: segments are driven by
+          // owner messages, steps, replies and Stop.
           break
       }
+      this.touch(chat)
     } catch (err) {
       this.warn('live event failed (ignored)', err, chatId)
     }
@@ -331,40 +424,106 @@ export class LiveProgress {
       if (chunk.subagent === true) return
       if (!this.enabledFor(chatId)) return
       const chat = this.chatState(chatId)
-      if (!chat.armed) return
+      if (!this.admitTurn(chat, chunk.turnId)) return
+      if (!this.isArmed(chat, chunk.turnId)) return
       const known = chat.pendingText.get(chunk.messageId)
       if (known === undefined && chat.pendingText.size >= PENDING_TEXT_MAX_MESSAGES) {
         const oldest = chat.pendingText.keys().next()
         if (oldest.done !== true) chat.pendingText.delete(oldest.value)
       }
       chat.pendingText.set(chunk.messageId, `${known ?? ''}${chunk.delta}`.slice(0, PENDING_TEXT_MAX_CHARS))
+      this.touch(chat)
     } catch (err) {
       this.warn('live text failed (ignored)', err, chatId)
     }
   }
 
   /** The session is compacting its context: one step in plain words. */
-  handleCompact(chatId: string): void {
+  handleCompact(chatId: string, turnId?: string): void {
     try {
       if (!this.enabledFor(chatId)) return
       const chat = this.chatState(chatId)
-      if (!chat.armed) return
+      if (!this.admitTurn(chat, turnId)) return
+      if (!this.isArmed(chat, turnId)) return
       this.addStep(chat, STEP_LABEL_COMPACT, false, `compact_${this.now()}`)
+      this.touch(chat)
     } catch (err) {
       this.warn('live compact failed (ignored)', err, chatId)
     }
   }
 
   /**
-   * Boot: fold every message the previous process left open. Never throws.
-   * A 429 keeps the record and one more attempt is made after the pause.
+   * Boot: fold every message the previous process left open, paced like
+   * edits. Never throws. A record is dropped only when Telegram confirmed the
+   * edit or says the message does not exist; a 429 gets one more attempt
+   * after the pause; anything else leaves the record for the next start.
+   * With the feature off nothing is read from Telegram or written to disk.
    */
   async recoverOrphans(): Promise<void> {
+    if (!this.settings.enabled) return
     const pending = this.orphans
     this.orphans = []
-    for (const record of pending) {
-      await this.recoverOne(record, false)
+    await this.recoverNext(pending)
+  }
+
+  // ───────────────────────────────────────────────────────────────────
+  // Turns
+  // ───────────────────────────────────────────────────────────────────
+
+  // Follow the turn an event came from. False = the event belongs to a turn
+  // that already ended and must change nothing.
+  private admitTurn(chat: ChatState, turn: string | undefined): boolean {
+    if (turn === undefined || turn === chat.turnId) return true
+    if (chat.doneTurns.includes(turn)) return false
+    const now = this.now()
+    if (chat.turnId !== null) {
+      // The previous turn never reported its Stop (interrupted): it ends here.
+      this.markDone(chat, chat.turnId)
+      chat.armedTurn = null
+      chat.pendingText.clear()
+      this.closeSegment(chat)
     }
+    chat.turnId = turn
+    chat.turnStartedAtMs = now
+    if (chat.armPending && now - chat.armPendingAtMs <= ARM_PENDING_MS) chat.armedTurn = turn
+    chat.armPending = false
+    return true
+  }
+
+  private markDone(chat: ChatState, turn: string): void {
+    chat.doneTurns.push(turn)
+    if (chat.doneTurns.length > DONE_TURNS_MAX) chat.doneTurns.shift()
+  }
+
+  // True when steps of this event may be shown.
+  private isArmed(chat: ChatState, turn: string | undefined): boolean {
+    if (turn !== undefined) return chat.armedTurn === turn
+    if (chat.armPending) {
+      chat.armPending = false
+      if (chat.armedTurn === null) chat.armedTurn = ANON_TURN
+    }
+    return chat.armedTurn !== null
+  }
+
+  private onStop(chat: ChatState, turn: string | undefined): void {
+    if (turn !== undefined) {
+      // A repeated Stop, or the Stop of a turn that is not the current one.
+      if (chat.doneTurns.includes(turn)) return
+      this.markDone(chat, turn)
+      if (chat.turnId !== null && chat.turnId !== turn) return
+      // An owner message that arrived while this turn ran waits for its own turn.
+      const waitsForNextTurn =
+        chat.armPending && chat.turnId === turn && chat.armPendingAtMs >= chat.turnStartedAtMs
+      chat.armPending = waitsForNextTurn
+      if (waitsForNextTurn) chat.armPendingAtMs = this.now()
+      chat.turnId = null
+    } else {
+      chat.armPending = false
+    }
+    chat.armedTurn = null
+    // Text with no tool call after it was the final answer.
+    chat.pendingText.clear()
+    this.closeSegment(chat)
   }
 
   // ───────────────────────────────────────────────────────────────────
@@ -376,13 +535,22 @@ export class LiveProgress {
     if (chat === undefined) {
       chat = {
         chatId,
-        armed: false,
+        armPending: false,
+        armPendingAtMs: 0,
+        armedTurn: null,
+        turnId: null,
+        turnStartedAtMs: 0,
+        doneTurns: [],
+        seenStarts: new Set(),
+        seenEnds: new Set(),
         segment: null,
         closing: [],
+        parked: [],
         callTimes: [],
         pausedUntilMs: 0,
         pump: null,
         wake: null,
+        idleTimer: null,
         pendingText: new Map(),
         earlyEnds: [],
       }
@@ -393,11 +561,10 @@ export class LiveProgress {
 
   private onToolStart(
     chat: ChatState,
-    toolName: string,
-    toolInput: Record<string, unknown>,
-    toolUseId: string,
+    event: Extract<ActivityStatusEvent, { kind: 'tool_start' }>,
     subagent: boolean,
   ): void {
+    const { toolName, toolInput, toolUseId } = event
     if (subagent) {
       // A helper's own tool calls make no lines: they count on its step.
       const helper = this.lastHelperStep(chat.segment)
@@ -418,10 +585,10 @@ export class LiveProgress {
       return
     }
     if (QUIET_TOOL_NAMES.has(toolName) || QUIET_TOOL_PREFIXES.some((p) => toolName.startsWith(p))) return
-    if (!chat.armed) return
+    if (!this.isArmed(chat, event.turnId)) return
 
     const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
-    this.addStep(chat, stepLabel(toolName, input), isHelperTool(toolName), toolUseId)
+    this.addStep(chat, stepLabel(toolName, input, this.redact), isHelperTool(toolName), toolUseId)
   }
 
   private addStep(chat: ChatState, label: string, helper: boolean, toolUseId: string): void {
@@ -430,7 +597,7 @@ export class LiveProgress {
 
     // A tool call follows the waiting text, so it was not the answer.
     for (const raw of chat.pendingText.values()) {
-      const text = sentenceFromText(raw)
+      const text = sentenceFromText(raw, this.redact)
       if (text !== undefined) segment.items.push({ kind: 'sentence', text })
     }
     chat.pendingText.clear()
@@ -461,6 +628,11 @@ export class LiveProgress {
         running: new Set(running),
         lastStartAtMs: now,
       })
+    }
+    // Keep the newest items; an older step is only counted from here on.
+    while (segment.items.length > MAX_ITEMS) {
+      const dropped = segment.items.shift()
+      if (dropped !== undefined && dropped.kind === 'step') segment.earlierSteps += dropped.count
     }
     this.markDirty(chat)
   }
@@ -503,9 +675,11 @@ export class LiveProgress {
     const segment: Segment = {
       startedAtMs: now,
       items: [],
+      earlierSteps: 0,
       dirty: false,
       dead: false,
-      closeRetried: false,
+      closeAttempts: 0,
+      busyTries: 0,
     }
     chat.segment = segment
     return segment
@@ -515,7 +689,9 @@ export class LiveProgress {
     const segment = chat.segment
     if (segment === null) return
     chat.segment = null
+    this.stopIdleTimer(chat)
     segment.closedAtMs = this.now()
+    segment.busyTries = 0
     chat.closing.push(segment)
     this.kick(chat)
     // The pump may be sleeping for an edit that no longer matters.
@@ -525,12 +701,48 @@ export class LiveProgress {
   private markDirty(chat: ChatState): void {
     if (chat.segment === null) return
     chat.segment.dirty = true
+    chat.segment.busyTries = 0
     this.kick(chat)
   }
 
-  private view(segment: Segment): { startedAtMs: number; items: LiveItem[] } {
+  // (Re)start the idle clock of the open segment after an event.
+  private touch(chat: ChatState): void {
+    this.stopIdleTimer(chat)
+    if (chat.segment === null) return
+    chat.idleTimer = this.setTimer(() => {
+      chat.idleTimer = null
+      this.onIdle(chat)
+    }, IDLE_CLOSE_MS)
+  }
+
+  private stopIdleTimer(chat: ChatState): void {
+    if (chat.idleTimer === null) return
+    this.clearTimer(chat.idleTimer)
+    chat.idleTimer = null
+  }
+
+  // Nothing happened for IDLE_CLOSE_MS: the running step will never report
+  // its end. Finish it and fold the message.
+  private onIdle(chat: ChatState): void {
+    try {
+      const segment = chat.segment
+      if (segment === null) return
+      for (const item of segment.items) {
+        if (item.kind === 'step') item.running.clear()
+      }
+      // Without a turn id nothing tells this turn from the next one: disarm.
+      if (chat.armedTurn === ANON_TURN) chat.armedTurn = null
+      chat.pendingText.clear()
+      this.closeSegment(chat)
+    } catch (err) {
+      this.warn('live idle close failed (ignored)', err, chat.chatId)
+    }
+  }
+
+  private view(segment: Segment): LiveSegmentView {
     return {
       startedAtMs: segment.startedAtMs,
+      earlierSteps: segment.earlierSteps,
       items: segment.items.map((item): LiveItem =>
         item.kind === 'sentence'
           ? { kind: 'sentence', text: item.text }
@@ -576,8 +788,10 @@ export class LiveProgress {
           chat.closing.shift()
           continue
         }
-        if (pauseWait > 0) {
-          await this.sleep(chat, pauseWait)
+        // A fold or a delete is a call like any edit: same gap, same caps.
+        const wait = Math.max(pauseWait, this.gapWait(chat, now), this.capWait(chat, now))
+        if (wait > 0) {
+          await this.sleep(chat, wait)
           continue
         }
         chat.closing.shift()
@@ -637,11 +851,24 @@ export class LiveProgress {
 
   // Run one Telegram call and classify the failure. Never throws.
   private async call(chat: ChatState, what: string, op: () => Promise<void>): Promise<CallOutcome> {
-    chat.callTimes.push(this.now())
+    const startedAt = this.now()
+    chat.callTimes.push(startedAt)
+    // A call refused before it left the process is not a call to Telegram.
+    const uncount = (): void => {
+      const at = chat.callTimes.lastIndexOf(startedAt)
+      if (at >= 0) chat.callTimes.splice(at, 1)
+    }
     try {
       await op()
       return 'ok'
     } catch (err) {
+      if (isProgressBusyError(err)) {
+        uncount()
+        const waitMs = Math.max(1000, Math.ceil(err.parameters.retry_after * 1000))
+        chat.pausedUntilMs = Math.max(chat.pausedUntilMs, this.now() + waitMs)
+        return 'busy'
+      }
+      if (isFloodGateError(err)) uncount()
       const cls = classifyEditError(err)
       if (cls.kind === 'benign') return 'ok'
       if (cls.kind === 'flood') {
@@ -656,20 +883,23 @@ export class LiveProgress {
         return 'flood'
       }
       this.warn(`live message ${what} failed (ignored)`, err, chat.chatId)
-      return cls.kind === 'message_gone' || cls.kind === 'forbidden' ? 'gone' : 'failed'
+      if (cls.kind === 'message_gone') return 'gone'
+      return 'failed'
     }
   }
 
   private async runFlush(chat: ChatState, segment: Segment): Promise<void> {
     segment.dirty = false
-    const text = renderWorking(this.view(segment), this.now())
+    const text = renderWorking(this.view(segment), this.now(), this.redact)
     if (text === segment.lastText) return
 
+    let outcome: CallOutcome
     if (segment.messageId === undefined) {
-      const outcome = await this.call(chat, 'send', async () => {
+      outcome = await this.call(chat, 'send', async () => {
         const sent = await this.api.sendMessage(chat.chatId, text, {
           parse_mode: 'HTML',
           background: true,
+          progress: true,
           disable_notification: true,
           skipOutboundStamp: true,
         })
@@ -678,17 +908,26 @@ export class LiveProgress {
         this.rememberOpen(chat.chatId, sent.message_id, segment.startedAtMs)
       })
       if (outcome === 'gone') segment.dead = true
-      return
+    } else {
+      const messageId = segment.messageId
+      outcome = await this.call(chat, 'edit', async () => {
+        await this.api.editMessageText(chat.chatId, messageId, text, {
+          parse_mode: 'HTML',
+          background: true,
+          progress: true,
+        })
+        segment.lastText = text
+      })
+      if (outcome === 'gone') {
+        segment.dead = true
+        this.forgetOpen(chat.chatId, messageId)
+      }
     }
-
-    const messageId = segment.messageId
-    const outcome = await this.call(chat, 'edit', async () => {
-      await this.api.editMessageText(chat.chatId, messageId, text, { parse_mode: 'HTML', background: true })
-      segment.lastText = text
-    })
-    if (outcome === 'gone') {
-      segment.dead = true
-      this.forgetOpen(chat.chatId, messageId)
+    // Refused locally because a reply waits: the same content is tried again
+    // after the short pause `call` set, without waiting for a new event.
+    if (outcome === 'busy' && chat.segment === segment) {
+      segment.busyTries += 1
+      if (segment.busyTries <= BUSY_MAX_TRIES) segment.dirty = true
     }
   }
 
@@ -697,15 +936,14 @@ export class LiveProgress {
     if (messageId === undefined) return
     const closedAt = segment.closedAtMs ?? this.now()
     const view = this.view(segment)
-    const steps = totalSteps(view.items)
     const keep =
-      steps >= this.settings.fold_min_steps
+      viewSteps(view) >= this.settings.fold_min_steps
       || closedAt - segment.startedAtMs >= this.settings.fold_min_sec * 1000
 
     let outcome: CallOutcome
     if (!keep) {
       outcome = await this.call(chat, 'delete', () =>
-        this.api.deleteMessage(chat.chatId, messageId, { background: true }),
+        this.api.deleteMessage(chat.chatId, messageId, { background: true, progress: true }),
       )
     } else {
       let needHtml = false
@@ -713,53 +951,95 @@ export class LiveProgress {
         const res = await this.api.editRichMessage(
           chat.chatId,
           messageId,
-          renderFoldedRich(view, closedAt),
-          { background: true },
+          renderFoldedRich(view, closedAt, this.redact),
+          { background: true, progress: true },
         )
         if ('fallback' in res) needHtml = true
       })
       // Rich unavailable, or the rich edit failed for a reason other than a
-      // 429: the plain HTML form carries the same content.
+      // 429 or a local refusal: the plain HTML form carries the same content.
       if (needHtml || outcome === 'failed') {
         outcome = await this.call(chat, 'fold', () =>
-          this.api.editMessageText(chat.chatId, messageId, renderFoldedHtml(view, closedAt), {
+          this.api.editMessageText(chat.chatId, messageId, renderFoldedHtml(view, closedAt, this.redact), {
             parse_mode: 'HTML',
             background: true,
+            progress: true,
           }),
         )
       }
     }
 
-    if (outcome === 'flood' && !segment.closeRetried) {
-      // One more attempt once the pause is over; the record stays on disk so
-      // a restart in between still folds the message.
-      segment.closeRetried = true
-      chat.closing.unshift(segment)
+    // The record goes only when Telegram confirmed the fold or the message
+    // does not exist any more.
+    if (outcome === 'ok' || outcome === 'gone') {
+      this.forgetOpen(chat.chatId, messageId)
       return
     }
-    this.forgetOpen(chat.chatId, messageId)
+    if (outcome === 'busy') {
+      segment.busyTries += 1
+      if (segment.busyTries <= BUSY_MAX_TRIES) {
+        chat.closing.unshift(segment)
+        return
+      }
+    } else {
+      segment.closeAttempts += 1
+      if (segment.closeAttempts < CLOSE_MAX_ATTEMPTS) {
+        // One more attempt once the pause is over.
+        chat.closing.unshift(segment)
+        return
+      }
+    }
+    // Given up in this process. The message still says «работаю», so the
+    // record stays on disk: the next owner message or the next start folds it.
+    chat.parked.push(segment)
+    if (chat.parked.length > PARKED_MAX) chat.parked.shift()
   }
 
-  private async recoverOne(record: OpenRecord, retried: boolean): Promise<void> {
-    if (!this.eligibleChat(record.chat_id)) {
-      this.forgetOpen(record.chat_id, record.message_id)
-      return
+  // Recover the records in order, one call at a time, paced like edits. When
+  // the next call has to wait, the rest is rescheduled and this returns.
+  private async recoverNext(queue: OpenRecord[]): Promise<void> {
+    for (;;) {
+      const record = queue[0]
+      if (record === undefined) return
+      if (!this.eligibleChat(record.chat_id)) {
+        // Not a chat we may write to any more: nothing can confirm this record.
+        queue.shift()
+        this.forgetOpen(record.chat_id, record.message_id)
+        continue
+      }
+      const chat = this.chatState(record.chat_id)
+      const now = this.now()
+      const wait = Math.max(chat.pausedUntilMs - now, this.gapWait(chat, now), this.capWait(chat, now))
+      if (wait > 0) {
+        this.setTimer(() => {
+          void this.recoverNext(queue).catch(() => {})
+        }, wait)
+        return
+      }
+      queue.shift()
+      await this.recoverOne(chat, record, false)
     }
-    const chat = this.chatState(record.chat_id)
+  }
+
+  private async recoverOne(chat: ChatState, record: OpenRecord, retried: boolean): Promise<void> {
     const outcome = await this.call(chat, 'recover', () =>
       this.api.editMessageText(record.chat_id, record.message_id, INTERRUPTED_TEXT, {
         parse_mode: 'HTML',
         background: true,
+        progress: true,
       }),
     )
-    if (outcome === 'flood' && !retried) {
-      const wait = Math.max(0, chat.pausedUntilMs - this.now())
-      this.setTimer(() => {
-        void this.recoverOne(record, true).catch(() => {})
-      }, wait)
+    if (outcome === 'ok' || outcome === 'gone') {
+      this.forgetOpen(record.chat_id, record.message_id)
       return
     }
-    this.forgetOpen(record.chat_id, record.message_id)
+    if ((outcome === 'flood' || outcome === 'busy') && !retried) {
+      const wait = Math.max(0, chat.pausedUntilMs - this.now())
+      this.setTimer(() => {
+        void this.recoverOne(chat, record, true).catch(() => {})
+      }, wait)
+    }
+    // Anything else: the record stays for the next start.
   }
 
   // ───────────────────────────────────────────────────────────────────
