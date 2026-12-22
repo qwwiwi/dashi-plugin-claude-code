@@ -21,7 +21,7 @@
 
 import { readFileSync, writeFileSync, renameSync, existsSync, unlinkSync } from 'fs'
 import { homedir } from 'os'
-import { dirname, join, resolve as pathResolve } from 'path'
+import { basename, dirname, join, normalize, resolve as pathResolve } from 'path'
 import { fileURLToPath } from 'url'
 
 const MARKER = 'dashi-channel-hook'
@@ -50,15 +50,15 @@ const DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS = 300_000
 // always answers (deny) before it would be killed without an answer.
 const PERMISSION_REQUEST_SCRIPT_MARGIN_MS = 5_000
 const PERMISSION_REQUEST_SETTINGS_MARGIN_S = 15
-// Substring of the dashi helper script path used to identify *markerless*
-// legacy entries — re-running install over a settings file that was
-// hand-edited (no marker but pointing at our post-hook.ts) used to leave
-// the legacy entry in place + append the marked one, firing the hook
-// twice (review §6).
-const HELPER_PATH_FINGERPRINT = 'post-hook.ts'
-// The same for the two permission hooks: whole file name, any directory.
-const GATE_SCRIPT_RE = /(^|[/'"\s])permission-gate-hook\.[tj]s\b/
-const PERMISSION_REQUEST_SCRIPT_RE = /(^|[/'"\s])permission-request-hook\.[tj]s\b/
+// The directory of this patcher and of the hook scripts it registers. An entry
+// without our marker is ours only when it runs a script by its exact path:
+// here, or the one this run registers. A file name alone says nothing, other
+// people's hooks may well be called the same.
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
+const POST_HOOK = 'post-hook.ts'
+const REMINDER_HOOK = 'channel-reminder.ts'
+const GATE_HOOK = 'permission-gate-hook.ts'
+const PERMISSION_REQUEST_HOOK = 'permission-request-hook.ts'
 // Nine digits: the hook reads no more, and setTimeout ends at 2^31-1 ms.
 const MAX_PERMISSION_REQUEST_TIMEOUT_MS = 999_999_999
 // Live-message feeders (the "work progress" message). Distinct marker so the
@@ -67,6 +67,15 @@ const MAX_PERMISSION_REQUEST_TIMEOUT_MS = 999_999_999
 // Only added with --live-progress (or live_progress.enabled in the plugin
 // config); every entry is `async` so a tool call never waits for the feeder.
 const LIVE_MARKER = 'dashi-live-progress-hook'
+
+// The script an entry with each of our markers runs.
+const SCRIPT_BY_MARKER: ReadonlyMap<string, string> = new Map([
+  [MARKER, POST_HOOK],
+  [REMINDER_MARKER, REMINDER_HOOK],
+  [GATE_MARKER, GATE_HOOK],
+  [PERMISSION_REQUEST_MARKER, PERMISSION_REQUEST_HOOK],
+  [LIVE_MARKER, POST_HOOK],
+])
 
 // All hook events we TOUCH — we filter our own (marker / legacy / gate) entries
 // out of each and rebuild. PreToolUse is iterated so the permission-gate hook
@@ -309,30 +318,68 @@ function buildReminderEntry(opts: PatchOptions): HookEntry {
   }
 }
 
-// True if an entry's command string points at our helper script, even if
-// the marker was hand-stripped or never present. Survives different
-// absolute prefixes (e.g. user moved the plugin between dirs) by matching
-// the trailing `post-hook.ts` filename inside the command string.
-function isLegacyDashiEntry(entry: HookEntry | undefined): boolean {
-  if (!entry || !Array.isArray(entry.hooks)) return false
-  for (const h of entry.hooks) {
-    if (h && typeof h.command === 'string' && h.command.includes(HELPER_PATH_FINGERPRINT)) {
-      return true
-    }
-  }
-  return false
+// Words of a hook command with quotes and backslashes removed: enough to read a
+// script path out of it. Nothing is expanded.
+function commandWords(command: string): string[] {
+  const words = command.match(/(?:[^\s'"\\;&|<>]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+/g) ?? []
+  return words.map((w) =>
+    w.replace(
+      /'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
+      (_m, single?: string, double?: string, escaped?: string) =>
+        single ?? double?.replace(/\\(["\\$`])/g, '$1') ?? escaped ?? '',
+    ),
+  )
 }
 
-// Entries without ours: one with our marker goes as a whole; from an unmarked
-// one only the command that runs our script goes, foreign commands next to it
-// stay.
-function withoutHook(entries: ReadonlyArray<HookEntry>, marker: string, script: RegExp): HookEntry[] {
+// The paths under which one of our scripts counts as ours.
+function ourPaths(script: string, registered?: string): string[] {
+  return [join(SCRIPT_DIR, script), ...(registered !== undefined ? [registered] : [])].map((p) => normalize(p))
+}
+
+function runsOneOf(command: unknown, paths: ReadonlyArray<string>): boolean {
+  return typeof command === 'string' && commandWords(command).some((w) => paths.includes(normalize(w)))
+}
+
+// Which commands of a group that carries our marker are ours: those at our
+// paths; else (the plugin has moved) those that run the script of this marker;
+// else the first one, the place the installer writes.
+function commandsOfMarkedGroup(
+  hooks: HookEntry['hooks'],
+  script: string,
+  paths: ReadonlyArray<string>,
+): HookEntry['hooks'] {
+  const atPath = hooks.filter((h) => runsOneOf(h?.command, paths))
+  if (atPath.length > 0) return atPath
+  const byName = hooks.filter(
+    (h) => typeof h?.command === 'string' && commandWords(h.command).some((w) => basename(w) === script),
+  )
+  return byName.length > 0 ? byName : hooks.slice(0, 1)
+}
+
+// Entries without ours. Only our commands go: a foreign command next to one
+// stays, with the matcher and the other fields of its group. `markers` are the
+// groups this run replaces; `paths` find our commands where no marker is.
+function withoutOurs(
+  entries: ReadonlyArray<HookEntry>,
+  markers: ReadonlyArray<string>,
+  paths: ReadonlyArray<string>,
+): HookEntry[] {
   return entries.flatMap((e) => {
-    if (!e || (e.marker !== marker && !Array.isArray(e.hooks))) return [e]
-    if (e.marker === marker) return []
-    const foreign = e.hooks.filter((h) => !(typeof h?.command === 'string' && script.test(h.command)))
-    if (foreign.length === e.hooks.length) return [e]
-    return foreign.length > 0 ? [{ ...e, hooks: foreign }] : []
+    if (!e) return [e]
+    const marked = e.marker !== undefined && markers.includes(e.marker)
+    if (!Array.isArray(e.hooks)) return marked ? [] : [e]
+    const script = marked ? SCRIPT_BY_MARKER.get(e.marker!) : undefined
+    const ours =
+      script !== undefined
+        ? commandsOfMarkedGroup(e.hooks, script, [...paths, ...ourPaths(script)])
+        : e.hooks.filter((h) => runsOneOf(h?.command, paths))
+    if (ours.length === 0) return marked ? [] : [e]
+    const foreign = e.hooks.filter((h) => !ours.includes(h))
+    if (foreign.length === 0) return []
+    const rest: HookEntry = { ...e, hooks: foreign }
+    // What is left is not ours: with our marker a later run would take it away.
+    if (marked) delete rest.marker
+    return [rest]
   })
 }
 
@@ -347,30 +394,26 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   const hadSentences = (settings.hooks?.MessageDisplay ?? []).some((e) => e?.marker === LIVE_MARKER)
   const withSentences = withLive && (opts.liveSentences ?? hadSentences)
   const liveOnly: ReadonlyArray<HookEvent> = LIVE_ONLY_EVENTS
+  // What this run replaces on the other events: the notification feeder, the
+  // reminder, the live feeders, and the gate when it is registered anew. A run
+  // that does not mention the gate leaves its entry as it is.
+  const markers = [MARKER, REMINDER_MARKER, LIVE_MARKER, ...(withGate ? [GATE_MARKER] : [])]
+  const paths = [
+    ...ourPaths(POST_HOOK, opts.helperPath),
+    ...(withGate ? ourPaths(GATE_HOOK, opts.permissionGateHelperPath) : []),
+  ]
   for (const event of [...HOOK_EVENTS, ...LIVE_ONLY_EVENTS]) {
     const existing = hooks[event] ?? []
-    // Drop anything that's clearly ours: notification marker, legacy
-    // markerless notification entry, and the gate entry when this run
-    // registers it anew (below, PreToolUse). A run that does not mention the
-    // gate leaves its entry as it is. Unrelated entries survive untouched.
-    // This also STRIPS a
-    // previously-installed `.*` PreToolUse/PostToolUse feeder (same MARKER), so
-    // re-running the patch migrates an old wide install to the narrow set.
+    // Drop what is ours (see withoutOurs); unrelated entries survive untouched.
+    // This also STRIPS a previously-installed `.*` PreToolUse/PostToolUse
+    // feeder (same MARKER), so re-running the patch migrates an old wide
+    // install to the narrow set.
     //
     // The two live-only events never carried anything of ours before the live
-    // marker existed, so there only an entry with that exact marker is ours:
-    // somebody else's hook stays even when its helper is also called
-    // post-hook.ts.
+    // marker existed, so there only that marker counts.
     const filtered = liveOnly.includes(event)
-      ? existing.filter((e) => !e || e.marker !== LIVE_MARKER)
-      : (withGate ? withoutHook(existing, GATE_MARKER, GATE_SCRIPT_RE) : existing).filter(
-          (e) =>
-            !e ||
-            (e.marker !== MARKER &&
-              e.marker !== REMINDER_MARKER &&
-              e.marker !== LIVE_MARKER &&
-              !isLegacyDashiEntry(e)),
-        )
+      ? withoutOurs(existing, [LIVE_MARKER], [])
+      : withoutOurs(existing, markers, paths)
     const rebuilt = [...filtered]
     // The notification feeder is added ONLY for the narrow FEEDER_EVENTS set.
     // PreToolUse is iterated (for the gate below) but no longer gets a feeder.
@@ -408,10 +451,10 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   // PermissionRequest: replace our entry when a helper is given, drop it on
   // an explicit remove, otherwise leave whatever is there untouched.
   if (opts.permissionRequestHelperPath !== undefined || opts.removePermissionRequest === true) {
-    const kept = withoutHook(
+    const kept = withoutOurs(
       hooks[PERMISSION_REQUEST_EVENT] ?? [],
-      PERMISSION_REQUEST_MARKER,
-      PERMISSION_REQUEST_SCRIPT_RE,
+      [PERMISSION_REQUEST_MARKER],
+      ourPaths(PERMISSION_REQUEST_HOOK, opts.permissionRequestHelperPath),
     )
     if (opts.permissionRequestHelperPath !== undefined && opts.removePermissionRequest !== true) {
       kept.push(buildPermissionRequestEntry(opts))
@@ -485,19 +528,18 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     )
     process.exit(2)
   }
-  const scriptDir = dirname(fileURLToPath(import.meta.url))
   if (!helperPath) {
     // Default to sibling post-hook.ts. `import.meta.dir` is a Bun extension;
     // resolve via `fileURLToPath(import.meta.url)` so the script also works
     // when invoked under plain Node (review M5).
-    helperPath = pathResolve(scriptDir, 'post-hook.ts')
+    helperPath = pathResolve(SCRIPT_DIR, POST_HOOK)
   }
   // Channel reminder is on by default (sibling channel-reminder.ts) unless
   // explicitly disabled with --no-reminder. This keeps the durable invariant
   // in plugin/CLAUDE.md ("a hook re-states this every turn") true on every
   // agent without a manual settings.json edit.
   if (!noReminder && !reminderHelperPath) {
-    reminderHelperPath = pathResolve(scriptDir, 'channel-reminder.ts')
+    reminderHelperPath = pathResolve(SCRIPT_DIR, REMINDER_HOOK)
   }
   // Resolve the state root the same way loadConfig does (fix-loop #5) so the
   // reminder hook reads the SAME registry files the running server writes.
@@ -568,11 +610,14 @@ function writeAtomic(path: string, contents: string): void {
 // event stream. Detect the narrowing + the enabled consumers and WARN loudly.
 
 /** True when the pre-patch settings carry one of OUR feeders on a wide surface. */
-export function hasWideDashiFeeder(settings: SettingsShape): boolean {
+export function hasWideDashiFeeder(settings: SettingsShape, helperPath?: string): boolean {
   const hooks = settings.hooks ?? {}
+  const paths = ourPaths(POST_HOOK, helperPath)
   // A scoped live-message feeder is not an old wide install.
   const isOurs = (e: HookEntry | undefined): boolean =>
-    e !== undefined && e.marker !== LIVE_MARKER && (e.marker === MARKER || isLegacyDashiEntry(e))
+    e !== undefined
+    && e.marker !== LIVE_MARKER
+    && (e.marker === MARKER || (Array.isArray(e.hooks) && e.hooks.some((h) => runsOneOf(h?.command, paths))))
   for (const e of hooks.PreToolUse ?? []) {
     if (isOurs(e)) return true // PreToolUse feeder no longer installed at all
   }
@@ -622,8 +667,8 @@ function pluginLiveProgressEnabled(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv): void {
-  if (!hasWideDashiFeeder(settings)) return
+function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv, helperPath: string): void {
+  if (!hasWideDashiFeeder(settings, helperPath)) return
   if (!pluginConsumersEnabled(env)) return
   process.stderr.write(
     'WARNING: narrowing the dashi-channel hook feeders (dropping the wide ' +
@@ -636,7 +681,7 @@ function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv): void 
 
 export function patchSettingsFile(opts: PatchOptions): void {
   const settings = readSettings(opts.settingsPath)
-  warnIfNarrowing(settings, process.env)
+  warnIfNarrowing(settings, process.env, opts.helperPath)
   const patched = applyPatch(settings, opts)
   const out = `${JSON.stringify(patched, null, 2)}\n`
   if (out.includes('TELEGRAM_WEBHOOK_TOKEN=')) {

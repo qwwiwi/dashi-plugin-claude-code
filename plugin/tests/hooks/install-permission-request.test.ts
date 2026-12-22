@@ -107,6 +107,8 @@ describe('applyPatch — the two hooks do not touch each other (B07, R5)', () =>
   const GATE = 'dashi-permission-gate-hook'
   const pr = { ...base, permissionRequestHelperPath: '/p/permission-request-hook.ts' }
   const gate = { ...base, permissionGateHelperPath: '/p/permission-gate-hook.ts', policyPath: '/p/policy.yaml' }
+  // Where the installer of this plugin finds its own hook.
+  const ownRequestHook = join(PLUGIN_DIR, 'scripts', 'permission-request-hook.ts')
 
   test('B07: enabling, re-running and removing PermissionRequest keep the PreToolUse gate as it is', () => {
     let s = applyPatch({}, gate) as Hooks
@@ -126,9 +128,10 @@ describe('applyPatch — the two hooks do not touch each other (B07, R5)', () =>
   })
 
   test('R5: our entries are recognised without the marker', () => {
-    const both = applyPatch(applyPatch({}, gate), pr) as Hooks
+    const own = { ...base, permissionRequestHelperPath: ownRequestHook }
+    const both = applyPatch(applyPatch({}, gate), own) as Hooks
     const bare = JSON.parse(JSON.stringify(both, (k, v: unknown) => (k === 'marker' ? undefined : v))) as Hooks
-    const again = applyPatch(applyPatch(bare as never, gate), pr) as Hooks
+    const again = applyPatch(applyPatch(bare as never, gate), own) as Hooks
     expect(again.hooks.PermissionRequest).toHaveLength(1)
     expect(again.hooks.PreToolUse).toHaveLength(1)
     const off = applyPatch(bare as never, { ...base, removePermissionRequest: true }) as Hooks
@@ -139,7 +142,7 @@ describe('applyPatch — the two hooks do not touch each other (B07, R5)', () =>
     const mixed: Entry = {
       hooks: [
         { type: 'command', command: 'other-tool' },
-        { type: 'command', command: "bun '/p/permission-request-hook.ts'" },
+        { type: 'command', command: `bun '${ownRequestHook}'` },
       ],
     }
     const similar: Entry = { hooks: [{ type: 'command', command: 'bun /x/my-permission-request-hook.ts' }] }

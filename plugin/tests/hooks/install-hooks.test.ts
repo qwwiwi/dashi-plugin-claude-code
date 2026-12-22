@@ -252,11 +252,11 @@ describe('applyPatch (pure)', () => {
     expect((out as Record<string, unknown>).hooks).toBeDefined()
   })
 
-  test('removes markerless legacy entries that point at post-hook.ts (regression)', () => {
+  test('removes markerless legacy entries that point at our post-hook.ts (regression)', () => {
     // settings.json hand-edited: marker stripped but the command still
     // points at our post-hook.ts helper. install must NOT leave both the
     // legacy entry and the new marked one (double-fire).
-    const legacyCmd = `TELEGRAM_HOOK_CHAT_ID='1' bun '/old/plugin/scripts/post-hook.ts'`
+    const legacyCmd = `TELEGRAM_HOOK_CHAT_ID='1' bun '${POST_HOOK}'`
     const seed: Record<string, unknown> = {
       hooks: {
         PreToolUse: [
@@ -271,13 +271,13 @@ describe('applyPatch (pure)', () => {
       settingsPath: '/tmp/x',
       chatId: '1',
       webhookUrl: 'http://x',
-      helperPath: '/new/plugin/scripts/post-hook.ts',
+      helperPath: POST_HOOK,
     }) as { hooks: Record<string, Array<{ marker?: string; hooks?: Array<{ command?: string }> }>> }
     // Stop is a feeder event: the legacy entry is replaced by our marked one.
     const stop = out.hooks.Stop ?? []
     expect(stop.length).toBe(1)
     expect(stop[0]!.marker).toBe('dashi-channel-hook')
-    expect(stop[0]!.hooks?.[0]?.command).toContain('/new/plugin/scripts/post-hook.ts')
+    expect(stop[0]!.hooks?.[0]?.command).toContain("TELEGRAM_WEBHOOK_URL='http://x'")
     expect(stop.find((e) => e.hooks?.[0]?.command === legacyCmd)).toBeUndefined()
     // PreToolUse is NOT a feeder event: the legacy entry is stripped and, with
     // no gate, nothing replaces it — the key is dropped entirely.
@@ -488,7 +488,7 @@ describe('hasWideDashiFeeder', () => {
         hooks: {
           PostToolUse: [
             // legacy markerless entry pointing at our helper, no matcher
-            { hooks: [{ type: 'command', command: "bun '/some/where/post-hook.ts'" }] },
+            { hooks: [{ type: 'command', command: `bun '${POST_HOOK}'` }] },
           ],
         },
       }),
@@ -774,5 +774,133 @@ describe('install-hooks.sh — the sentence flag is experimental and survives a 
     const help = spawnSync('bash', [INSTALL_SH, '--help'], { encoding: 'utf8' })
     expect(help.status).toBe(0)
     expect(help.stdout).toMatch(/--live-sentences.*experimental/i)
+  })
+})
+
+// An entry is ours by our marker or by the exact path of our helper script,
+// never by the file name: other people's hooks may well be called the same.
+describe('applyPatch — only our own hooks are removed', () => {
+  const ours = (name: string): string => join(PLUGIN_DIR, 'scripts', name)
+  const opts = {
+    settingsPath: '/tmp/x',
+    chatId: '1',
+    webhookUrl: 'http://127.0.0.1:8089/hooks/agent',
+    helperPath: POST_HOOK,
+  }
+  const gate = { ...opts, permissionGateHelperPath: ours('permission-gate-hook.ts') }
+  const ask = { ...opts, permissionRequestHelperPath: ours('permission-request-hook.ts') }
+
+  interface Group {
+    marker?: string
+    matcher?: string
+    description?: string
+    hooks: Array<{ type: 'command'; command: string; timeout?: number }>
+  }
+  type Out = { hooks: Record<string, Group[] | undefined> }
+  const patch = (s: unknown, o: Parameters<typeof applyPatch>[1]): Out => applyPatch(s as never, o) as Out
+  const run = (command: string): { type: 'command'; command: string } => ({ type: 'command', command })
+  const commands = (groups: Group[] | undefined): string[] =>
+    (groups ?? []).flatMap((g) => g.hooks.map((h) => h.command))
+
+  test('an unmarked vendor script with the name of ours survives every run', () => {
+    const vendor = (name: string): Group => ({ hooks: [run(`bun /opt/vendor/${name}`)] })
+    const seed = {
+      hooks: {
+        Stop: [vendor('post-hook.ts')],
+        PreToolUse: [vendor('post-hook.ts'), vendor('permission-gate-hook.ts')],
+        PermissionRequest: [vendor('permission-request-hook.ts')],
+      },
+    }
+    let s = patch(seed, { ...gate, permissionRequestHelperPath: ask.permissionRequestHelperPath })
+    for (const o of [opts, gate, ask, { ...opts, removePermissionRequest: true }]) s = patch(s, o)
+    expect(commands(s.hooks.Stop)).toContain('bun /opt/vendor/post-hook.ts')
+    expect(commands(s.hooks.PreToolUse)).toContain('bun /opt/vendor/post-hook.ts')
+    expect(commands(s.hooks.PreToolUse)).toContain('bun /opt/vendor/permission-gate-hook.ts')
+    expect(commands(s.hooks.PermissionRequest)).toEqual(['bun /opt/vendor/permission-request-hook.ts'])
+  })
+
+  test('a command next to ours keeps its matcher and fields; a rerun changes nothing', () => {
+    const mixed: Group = {
+      matcher: 'Bash',
+      description: 'mine',
+      hooks: [run('audit.sh'), run(`bun '${POST_HOOK}'`)],
+    }
+    const first = patch({ hooks: { PreToolUse: [mixed], Stop: [mixed] } }, opts)
+    const kept = { matcher: 'Bash', description: 'mine', hooks: [run('audit.sh')] }
+    expect(first.hooks.PreToolUse).toEqual([kept])
+    expect(first.hooks.Stop).toHaveLength(2)
+    expect(first.hooks.Stop![0]).toEqual(kept)
+    expect(patch(first, opts)).toEqual(first)
+  })
+
+  test('a command added into our marked group survives, and the group is no longer taken for ours', () => {
+    const first = patch({}, { ...gate, permissionRequestHelperPath: ask.permissionRequestHelperPath })
+    for (const event of ['PreToolUse', 'Stop', 'PermissionRequest']) {
+      first.hooks[event]![0]!.hooks.push(run('audit.sh'))
+    }
+    const all = { ...gate, permissionRequestHelperPath: ask.permissionRequestHelperPath }
+    const second = patch(first, all)
+    for (const event of ['PreToolUse', 'Stop', 'PermissionRequest']) {
+      const groups = second.hooks[event]!
+      expect(groups).toHaveLength(2)
+      expect(commands(groups).filter((c) => c === 'audit.sh')).toHaveLength(1)
+      expect(groups.filter((g) => g.marker !== undefined)).toHaveLength(1)
+    }
+    expect(second.hooks.PreToolUse!.find((g) => g.marker === undefined)!.matcher).toBe('.*')
+    expect(patch(second, all)).toEqual(second)
+  })
+
+  test('a marked entry from an old plugin directory is replaced, its neighbour stays', () => {
+    const old: Group = {
+      marker: 'dashi-channel-hook',
+      hooks: [run("bun '/old/place/post-hook.ts'"), run('audit.sh')],
+    }
+    const out = patch({ hooks: { Stop: [old] } }, opts)
+    expect(commands(out.hooks.Stop)).toEqual(['audit.sh', expect.stringContaining(POST_HOOK)])
+  })
+
+  test('an unmarked entry of an earlier version at the same path is replaced, not duplicated', () => {
+    for (const command of [
+      `TELEGRAM_HOOK_CHAT_ID='1' bun '${POST_HOOK}'`,
+      `bun "${POST_HOOK}"`,
+      `bun ${POST_HOOK}`,
+    ]) {
+      const out = patch({ hooks: { Stop: [{ hooks: [run(command)] }] } }, opts)
+      expect(out.hooks.Stop).toHaveLength(1)
+      expect(out.hooks.Stop![0]!.marker).toBe('dashi-channel-hook')
+    }
+    // A directory with a space and a quote in its name, as the installer writes it.
+    const odd = { ...opts, helperPath: "/srv/it's here/post-hook.ts" }
+    const bare = patch({}, odd)
+    for (const groups of Object.values(bare.hooks)) for (const g of groups ?? []) delete g.marker
+    expect(patch(bare, odd).hooks.Stop).toHaveLength(1)
+  })
+
+  test('install-hooks.sh, twice over a settings file with foreign hooks', () => {
+    writeFileSync(
+      settings,
+      JSON.stringify({
+        hooks: {
+          PermissionRequest: [{ hooks: [run('bun /opt/vendor/permission-request-hook.ts')] }],
+          Stop: [{ hooks: [run(`bun ${POST_HOOK}`), run('audit.sh')] }],
+        },
+      }),
+    )
+    expect(runInstall(['--permission-request']).code).toBe(0)
+    const first = readJson() as unknown as Out
+    expect(runInstall(['--permission-request']).code).toBe(0)
+    expect(readJson()).toEqual(first as unknown as Record<string, unknown>)
+    expect(commands(first.hooks.PermissionRequest)[0]).toBe('bun /opt/vendor/permission-request-hook.ts')
+    expect(commands(first.hooks.PermissionRequest)).toHaveLength(2)
+    expect(commands(first.hooks.Stop)).toContain('audit.sh')
+    expect(commands(first.hooks.Stop).filter((c) => c.includes('post-hook.ts'))).toHaveLength(1)
+  })
+
+  test('a vendor feeder with the name of ours is not reported as our wide install', async () => {
+    const { hasWideDashiFeeder } = await import('../../scripts/patch-claude-settings.js')
+    expect(
+      hasWideDashiFeeder({ hooks: { PreToolUse: [{ hooks: [run('bun /opt/vendor/post-hook.ts')] }] } }),
+    ).toBe(false)
+    expect(hasWideDashiFeeder({ hooks: { PreToolUse: [{ hooks: [run(`bun ${POST_HOOK}`)] }] } })).toBe(true)
   })
 })
