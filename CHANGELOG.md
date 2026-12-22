@@ -15,6 +15,8 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-22
+
 ### Added
 - Voice messages can be transcribed by Whisper through Loore
   (`LOORE_API_KEY`), now the recommended way. `voice.model` keeps its values:
