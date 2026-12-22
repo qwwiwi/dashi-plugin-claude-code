@@ -37,7 +37,12 @@ import {
   hasDetailsMathCrashShape,
   hasCjkGarbleShape,
 } from '../format/rich.js'
-import { markdownToTelegramHtml } from '../format/html.js'
+import {
+  isTelegramHtmlParseError,
+  isTelegramTooLongError,
+  markdownToTelegramHtml,
+} from '../format/html.js'
+import { htmlChunkToPlain } from '../format/guest-layout.js'
 import { isPhotoExtension, MAX_ATTACHMENT_BYTES } from '../security/paths.js'
 import type { Logger } from '../log.js'
 import { redactSecrets } from '../safety/redact.js'
@@ -970,7 +975,26 @@ export class MultichatRouter {
           // tool's chunking contract (no quote-spam on long answers).
           const chunkOpts = i === 0 ? opts : { ...opts }
           if (i > 0) delete chunkOpts.reply_to_message_id
-          await this.telegramApi.sendMessage(chatId, chunks[i] as string, chunkOpts)
+          const chunk = chunks[i] as string
+          try {
+            await this.telegramApi.sendMessage(chatId, chunk, chunkOpts)
+          } catch (err) {
+            // Only for the HTML this router rendered itself. A 400 delivers
+            // nothing, so sending the same chunk as plain text cannot duplicate.
+            if (
+              message.format !== 'auto' ||
+              !(isTelegramHtmlParseError(err) || isTelegramTooLongError(err))
+            ) {
+              throw err
+            }
+            this.logger.warn('router.outbox.plain_retry', {
+              chat_id: chatId,
+              original: claim.originalName,
+              error: err instanceof Error ? err.message : String(err),
+            })
+            const { parse_mode: _refused, ...plainOpts } = chunkOpts
+            await this.telegramApi.sendMessage(chatId, htmlChunkToPlain(chunk), plainOpts)
+          }
           sentChunks++
         }
       } catch (err) {

@@ -484,6 +484,32 @@ describe('deliverClaim format → parse_mode mapping (FIX-F)', () => {
     expect(all).toContain('Synt***bcde')
   }, 5_000)
 
+  // A refused group answer is dead-lettered, so it is retried as plain text.
+  test('format=auto: HTML refused → the same chunk goes out as plain text', async () => {
+    const send = fx.telegram.api.sendMessage
+    fx.telegram.api.sendMessage = async (chatId, text, opts) => {
+      const res = await send(chatId, text, opts)
+      if (opts?.parse_mode === 'HTML') throw new Error("Bad Request: can't parse entities: x")
+      return res
+    }
+    const router = makeRouter(fx, policyForOwner())
+    await seedOutboxFile(fx.stateDir, ownerChat, `${Date.now()}-refused.json`, {
+      text: '> one\n\n**two**',
+      chat_id: ownerChat,
+      timestamp: '2026-06-05T00:00:00Z',
+      format: 'auto',
+    })
+
+    await router.start()
+    await new Promise((r) => setTimeout(r, 600))
+    await router.stop()
+
+    expect(fx.telegram.calls.length).toBe(2)
+    expect(fx.telegram.calls[1]!.text).toBe('one\n\ntwo')
+    expect(fx.telegram.calls[1]!.opts.parse_mode).toBeUndefined()
+    expect(fx.loggerState.logs.some(l => JSON.stringify(l).includes('router.outbox.send_failed'))).toBe(false)
+  }, 5_000)
+
   test('format=auto long payload → chunked into multiple sends', async () => {
     const router = makeRouter(fx, policyForOwner())
     const para = `${'строка анализа воркшопа '.repeat(40)}\n\n`
