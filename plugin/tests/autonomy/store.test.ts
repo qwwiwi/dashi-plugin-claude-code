@@ -781,6 +781,80 @@ describe('corrupt-file forensics (fix-loop-2 #5)', () => {
     expect(rfs(autonomyStatePath(paths(), '7'), 'utf8')).toBe('{definitely broken')
   })
 
+  // One valid open question next to a malformed entry: the file is damaged.
+  const partlyDamaged = JSON.stringify({
+    version: 1,
+    revision: 4,
+    leases: [],
+    questions: [
+      { id: 'Q-valid', summary: 'valid?', askedAtMs: NOW, status: 'open' },
+      { id: 'Q-bad', askedAtMs: 'broken' },
+    ],
+  })
+  const enospc = (): Error => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+  // Seeds the file, runs one update with the disk "full", checks nothing moved.
+  const expectOriginalKept = async (inject: () => { mockRestore: () => void }): Promise<void> => {
+    wfs(autonomyStatePath(paths(), '7'), partlyDamaged, 'utf8')
+    const spy = inject()
+    try {
+      await expect(addOne('7')).rejects.toThrow('ENOSPC')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(rfs(autonomyStatePath(paths(), '7'), 'utf8')).toBe(partlyDamaged)
+    expect(loadAutonomyState(paths(), '7').questions.map((q) => q.id)).toEqual(['Q-valid'])
+    expect(readdirSync(root).filter((f) => f.includes('.tmp.'))).toEqual([])
+  }
+  // Fails the creation of the staging file for one target name.
+  const fullDiskAt = (match: string) => () => {
+    const realOpen = fs.openSync
+    return spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+      if (String(path).includes(match)) throw enospc()
+      return realOpen(path, flags, mode)
+    })
+  }
+
+  test('disk full on the replacement write: the original stays where it was', async () => {
+    await expectOriginalKept(fullDiskAt('autonomy-7.json.tmp.'))
+  })
+
+  test('disk full while making the copy: the original stays where it was', async () => {
+    await expectOriginalKept(fullDiskAt('autonomy-7.json.corrupt-'))
+  })
+
+  test('a short write is a failure: a cut file never replaces the original', async () => {
+    await expectOriginalKept(() => {
+      const realOpen = fs.openSync
+      const realWrite = fs.writeSync as (fd: number, data: Uint8Array | string, offset?: number, length?: number) => number
+      let target: number | undefined
+      let writes = 0
+      const open = spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+        const fd = realOpen(path, flags, mode)
+        if (String(path).includes('autonomy-7.json.tmp.')) target = fd
+        return fd
+      })
+      const write = spyOn(fs, 'writeSync').mockImplementation(((fd: number, data: Uint8Array | string, offset?: number, length?: number) => {
+        if (fd !== target) return realWrite(fd, data, offset, length)
+        if (writes++ > 0) throw enospc()
+        return realWrite(fd, Buffer.from(data).subarray(0, 10))
+      }) as typeof fs.writeSync)
+      return {
+        mockRestore: () => {
+          open.mockRestore()
+          write.mockRestore()
+        },
+      }
+    })
+  })
+
+  test('failed saves leave the older damaged copies as they were', async () => {
+    const older = ['00000000000000-a', '00000000000000-b', '00000000000000-c']
+    for (const suffix of older) wfs(join(root, `autonomy-7.json.corrupt-${suffix}`), suffix, 'utf8')
+    for (let i = 0; i < 3; i++) await expectOriginalKept(fullDiskAt('autonomy-7.json.tmp.'))
+    // Nor do they pile up copies: the original is still there.
+    expect(evidenceOf('7')).toEqual(older.map((suffix) => `autonomy-7.json.corrupt-${suffix}`))
+  })
+
   test('keeps at most 3 evidence files, oldest pruned', async () => {
     for (let i = 0; i < 5; i++) {
       wfs(autonomyStatePath(paths(), '8'), `{broken-${i}`, 'utf8')
@@ -812,6 +886,16 @@ describe('buildAutonomyReminderBlock — unanswered questions are settled silent
     expect(block).toContain('только в следующем обычном отчёте')
     expect(block).toContain('Отдельным сообщением не пиши')
     expect(block).not.toContain('сообщи')
+  })
+
+  test('older than 2h: a step that needs an explicit yes is left undone and stays open', () => {
+    const block = ask('оплатить сервер?', 3 * HOUR, { defaultAction: 'оплатить' })
+    expect(block).toContain('явное «да» вождя')
+    for (const kind of ['деньги и цены', 'удаление без копии', 'доступы и ключи', 'сообщения или посты от его имени']) {
+      expect(block).toContain(kind)
+    }
+    expect(block).toContain('его не делай и решением по умолчанию не заменяй')
+    expect(block).toContain('запись оставь открытой и назови в следующем обычном отчёте')
   })
 
   test('no recorded default → no talk of a default', () => {
@@ -851,6 +935,49 @@ describe('buildAutonomyReminderBlock — resolved repeats', () => {
       expect(block).toContain('Вне списка ещё открытых вопросов: 1')
     })
   }
+})
+
+describe('question subject — a record written before subjectKey existed', () => {
+  const cut = 'п'.repeat(100)
+  // An old timed-out card: cut summary, no key.
+  const oldRecord = (sticky: boolean): AutonomyState => {
+    const state = emptyAutonomyState()
+    state.questions.push({
+      id: 'Q-old',
+      summary: cut,
+      askedAtMs: NOW - 3 * HOUR,
+      status: 'open',
+      defaultAction: 'old-default',
+      ...(sticky ? { sticky: true } : {}),
+    })
+    return state
+  }
+  const askRepeat = (state: AutonomyState): AutonomyState =>
+    addQuestion(state, { id: 'Q-new', summary: cut, fullText: `${cut} удалить базу?`, askedAtMs: NOW - HOUR }, NOW).state
+
+  for (const status of ['answered', 'bypassed'] as const) {
+    test(`stays hidden after its full repeat is ${status}`, () => {
+      const state = resolveQuestion(askRepeat(oldRecord(false)), 'Q-new', status, NOW).state
+      const block = buildAutonomyReminderBlock(state, NOW) as string
+      expect(block).not.toContain('Q-old')
+      expect(block).not.toContain('old-default')
+    })
+  }
+
+  test('an old sticky record keeps its plain full repeat hidden', () => {
+    const block = buildAutonomyReminderBlock(askRepeat(oldRecord(true)), NOW) as string
+    expect(block).toContain('Q-old')
+    expect(block).not.toContain('Q-new')
+  })
+
+  test('two keyed records with one cut summary stay two subjects beside an old one', () => {
+    let state = askRepeat(oldRecord(false))
+    state = addQuestion(state, { id: 'Q-other', summary: cut, fullText: `${cut} катить прод?`, askedAtMs: NOW }, NOW).state
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).toContain('Q-new')
+    expect(block).toContain('Q-other')
+    expect(block).not.toContain('Q-old')
+  })
 })
 
 describe('question subject key — long questions with a shared prefix', () => {

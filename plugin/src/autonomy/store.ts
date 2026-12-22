@@ -686,9 +686,11 @@ function subjectKeyOf(text: string): string {
   return computeScopeDigest(text.toLowerCase().replace(/\s+/g, ' ').replace(/[\s?!.…]+$/, '').trim())
 }
 
-// Records written before `subjectKey` existed are keyed by their summary.
-function questionSubject(q: OpenQuestion): string {
-  return q.subjectKey ?? subjectKeyOf(q.summary)
+// Records written before `subjectKey` existed have only the summary, possibly a
+// cut one: such a record is matched by it against the other record's summary.
+function sameSubject(a: OpenQuestion, b: OpenQuestion): boolean {
+  if (a.subjectKey !== undefined && b.subjectKey !== undefined) return a.subjectKey === b.subjectKey
+  return subjectKeyOf(a.summary) === subjectKeyOf(b.summary)
 }
 
 // The short list injected into the agent's turn: every open sticky question,
@@ -698,16 +700,15 @@ function injectedQuestions(state: AutonomyState, nowMs: number): OpenQuestion[] 
   const sticky = openQuestions(state).filter((q) => q.sticky === true)
   // Seeded with sticky subjects: a plain repeat must not offer a default for a
   // security question.
-  const seen = new Set(sticky.map(questionSubject))
+  const seen = [...sticky]
   const recent: OpenQuestion[] = []
   // Resolved records take part: the newest record of a subject is picked first
   // and its status checked after, so resolving a repeat does not bring the
   // earlier card back.
   for (const q of [...state.questions].sort((a, b) => a.askedAtMs - b.askedAtMs).reverse()) {
     if (recent.length === RENDER_MAX_ENTRIES) break
-    const subject = questionSubject(q)
-    if (seen.has(subject)) continue
-    seen.add(subject)
+    if (seen.some((s) => sameSubject(s, q))) continue
+    seen.push(q)
     if (q.status !== 'open' || q.sticky === true) continue
     if (questionAgeMs(q, nowMs) > QUESTION_INJECT_MAX_AGE_MS) continue
     recent.push(q)
@@ -724,6 +725,9 @@ function questionGuidance(q: OpenQuestion, nowMs: number): string {
   if (questionAgeMs(q, nowMs) <= QUESTION_DECIDE_AFTER_MS) return ''
   return (
     ' Больше 2ч без ответа. Реши сам и закрой запись (autonomy resolve_question, bypassed). ' +
+    'Кроме шага, которому нужно явное «да» вождя (деньги и цены, удаление без копии, доступы и ключи, ' +
+    'сообщения или посты от его имени): его не делай и решением по умолчанию не заменяй, ' +
+    'запись оставь открытой и назови в следующем обычном отчёте. ' +
     'Отдельным сообщением не пиши: упомяни решение только в следующем обычном отчёте.'
   )
 }
@@ -1043,23 +1047,29 @@ const MAX_CORRUPT_FILES = 3
 // assumption (module header) means one process produces this evidence.
 let corruptEvidenceSeq = 0
 
-// Forensics (fix-loop-2 #5): rename `autonomy-<key>.json` →
-// `autonomy-<key>.json.corrupt-<ts>-<seq>-<rand>` and prune older evidence
-// beyond MAX_CORRUPT_FILES. Called by the locked writer only, right before it
-// saves over a damaged file. A failed rename THROWS, so the only copy is never
-// overwritten; pruning is best-effort. The suffix is MONOTONIC within the
-// process so a lexicographic filename sort IS chronological: zero-padded
-// 14-digit ms timestamp (fixes digit-length ordering for good), then the
-// zero-padded base36 seq (same-ms ties), and the crypto-rand LAST — uniqueness
-// across restarts only, never an ordering key.
-function preserveCorruptFile(paths: AutonomyPaths, chatId: string): void {
+// Forensics (fix-loop-2 #5): copy `autonomy-<key>.json` to
+// `autonomy-<key>.json.corrupt-<ts>-<seq>-<rand>`. Called by the locked writer
+// only, right before it saves over a damaged file. The original stays in place
+// until that save replaces it atomically; a failed copy THROWS, so the only
+// copy is never overwritten. The suffix is MONOTONIC within the process so a
+// lexicographic filename sort IS chronological: zero-padded 14-digit ms
+// timestamp (fixes digit-length ordering for good), then the zero-padded base36
+// seq (same-ms ties), and the crypto-rand LAST — uniqueness across restarts
+// only, never an ordering key. Returns the path of the copy.
+function preserveCorruptFile(paths: AutonomyPaths, chatId: string): string {
   const key = canonicalChatKey(chatId)
   const ts = String(Date.now()).padStart(14, '0')
   const seq = (corruptEvidenceSeq++).toString(36).padStart(4, '0')
   const suffix = `${ts}-${seq}-${randomBytes(3).toString('hex')}`
-  renameSync(autonomyStatePath(paths, chatId), join(paths.root, `autonomy-${key}.json.corrupt-${suffix}`))
+  const name = `autonomy-${key}.json.corrupt-${suffix}`
+  atomicWriteInRoot(paths, name, readFileSync(autonomyStatePath(paths, chatId)))
+  return join(paths.root, name)
+}
+
+// Drop the oldest copies beyond MAX_CORRUPT_FILES. Best-effort.
+function pruneCorruptFiles(paths: AutonomyPaths, chatId: string): void {
   try {
-    const prefix = `autonomy-${key}.json.corrupt-`
+    const prefix = `autonomy-${canonicalChatKey(chatId)}.json.corrupt-`
     const evidence = readdirSync(paths.root)
       .filter((f) => f.startsWith(prefix))
       .sort()
@@ -1115,7 +1125,7 @@ export function saveAutonomyState(
 // lock). tmp('wx') + fchmod 0600 + fsync + rename + tmp cleanup on ANY
 // failure + best-effort directory fsync. Exported for sibling autonomy
 // persisters (ask-intents.ts) so the write discipline never forks.
-export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: string): void {
+export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: string | Uint8Array): void {
   mkdirSync(paths.root, { recursive: true, mode: 0o700 })
   const target = join(paths.root, filename)
   const rand = randomBytes(3).toString('hex')
@@ -1125,7 +1135,10 @@ export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: 
   try {
     fd = openSync(tmp, 'wx', 0o600)
     fchmodSync(fd, 0o600)
-    writeSync(fd, body)
+    // writeSync may write only a part (full disk) without throwing.
+    const bytes = typeof body === 'string' ? Buffer.from(body, 'utf8') : body
+    let written = 0
+    while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written)
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
@@ -1350,16 +1363,31 @@ export function updateAutonomyState<T>(
       out = mutator(state)
       if (out.state === state) return { kind: 'ok', result: out.result }
     }
-    // Keep the damaged copy before the save replaces it.
+    // Keep a copy of the damaged file before the save replaces it.
+    let copy: string | undefined
     if (read.damaged) {
-      preserveCorruptFile(paths, chatId)
+      copy = preserveCorruptFile(paths, chatId)
       log?.warn('autonomy registry damaged — copy kept aside before saving', {
         chat_id: chatId,
         code: 'autonomy_state_quarantined',
       })
     }
     // Prune terminal/aged entries on the way to disk (PR-1 leftover 4a).
-    saveAutonomyState(paths, chatId, pruneAutonomyState(out.state, nowMs, log))
+    try {
+      saveAutonomyState(paths, chatId, pruneAutonomyState(out.state, nowMs, log))
+    } catch (err) {
+      // The original is still in place, so the new copy is redundant: retries
+      // must not fill the disk or push older copies out.
+      if (copy !== undefined) {
+        try {
+          unlinkSync(copy)
+        } catch {
+          // best-effort — the save error is the one to report
+        }
+      }
+      throw err
+    }
+    if (copy !== undefined) pruneCorruptFiles(paths, chatId)
     return { kind: 'ok', result: out.result }
   }
   const prior = updateChains.get(key) ?? Promise.resolve()

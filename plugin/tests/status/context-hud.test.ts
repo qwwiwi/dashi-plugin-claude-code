@@ -1376,6 +1376,64 @@ describe('ContextHud startup refresh of the persisted pin', () => {
     expect(JSON.parse(readFileSync(file, 'utf8')).epoch.ended).toEqual(['dead'])
   })
 
+  const gonePin = (): Error =>
+    Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+  const seedEnded = (dir: string): string => {
+    const file = join(dir, `context-hud-${OWNER}.json`)
+    writeFileSync(file, JSON.stringify({ v: 2, message_id: 77, epoch: { active: 'live', ended: ['dead'] } }))
+    return file
+  }
+  const persisted = (file: string): { message_id?: number; epoch: { active?: string; ended?: string[] } } =>
+    JSON.parse(readFileSync(file, 'utf8'))
+  // First restart: the refresh finds the pin gone.
+  const restartWithGonePin = async (dir: string): Promise<void> => {
+    const api = new FakeApi()
+    api.editError = gonePin()
+    await makeHud(api, { dir }).refreshPersistedPins()
+  }
+
+  test('a deleted pin forgets only the pin; the ended sessions stay on disk', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await restartWithGonePin(dir)
+    expect(persisted(file).message_id).toBeUndefined()
+    expect(persisted(file).epoch).toEqual({ active: 'live', ended: ['dead'] })
+  })
+
+  test('after a second restart a late event still cannot revive the ended session', async () => {
+    const dir = stateDir()
+    seedEnded(dir)
+    await restartWithGonePin(dir)
+    const api = new FakeApi()
+    const hud = makeHud(api, { dir })
+    await hud.refreshPersistedPins()
+    await hud.onTodoEvent(OWNER, { kind: 'todo_write', sessionId: 'dead', todos: [] })
+    expect(api.sent).toEqual([])
+    expect(api.edited).toEqual([])
+  })
+
+  test('a fresh card sent after the second restart keeps the ended sessions', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await restartWithGonePin(dir)
+    const hud = makeHud(new FakeApi(), { dir })
+    await hud.refreshPersistedPins()
+    await hud.onStop(OWNER)
+    expect(persisted(file).message_id).toBe(100)
+    expect(persisted(file).epoch.ended).toEqual(['dead'])
+  })
+
+  test('a bump as the first action of a process keeps the ended sessions', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await makeHud(new FakeApi(), { dir }).bump(OWNER)
+    expect(persisted(file).message_id).toBe(100)
+    expect(persisted(file).epoch.ended).toEqual(['dead'])
+  })
+
   test('disabled HUD stays silent', async () => {
     const api = new FakeApi()
     const dir = stateDir()

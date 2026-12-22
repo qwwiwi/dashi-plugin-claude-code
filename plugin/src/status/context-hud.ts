@@ -21,7 +21,7 @@
 // that message instead of spamming a fresh one; if the user deleted it we
 // recreate it exactly once.
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { resolveContextWindowForModel } from '../config.js'
@@ -637,11 +637,7 @@ export class ContextHud {
   async refreshPersistedPins(): Promise<void> {
     if (!this.enabled) return
     const chats = [...this.owner].filter((id) => this.isOwner(id) && this.loadPersisted(id) !== undefined)
-    await Promise.all(chats.map((chatId) => {
-      // Load the session tombstones first: a gone pin clears the state file.
-      this.restoreEpochs(chatId)
-      return this.editInPlace(chatId)
-    }))
+    await Promise.all(chats.map((chatId) => this.editInPlace(chatId)))
   }
 
   // Re-render the EXISTING pin, serialized per chat. Never creates a message.
@@ -664,7 +660,7 @@ export class ContextHud {
             // The pin was deleted. Unlike edit()'s self-heal, this path must
             // NOT recreate — drop the stale ids and stand down.
             this.messageIds.delete(chatId)
-            this.clearPersisted(chatId)
+            this.forgetPersistedPin(chatId)
             this.heartbeatSuffix.delete(chatId)
             return
           }
@@ -712,7 +708,7 @@ export class ContextHud {
             // Deliberate persistence cleanup (codex MED #3): the persisted id
             // now points at a deleted message. Drop it so a crash between
             // here and sendFresh can't resurrect the stale id later.
-            this.clearPersisted(chatId)
+            this.forgetPersistedPin(chatId)
           } catch (err) {
             this.log.warn('context hud bump delete failed (will unpin instead)', {
               chat_id: chatId,
@@ -954,17 +950,11 @@ export class ContextHud {
     return join(this.stateDir, `context-hud-${safe}.json`)
   }
 
-  // Remove the persisted id after a successful delete — a file pointing at a
-  // deleted message is worse than no file (bump/updateNow would edit a ghost).
-  private clearPersisted(chatId: string): void {
-    try {
-      rmSync(this.persistPath(chatId), { force: true })
-    } catch (err) {
-      this.log.warn('context hud clearPersisted failed (ignored)', {
-        chat_id: chatId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    }
+  // Drop the persisted id once its message is gone — a file pointing at a
+  // deleted message makes bump/updateNow edit a ghost. The session tombstones
+  // in the same file stay.
+  private forgetPersistedPin(chatId: string): void {
+    this.writePersisted(chatId, undefined)
   }
 
   // Full persisted shape (schema-versioned; v2 adds the epoch block).
@@ -1019,6 +1009,8 @@ export class ContextHud {
   }
 
   private writePersisted(chatId: string, messageId: number | undefined): void {
+    // Never write over tombstones this process has not loaded yet.
+    this.restoreEpochs(chatId)
     try {
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const active = this.sessionIds.get(chatId)
