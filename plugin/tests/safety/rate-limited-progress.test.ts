@@ -4,8 +4,8 @@
 // A progress call lives OUTSIDE the per-chat foreground queue: it goes out
 // only when no reply waits and the chat has spare budget, it never takes a
 // token a reply needs, and a reply never waits for one in flight. Its own 429
-// silences progress for retry_after; a reply after it waits the same
-// retry_after and keeps its full number of attempts.
+// silences progress (and other background calls) for retry_after and changes
+// nothing for a reply: no wait before its first attempt, all its attempts.
 
 import { describe, expect, test } from 'bun:test'
 
@@ -251,7 +251,7 @@ describe('rate-limited Telegram API: a 429 on a progress call (B2)', () => {
     expect(stub.sent.length).toBe(2)
   })
 
-  test('a reply after it waits the same retry_after and keeps its full number of attempts', async () => {
+  test('a reply after it goes out at once and keeps its full number of attempts', async () => {
     const clock = new FakeClock()
     const stub = makeStub(clock)
     const api = createRateLimitedTelegramApi(stub.api, log, opts(clock))
@@ -265,12 +265,40 @@ describe('rate-limited Telegram API: a 429 on a progress call (B2)', () => {
     let delivered = false
     const reply = api.sendMessage(CHAT, 'reply', {}).then(() => { delivered = true })
     await flush()
-    // Nothing goes to Telegram while its retry_after runs.
-    expect(stub.sent.filter((c) => c.text === 'reply').length).toBe(0)
+    // The first attempt does not wait for the retry_after of the fold.
+    expect(stub.sent.filter((c) => c.text === 'reply').map((c) => c.ts)).toEqual([0])
     await clock.tick(5000)
     await reply
     expect(delivered).toBe(true)
-    expect(stub.sent.filter((c) => c.text === 'reply').map((c) => c.ts)).toEqual([1000, 2000, 3000])
+    expect(stub.sent.filter((c) => c.text === 'reply').map((c) => c.ts)).toEqual([0, 1000, 2000])
+  })
+
+  // Review ctl13 (B2), second case.
+  test('a long 429 on a fold leaves a reply all its attempts', async () => {
+    const clock = new FakeClock()
+    const stub = makeStub(clock)
+    const api = createRateLimitedTelegramApi(stub.api, log, opts(clock))
+    queueError(stub, 'editRichMessage', make429(61))
+    await api.editRichMessage(CHAT, 1, 'fold', PROGRESS).catch(() => {})
+    queueError(stub, 'sendMessage', make429(1))
+    const reply = api.sendMessage(CHAT, 'reply', {})
+    await clock.tick(3000)
+    await expect(reply).resolves.toMatchObject({ message_id: expect.any(Number) })
+    expect(stub.sent.filter((c) => c.text === 'reply').map((c) => c.ts)).toEqual([0, 1000])
+    // Progress itself stays silent for the whole ban.
+    const skipped = await api.editMessageText(CHAT, 1, 'x', PROGRESS).catch((e: unknown) => e)
+    expect(isFloodGateError(skipped)).toBe(true)
+  })
+
+  test('a 429 on a reply still costs later replies their retries, as before', async () => {
+    const clock = new FakeClock()
+    const stub = makeStub(clock)
+    const api = createRateLimitedTelegramApi(stub.api, log, opts(clock))
+    queueError(stub, 'sendMessage', make429(61))
+    await api.sendMessage(CHAT, 'first', {}).catch(() => {})
+    queueError(stub, 'sendMessage', make429(1))
+    await expect(api.sendMessage(CHAT, 'second', {})).rejects.toMatchObject({ error_code: 429 })
+    expect(stub.sent.filter((c) => c.text === 'second').length).toBe(1)
   })
 
   test('the review case: fold 429, then a 429 on the first reply attempt, the reply arrives on the second', async () => {

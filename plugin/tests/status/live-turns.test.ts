@@ -494,3 +494,67 @@ describe('replies come first: a local refusal is not a call', () => {
     expect(rig.api.calls).toHaveLength(11)
   })
 })
+
+describe('review ctl13: the last notes', () => {
+  // N1.
+  test('an event without a turn id later than 15 minutes after the owner message opens nothing', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    await rig.clock.advance(16 * MINUTE)
+    rig.live.handleEvent(OWNER, bash('Проверить состояние сервера', 'late_1'))
+    rig.live.handleEvent(OWNER, toolEnd('Bash', 'late_1'))
+    await rig.clock.advance(30_000)
+    expect(rig.api.calls).toHaveLength(0)
+    // The stale mark is gone: later events of that unknown work stay silent too.
+    rig.live.handleEvent(OWNER, bash('Проверить состояние сервера', 'late_2'))
+    await rig.clock.advance(30_000)
+    expect(rig.api.calls).toHaveLength(0)
+  })
+
+  test('an event without a turn id inside the 15 minutes still opens the message', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    await rig.clock.advance(14 * MINUTE)
+    rig.live.handleEvent(OWNER, bash('Проверить состояние сервера', 'in_time'))
+    await rig.clock.advance(10_000)
+    expect(rig.api.methods()).toEqual(['sendMessage'])
+  })
+
+  // N2.
+  test('the HTML form of a fold waits for its turn like any other call', async () => {
+    const rig = makeRig()
+    rig.api.richFallback = true
+    rig.live.onOwnerMessage(OWNER)
+    step(rig, 'Первый шаг', 'A', 'a1')
+    step(rig, 'Второй шаг', 'A', 'a2')
+    step(rig, 'Третий шаг', 'A', 'a3')
+    await flushMicrotasks()
+    rig.live.handleEvent(OWNER, stop('A'))
+    await rig.clock.advance(60_000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'editRichMessage', 'editMessageText'])
+    const at = rig.api.calls.map((c) => c.at)
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(6_000)
+    expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(6_000)
+    expect(lastText(rig)).toContain('Ход работы')
+    expect(openRecords(rig)).toHaveLength(0)
+  })
+
+  test('the HTML form of a fold stays inside the per-minute cap', async () => {
+    const rig = makeRig()
+    rig.api.richFallback = true
+    rig.live.onOwnerMessage(OWNER)
+    // Five calls in 24 seconds: the first send and four edits.
+    for (let i = 0; i < 5; i++) {
+      rig.live.handleEvent(OWNER, inTurn(bash(`Шаг номер ${['один', 'два', 'три', 'четыре', 'пять'][i]}`, `c${i}`), 'A'))
+      await rig.clock.advance(6_000)
+    }
+    expect(rig.api.calls).toHaveLength(5)
+    expect(rig.api.calls[4]!.at - rig.api.calls[0]!.at).toBe(24_000)
+    rig.live.handleEvent(OWNER, stop('A'))
+    await rig.clock.advance(3 * MINUTE)
+    const at = rig.api.calls.map((c) => c.at)
+    expect(rig.api.methods().slice(5)).toEqual(['editRichMessage', 'editMessageText'])
+    // Never more than six calls in any minute.
+    for (let i = 6; i < at.length; i++) expect(at[i]! - at[i - 6]!).toBeGreaterThanOrEqual(MINUTE)
+  })
+})

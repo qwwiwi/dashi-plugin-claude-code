@@ -241,20 +241,16 @@ export function createRateLimitedTelegramApi(
   // back off. 0 / past = open. Only ever extended, never shortened.
   let floodUntil = 0
   // The part of the gate that costs a user-facing call its retries: closed by
-  // every 429 except a short one on a progress call. A short 429 on a
-  // progress call (the live message) closes `floodUntil` only, and a reply
-  // made meanwhile waits it out (`progressQuietUntil`) with all its attempts.
-  // A long one (above MAX_RETRY_AFTER_S) is a ban like any other.
+  // every 429 except one answered to a progress call (the live message). That
+  // one closes `floodUntil` only, so it silences progress and background
+  // traffic for its retry_after, however long, and changes nothing for a
+  // reply: no wait before the first attempt and the full number of attempts.
+  // If Telegram refuses the reply too, the reply's own 429 is handled as ever.
   let strictUntil = 0
-  let progressQuietUntil = 0
 
   function noteFlood(method: string, retryAfterS: number, fromProgress = false): void {
     const until = now() + retryAfterS * 1000
-    if (fromProgress && retryAfterS <= MAX_RETRY_AFTER_S) {
-      if (until > progressQuietUntil) progressQuietUntil = until
-    } else if (until > strictUntil) {
-      strictUntil = until
-    }
+    if (!fromProgress && until > strictUntil) strictUntil = until
     if (until > floodUntil) {
       floodUntil = until
       log.warn('telegram 429, flood gate closed', {
@@ -309,7 +305,8 @@ export function createRateLimitedTelegramApi(
   //
   // Flood gate (layer 4): `background` calls are skipped outright while the
   // gate is closed and are never retried; `normal` calls made while the gate
-  // is closed get a single attempt. Every 429 extends the gate.
+  // is closed get a single attempt, unless only a progress call closed it
+  // (see `strictUntil`). Every 429 extends the gate.
   async function withRetry<T>(
     method: string,
     op: () => Promise<T>,
@@ -320,12 +317,6 @@ export function createRateLimitedTelegramApi(
       throw makeFloodGateError(method, gated)
     }
     const strict = strictUntil - now() > 0
-    if (mode === 'normal' && !strict) {
-      // Telegram asked a progress call to back off: the reply honours the
-      // same retry_after before its first attempt and keeps every attempt.
-      const quiet = progressQuietUntil - now()
-      if (quiet > 0) await sleep(quiet)
-    }
     const maxAttempts = mode === 'background' || strict ? 1 : cfg.maxRetries
     let attempt = 0
     let lastErr: unknown

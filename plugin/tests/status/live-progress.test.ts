@@ -191,6 +191,9 @@ describe('closing a segment', () => {
     await rig.clock.advance(61_000)
     rig.live.handleEvent(OWNER, STOP)
     await flushMicrotasks()
+    // The HTML form is a call of its own and keeps the gap after the rich try.
+    expect(rig.api.calls[rig.api.calls.length - 1]!.method).toBe('editRichMessage')
+    await rig.clock.advance(6_000)
 
     const last = rig.api.calls[rig.api.calls.length - 1]!
     expect(last.method).toBe('editMessageText')

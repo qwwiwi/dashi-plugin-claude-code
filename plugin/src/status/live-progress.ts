@@ -193,6 +193,8 @@ interface Segment {
   dead: boolean
   // Fold attempts that were not local refusals.
   closeAttempts: number
+  /** The rich form of the fold did not work: the next try is the HTML form. */
+  foldAsHtml: boolean
   // Local refusals in a row.
   busyTries: number
 }
@@ -516,7 +518,10 @@ export class LiveProgress {
     if (chat.turnId !== null) return chat.armedTurn !== null
     if (chat.armPending) {
       chat.armPending = false
-      if (chat.armedTurn === null) chat.armedTurn = ANON_TURN
+      // The mark of an owner message lasts as long as it does for a turn
+      // with an id: an event that comes later belongs to other work.
+      const fresh = this.now() - chat.armPendingAtMs <= ARM_PENDING_MS
+      if (fresh && chat.armedTurn === null) chat.armedTurn = ANON_TURN
     }
     return chat.armedTurn !== null
   }
@@ -703,6 +708,7 @@ export class LiveProgress {
       dirty: false,
       dead: false,
       closeAttempts: 0,
+      foldAsHtml: false,
       busyTries: 0,
     }
     chat.segment = segment
@@ -973,20 +979,34 @@ export class LiveProgress {
         this.api.deleteMessage(chat.chatId, messageId, { background: true, progress: true }),
       )
     } else {
-      let needHtml = false
-      outcome = await this.call(chat, 'fold', async () => {
-        const res = await this.api.editRichMessage(
-          chat.chatId,
-          messageId,
-          renderFoldedRich(view, closedAt, this.redact),
-          { background: true, progress: true },
-        )
-        if ('fallback' in res) needHtml = true
-      })
-      // Rich unavailable, or the rich edit failed for a reason other than a
-      // 429, a local refusal or a chat that refuses us: the plain HTML form
-      // carries the same content.
-      if (needHtml || outcome === 'failed') {
+      outcome = 'failed'
+      if (!segment.foldAsHtml) {
+        let needHtml = false
+        outcome = await this.call(chat, 'fold', async () => {
+          const res = await this.api.editRichMessage(
+            chat.chatId,
+            messageId,
+            renderFoldedRich(view, closedAt, this.redact),
+            { background: true, progress: true },
+          )
+          if ('fallback' in res) needHtml = true
+        })
+        // Rich unavailable, or the rich edit failed for a reason other than a
+        // 429, a local refusal or a chat that refuses us: the plain HTML form
+        // carries the same content.
+        if (needHtml || outcome === 'failed') segment.foldAsHtml = true
+        if (segment.foldAsHtml) {
+          // The HTML form is one more call: it waits for the gap and the caps
+          // like every other. The pump comes back to this segment in time.
+          const now = this.now()
+          const wait = Math.max(chat.pausedUntilMs - now, this.gapWait(chat, now), this.capWait(chat, now))
+          if (wait > 0) {
+            chat.closing.unshift(segment)
+            return
+          }
+        }
+      }
+      if (segment.foldAsHtml) {
         outcome = await this.call(chat, 'fold', () =>
           this.api.editMessageText(chat.chatId, messageId, renderFoldedHtml(view, closedAt, this.redact), {
             parse_mode: 'HTML',
