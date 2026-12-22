@@ -11,7 +11,8 @@
 #     [--agent-id dashi-channel] \
 #     [--permission-gate] [--gate-helper /abs/permission-gate-hook.ts] \
 #     [--policy-path /abs/permission-policy.yaml] \
-#     [--live-progress | --no-live-progress] [--live-sentences]
+#     [--live-progress | --no-live-progress] \
+#     [--live-sentences | --no-live-sentences]
 #
 # --permission-gate also registers the interactive permission-gate PreToolUse
 # hook (Allow/Deny via Telegram for a bypassPermissions session). The gate
@@ -21,7 +22,10 @@
 # --live-progress registers the step feeders of the live "work progress"
 # message (async, scoped PreToolUse/PostToolUse + PreCompact). Without the flag
 # the plugin config decides (live_progress.enabled); --no-live-progress removes
-# them. --live-sentences adds the MessageDisplay feeder.
+# them. Only entries with the installer's own marker are touched.
+# --live-sentences is EXPERIMENTAL and off by default: it adds the
+# MessageDisplay feeder (a sentence may arrive after the step it precedes).
+# A re-run without it keeps an earlier opt-in; --no-live-sentences removes it.
 #
 # Hard rules:
 #   * The bearer token (TELEGRAM_WEBHOOK_TOKEN) is NEVER written to
@@ -61,10 +65,10 @@ while [ $# -gt 0 ]; do
       GATE_HELPER="$2"; shift 2;;
     --policy-path)
       POLICY_PATH="$2"; shift 2;;
-    --live-progress|--no-live-progress|--live-sentences)
+    --live-progress|--no-live-progress|--live-sentences|--no-live-sentences)
       LIVE_ARGS+=("$1"); shift 1;;
     -h|--help)
-      sed -n 's/^# \{0,1\}//p' "$0" | head -n 24
+      sed -n 's/^# \{0,1\}//p' "$0" | head -n 28
       exit 0;;
     *)
       echo "install-hooks.sh: unknown arg '$1'" >&2

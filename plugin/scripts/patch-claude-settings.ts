@@ -61,8 +61,9 @@ const HOOK_EVENTS = [
   'Stop',
 ] as const
 
-// Events that carry only live-message feeders. We strip our entries from them
-// on every run, so a run without the flag removes a previous registration.
+// Events that carry only live-message feeders. We strip our own entries (the
+// live marker, nothing else) from them on every run, so a run without the
+// flag removes a previous registration.
 const LIVE_ONLY_EVENTS = ['PreCompact', 'MessageDisplay'] as const
 
 type HookEvent = (typeof HOOK_EVENTS)[number] | (typeof LIVE_ONLY_EVENTS)[number]
@@ -140,8 +141,11 @@ export interface PatchOptions {
   /** Register the live-message step feeders: scoped async PreToolUse and
    *  PostToolUse entries plus PreCompact. Off unless asked for. */
   readonly liveProgress?: boolean
-  /** Also register the MessageDisplay feeder (sentences between the steps).
-   *  Separate opt-in: it fires once per chunk of displayed text. */
+  /** EXPERIMENTAL. The MessageDisplay feeder (sentences between the steps):
+   *  `true` registers it, `false` removes it, absent keeps an earlier explicit
+   *  opt-in (our own MessageDisplay entry already in the settings) and never
+   *  adds one. Only with liveProgress. Not part of the release: a sentence may
+   *  reach the plugin after the step it precedes. */
   readonly liveSentences?: boolean
 }
 
@@ -185,9 +189,12 @@ function buildEntryFor(event: HookEvent, opts: PatchOptions): HookEntry {
 }
 
 function buildLiveEntry(opts: PatchOptions, matcher?: string): HookEntry {
+  // The source mark makes the plugin hand these events to the live message
+  // only: they never reach the classic status bubble or progress card.
+  const command = `TELEGRAM_HOOK_SOURCE='live' ${buildCommand(opts)}`
   const entry: HookEntry = {
     marker: LIVE_MARKER,
-    hooks: [{ type: 'command', command: buildCommand(opts), async: true }],
+    hooks: [{ type: 'command', command, async: true }],
   }
   if (matcher !== undefined) entry.matcher = matcher
   return entry
@@ -271,6 +278,12 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   const hooks: NonNullable<SettingsShape['hooks']> = { ...(settings.hooks ?? {}) }
   const withGate = opts.permissionGateHelperPath !== undefined
   const withLive = opts.liveProgress === true
+  // Sentences are an explicit, separate opt-in. A run that says nothing about
+  // them keeps what an earlier run was told: the hook stays when our own
+  // MessageDisplay entry is already there, and is never added otherwise.
+  const hadSentences = (settings.hooks?.MessageDisplay ?? []).some((e) => e?.marker === LIVE_MARKER)
+  const withSentences = withLive && (opts.liveSentences ?? hadSentences)
+  const liveOnly: ReadonlyArray<HookEvent> = LIVE_ONLY_EVENTS
   for (const event of [...HOOK_EVENTS, ...LIVE_ONLY_EVENTS]) {
     const existing = hooks[event] ?? []
     // Drop anything that's clearly ours: notification marker, legacy
@@ -278,15 +291,22 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     // PreToolUse). Unrelated entries survive untouched. This also STRIPS a
     // previously-installed `.*` PreToolUse/PostToolUse feeder (same MARKER), so
     // re-running the patch migrates an old wide install to the narrow set.
-    const filtered = existing.filter(
-      (e) =>
-        !e ||
-        (e.marker !== MARKER &&
-          e.marker !== GATE_MARKER &&
-          e.marker !== REMINDER_MARKER &&
-          e.marker !== LIVE_MARKER &&
-          !isLegacyDashiEntry(e)),
-    )
+    //
+    // The two live-only events never carried anything of ours before the live
+    // marker existed, so there only an entry with that exact marker is ours:
+    // somebody else's hook stays even when its helper is also called
+    // post-hook.ts.
+    const filtered = liveOnly.includes(event)
+      ? existing.filter((e) => !e || e.marker !== LIVE_MARKER)
+      : existing.filter(
+          (e) =>
+            !e ||
+            (e.marker !== MARKER &&
+              e.marker !== GATE_MARKER &&
+              e.marker !== REMINDER_MARKER &&
+              e.marker !== LIVE_MARKER &&
+              !isLegacyDashiEntry(e)),
+        )
     const rebuilt = [...filtered]
     // The notification feeder is added ONLY for the narrow FEEDER_EVENTS set.
     // PreToolUse is iterated (for the gate below) but no longer gets a feeder.
@@ -298,7 +318,7 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
       if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_PRE_MATCHER))
       if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_POST_MATCHER))
       if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
-      if (event === 'MessageDisplay' && opts.liveSentences === true) {
+      if (event === 'MessageDisplay' && withSentences) {
         rebuilt.push(buildLiveEntry(opts))
       }
     }
@@ -335,7 +355,7 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   let reminderHelperPath: string | undefined
   let noReminder = false
   let liveFlag: boolean | undefined
-  let liveSentences = false
+  let liveSentences: boolean | undefined
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const next = argv[i + 1]
@@ -351,6 +371,7 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     if (a === '--live-progress') { liveFlag = true; continue }
     if (a === '--no-live-progress') { liveFlag = false; continue }
     if (a === '--live-sentences') { liveSentences = true; continue }
+    if (a === '--no-live-sentences') { liveSentences = false; continue }
   }
   if (!settingsPath || !chatId || !webhookUrl) {
     process.stderr.write(
@@ -389,7 +410,8 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     // Without a flag the plugin config decides, so re-running the installer on
     // an agent that has the live message on does not silently drop its feeders.
     ...((liveFlag ?? pluginLiveProgressEnabled(process.env)) ? { liveProgress: true } : {}),
-    ...(liveSentences ? { liveSentences: true } : {}),
+    // Absent = keep an earlier explicit opt-in (see PatchOptions.liveSentences).
+    ...(liveSentences !== undefined ? { liveSentences } : {}),
   }
   return opts
 }

@@ -31,6 +31,7 @@ import {
   resolveGuestModeAllowedUserIds,
   resolveGuestModeEnabled,
   resolveHudEnabled,
+  resolveLiveProgressConfig,
   resolveOwnerChatIds,
   type AppConfig,
   type StatePaths,
@@ -592,12 +593,18 @@ const liveProgress = new LiveProgress({
   log,
   policy: multichatPolicy ?? null,
   stateFile: join(statePaths.root, 'live-progress.json'),
+  // The masking of ordinary replies: patterns plus the exact values of our secrets.
+  redact: (text) => redactSecrets(text, apiSecrets),
 })
-void liveProgress.recoverOrphans().catch((err: unknown) => {
-  log.warn('live progress orphan recovery failed (ignored)', {
-    error: err instanceof Error ? err.message : String(err),
+// With the feature off the plugin starts exactly as it did without it: no
+// recovery run (recoverOrphans also refuses on its own).
+if (resolveLiveProgressConfig(config).enabled) {
+  void liveProgress.recoverOrphans().catch((err: unknown) => {
+    log.warn('live progress orphan recovery failed (ignored)', {
+      error: err instanceof Error ? err.message : String(err),
+    })
   })
-})
+}
 const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress })
 
 // TaskMirror (PR-A2, 2026-05-20) — third rolling Telegram message per chat

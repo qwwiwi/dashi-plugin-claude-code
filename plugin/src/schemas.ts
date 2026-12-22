@@ -330,6 +330,9 @@ const ClaudeHookCommonShape = {
   permission_mode: z.string().optional(),
   agent_id: z.string().optional(),
   agent_type: z.string().optional(),
+  // Set by the feeder itself, never by Claude Code: `live` marks an event of
+  // a live-message feeder, which only the live message may consume.
+  hook_source: z.string().optional(),
 } as const
 
 // Tool input is an opaque record per Claude hook spec; renderer reads explicit

@@ -131,9 +131,18 @@ export interface TaskRealityMirrorForWebhook {
 // The live message seen from the hook route: the two events only it consumes.
 // Both calls are synchronous and must not throw (the route guards anyway).
 export interface LiveHookSink {
-  handleDisplayText(chatId: string, chunk: { messageId: string; delta: string; subagent?: boolean }): void
-  handleCompact(chatId: string): void
+  handleDisplayText(
+    chatId: string,
+    chunk: { messageId: string; delta: string; subagent?: boolean; turnId?: string },
+  ): void
+  handleCompact(chatId: string, turnId?: string): void
+  // An event of a live-message feeder (`hook_source: "live"`). Optional so a
+  // sink that only takes the two events above stays valid.
+  handleEvent?(chatId: string, event: ReturnType<typeof toActivityEvent>): void
 }
+
+// Marker a live-message feeder puts on its payload (see post-hook.ts).
+export const LIVE_HOOK_SOURCE = 'live'
 
 export interface WebhookDeps {
   mcpServer: McpServer
@@ -445,6 +454,8 @@ async function handleRequest(
     }
     try {
       const subagent = hook.agent_id !== undefined
+      const promptId = (hook as { prompt_id?: unknown }).prompt_id
+      const turnId = typeof promptId === 'string' && promptId !== '' ? promptId : undefined
       if (hook.hook_event_name === 'MessageDisplay') {
         const delta = hook.delta ?? hook.text ?? ''
         if (delta.length > 0) {
@@ -452,10 +463,11 @@ async function handleRequest(
             messageId: hook.message_id ?? hook.session_id,
             delta,
             ...(subagent ? { subagent: true } : {}),
+            ...(turnId !== undefined ? { turnId } : {}),
           })
         }
       } else if (!subagent) {
-        deps.liveHooks?.handleCompact(hook.chatId)
+        deps.liveHooks?.handleCompact(hook.chatId, turnId)
       }
     } catch (err) {
       log.warn('live hook dispatch failed (ignored)', {
@@ -496,6 +508,25 @@ async function handleRequest(
 
   // Branch on payload variant. Discriminator was set by the Zod transform
   // so we don't have to re-sniff fields here.
+  if (payload.kind === 'claude_hook' && payload.hook_source === LIVE_HOOK_SOURCE) {
+    // An event of a live-message feeder. Those feeders exist only for the live
+    // message and fire on far more tool calls than the ordinary ones, so the
+    // event goes to the live message and to nothing else: not to the classic
+    // status bubble or progress card, the HUD, the memory writer or the task
+    // surfaces. With the live message absent or off it is dropped. Always 200:
+    // a hook must never learn about a display problem.
+    try {
+      deps.liveHooks?.handleEvent?.(payload.chatId, toActivityEvent(payload))
+    } catch (err) {
+      log.warn('live feeder dispatch failed (ignored)', {
+        hook: payload.hook_event_name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
   if (payload.kind === 'claude_hook') {
     // Capture the latest session facts (transcript_path + model) so /status and
     // the context HUD can read them. transcript_path + session_id ride on every
