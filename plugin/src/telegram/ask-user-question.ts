@@ -1296,7 +1296,8 @@ export function createAskUserQuestionUi(
 
   // Autonomy M2 — register a timed-out question in the durable registry so an
   // un-answered ask survives a compact/restart. summary = first 100 chars of
-  // the (marker-stripped) question. defaultAction is left undefined: the
+  // the (marker-stripped) question; the whole text keys its subject.
+  // defaultAction is left undefined: the
   // AskUserQuestion payload has no "recommended option" marker to read (the
   // option schema is label+description+preview), so there is nothing to carry.
   // sticky=false. Fail-open — a registry error never breaks settle handling.
@@ -1321,6 +1322,7 @@ export function createAskUserQuestionUi(
             {
               id: deterministicId,
               summary,
+              fullText: clean,
               sticky: false,
               ...(event.telegramMessageId !== undefined ? { messageId: event.telegramMessageId } : {}),
             },
@@ -1372,7 +1374,7 @@ export function createAskUserQuestionUi(
       // timeout/expire family leaves a card open with a live keyboard.
       if (event.status !== 'timeout') return
       // Autonomy M2: auto-register the un-answered question so it survives a
-      // compact/restart and surfaces in the reminder/HUD until resolved.
+      // compact/restart and surfaces in the agent's per-turn reminder block.
       // Runs even when the card can't be closed (no chatId/messageId) — a
       // registry write only needs the chat id. Fail-open (never throws).
       await maybeRegisterTimedOutQuestion(event)

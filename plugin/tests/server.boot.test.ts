@@ -18,7 +18,7 @@
 //        the same primitive.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -127,6 +127,15 @@ describe('FIX-G / M1 — album recovery awaits before poller.start', () => {
     })()
 
     expect(pollerStarted).toBe(true)
+  })
+})
+
+// server.ts cannot be imported here (it boots the channel), so the startup
+// wiring of the pin refresh is pinned on the source.
+describe('pinned card refresh at channel startup', () => {
+  test('server.ts refreshes the persisted pin exactly once', () => {
+    const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+    expect(source.match(/contextHud\.refreshPersistedPins\(\)/g)?.length).toBe(1)
   })
 })
 

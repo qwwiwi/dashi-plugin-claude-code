@@ -35,6 +35,13 @@ retroactively marks the state of `main` on 2026-06-14.
   off by default (a sentence may arrive after the step it precedes); a re-run
   keeps an earlier explicit opt-in, `--no-live-sentences` removes it. With
   `live_progress.enabled: false` nothing is recovered at start.
+### Removed
+- Messages to the owner about unanswered questions: the 2-hour reminder and the
+  6-hour sticky (security) reminder of the liveness monitor, with the
+  `questionReminderMs` / `stickyReminderMs` options. After a restart they could
+  all come due at once, long after the questions had stopped mattering.
+- The «Вопросы без ответа» part of the pinned context card. The card now shows
+  active mandates only. The records and the `autonomy` tool stay.
 
 ### Added
 - Dialogs on the session's screen (`dialogs` in the config, off by default).
@@ -163,6 +170,32 @@ retroactively marks the state of `main` on 2026-06-14.
   delivered the request is denied. An expired card keeps its content.
 - A press on a permission card is accepted only from the chat the card was
   sent to (in addition to the allowed user id and the message id).
+- The open-question list injected into the agent's turn is short: a repeated
+  question replaces the earlier one in the list, a non-sticky question older than
+  24 h leaves it, and at most the newest three non-sticky ones are shown. Sticky
+  questions stay listed until resolved. The registry is not changed: a question
+  outside the list stays open, grants nothing, and is counted in one extra line.
+  The monitor and the card change after a channel restart; the injected list
+  changes on the next prompt.
+- A listed plain question older than 2 h now tells the agent to decide it itself,
+  close the record and mention the decision only in the next ordinary report
+  (it used to say «бери дефолт и сообщи»); a default is named only when one is
+  recorded. Sticky questions still wait for the owner, with no reminder message.
+  A step that needs the owner's explicit yes (money and prices, deletion without a
+  copy, access and keys, messages or posts in the owner's name) is excluded: it is
+  not done and not replaced by a default, the record stays open and is named in
+  the next ordinary report.
+- A resolved repeat keeps the earlier card of the same subject out of the list.
+  The subject of a new question is keyed by its full text, so long questions that
+  share the first 100 characters stay distinct. A record written before this key
+  existed is matched by its cut summary.
+- At startup the channel redraws the already pinned context card once, by a
+  silent edit; it never sends a new message for this. A pinned card that turns out
+  to be deleted is forgotten; the ids of ended sessions stay on disk.
+- Reading the autonomy registry (prompt, HUD, tools) no longer changes any file.
+  A damaged registry is copied aside by the locked writer, right before it
+  replaces the original atomically. If the copy or the save fails (a full disk
+  included), the original stays where it was and the update reports the failure.
 - The wrapper template (`examples/launchd-wrapper.sh.example`) starts a plain shell
   in tmux, types the start command into it and calls the confirm script. The blind
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no

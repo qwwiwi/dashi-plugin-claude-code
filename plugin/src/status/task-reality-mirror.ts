@@ -102,7 +102,7 @@ export interface TaskRealityMirrorOptions {
   ttlMs?: number
   /** Owner-chat gate — the reconciler acts ONLY for owner DM chats. */
   isOwnerChat?: (chatId: string) => boolean
-  /** M4 mechanical liveness (heartbeat + dead-man + open-question reminders).
+  /** M4 mechanical liveness (heartbeat + dead-man).
    *  Optional and best-effort: when omitted the reconciler behaves exactly as
    *  before. Fed the pane captures (its dead-man diffs the SAME capture this
    *  file already runs — no second capture path) and evaluated once per tick. */
@@ -565,7 +565,7 @@ export class TaskRealityMirror {
     // Advance the freshness indicator (minute buckets) even if the capture is
     // async / a no-op; the sinks dedup identical renders.
     this.pushView(rec)
-    // M4: per-tick heartbeat + open-question reminder evaluation. Dead-man is
+    // M4: per-tick heartbeat evaluation. Dead-man is
     // driven separately from doCapture (it needs the fresh pane hash). Passes
     // the reconciled in-progress task so a heartbeat names what we're doing.
     this.liveness?.evaluate(rec.chatId, {

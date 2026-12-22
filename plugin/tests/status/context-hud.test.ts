@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1243,6 +1243,7 @@ describe('ContextHud — model-aware window', () => {
 
 import {
   addLease as addLeaseStore,
+  addQuestion as addQuestionStore,
   emptyAutonomyState as emptyAutonomyStateStore,
   saveAutonomyState as saveAutonomyStateStore,
 } from '../../src/autonomy/store.js'
@@ -1276,6 +1277,22 @@ describe('ContextHud autonomy integration', () => {
     expect(api.sent[0]!.text).toContain('ship it')
   })
 
+  test('open questions add nothing to the pinned card, not even an empty line', async () => {
+    const emptyApi = new FakeApi()
+    await makeHud(emptyApi, { dir: stateDir() }).onSessionStart(OWNER)
+
+    const api = new FakeApi()
+    const dir = stateDir()
+    const state = addQuestionStore(
+      emptyAutonomyStateStore(),
+      { summary: 'deploy now?', askedAtMs: Date.now() - 3 * 3_600_000 },
+      Date.now(),
+    ).state
+    saveAutonomyStateStore({ root: dir }, OWNER, state)
+    await makeHud(api, { dir }).onSessionStart(OWNER)
+    expect(api.sent[0]!.text).toBe(emptyApi.sent[0]!.text)
+  })
+
   test('no line when the registry is empty', async () => {
     const api = new FakeApi()
     const dir = stateDir()
@@ -1289,12 +1306,139 @@ describe('ContextHud autonomy integration', () => {
     const dir = stateDir()
     // Write a broken registry file, then confirm the HUD still sends its card.
     saveAutonomyStateStore({ root: dir }, OWNER, emptyAutonomyStateStore())
-    const { writeFileSync } = await import('node:fs')
     writeFileSync(join(dir, `autonomy-${OWNER}.json`), '{broken', 'utf8')
     const hud = makeHud(api, { dir })
     await hud.onSessionStart(OWNER)
     expect(api.sent.length).toBe(1)
     expect(api.sent[0]!.text).toContain('🧠 <b>Контекст</b>:')
     expect(api.sent[0]!.text).not.toContain('Мандат:')
+  })
+
+  test('rendering over a corrupt registry leaves the file where it is', async () => {
+    const dir = stateDir()
+    writeFileSync(join(dir, `autonomy-${OWNER}.json`), '{broken', 'utf8')
+    await makeHud(new FakeApi(), { dir }).onSessionStart(OWNER)
+    expect(readFileSync(join(dir, `autonomy-${OWNER}.json`), 'utf8')).toBe('{broken')
+    expect(readdirSync(dir).filter((f) => f.includes('.corrupt-'))).toEqual([])
+  })
+})
+
+// A channel restart must redraw the card the previous process left pinned.
+describe('ContextHud startup refresh of the persisted pin', () => {
+  const seedPin = (dir: string, messageId: number): void => {
+    writeFileSync(join(dir, `context-hud-${OWNER}.json`), JSON.stringify({ v: 2, message_id: messageId, epoch: {} }))
+  }
+
+  test('edits the persisted pin once, without sending or pinning', async () => {
+    const api = new FakeApi()
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir }).refreshPersistedPins()
+    expect(api.edited.map((e) => [e.chatId, e.messageId])).toEqual([[OWNER, 77]])
+    expect(api.edited[0]!.text).toContain('🧠 <b>Контекст</b>')
+    expect(api.sent).toEqual([])
+    expect(api.pinned).toEqual([])
+  })
+
+  test('no persisted pin → no Telegram call at all', async () => {
+    const api = new FakeApi()
+    await makeHud(api, { dir: stateDir() }).refreshPersistedPins()
+    expect(api.edited).toEqual([])
+    expect(api.sent).toEqual([])
+    expect(api.pinned).toEqual([])
+  })
+
+  test('a deleted pin is not replaced with a new message', async () => {
+    const api = new FakeApi()
+    api.editError = Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir }).refreshPersistedPins()
+    expect(api.sent).toEqual([])
+  })
+
+  test('a deleted pin does not lose the persisted session tombstones', async () => {
+    const api = new FakeApi()
+    api.editError = Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+    const dir = stateDir()
+    const file = join(dir, `context-hud-${OWNER}.json`)
+    writeFileSync(file, JSON.stringify({ v: 2, message_id: 77, epoch: { ended: ['dead'] } }))
+    const hud = makeHud(api, { dir })
+    await hud.refreshPersistedPins()
+    // The next lifecycle render sends a new pin and writes the state file again.
+    await hud.updateNow(OWNER)
+    expect(JSON.parse(readFileSync(file, 'utf8')).epoch.ended).toEqual(['dead'])
+  })
+
+  const gonePin = (): Error =>
+    Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+  const seedEnded = (dir: string): string => {
+    const file = join(dir, `context-hud-${OWNER}.json`)
+    writeFileSync(file, JSON.stringify({ v: 2, message_id: 77, epoch: { active: 'live', ended: ['dead'] } }))
+    return file
+  }
+  const persisted = (file: string): { message_id?: number; epoch: { active?: string; ended?: string[] } } =>
+    JSON.parse(readFileSync(file, 'utf8'))
+  // First restart: the refresh finds the pin gone.
+  const restartWithGonePin = async (dir: string): Promise<void> => {
+    const api = new FakeApi()
+    api.editError = gonePin()
+    await makeHud(api, { dir }).refreshPersistedPins()
+  }
+
+  test('a deleted pin forgets only the pin; the ended sessions stay on disk', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await restartWithGonePin(dir)
+    expect(persisted(file).message_id).toBeUndefined()
+    expect(persisted(file).epoch).toEqual({ active: 'live', ended: ['dead'] })
+  })
+
+  test('after a second restart a late event still cannot revive the ended session', async () => {
+    const dir = stateDir()
+    seedEnded(dir)
+    await restartWithGonePin(dir)
+    const api = new FakeApi()
+    const hud = makeHud(api, { dir })
+    await hud.refreshPersistedPins()
+    await hud.onTodoEvent(OWNER, { kind: 'todo_write', sessionId: 'dead', todos: [] })
+    expect(api.sent).toEqual([])
+    expect(api.edited).toEqual([])
+  })
+
+  test('a fresh card sent after the second restart keeps the ended sessions', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await restartWithGonePin(dir)
+    const hud = makeHud(new FakeApi(), { dir })
+    await hud.refreshPersistedPins()
+    await hud.onStop(OWNER)
+    expect(persisted(file).message_id).toBe(100)
+    expect(persisted(file).epoch.ended).toEqual(['dead'])
+  })
+
+  test('a bump as the first action of a process keeps the ended sessions', async () => {
+    const dir = stateDir()
+    const file = seedEnded(dir)
+    await makeHud(new FakeApi(), { dir }).bump(OWNER)
+    expect(persisted(file).message_id).toBe(100)
+    expect(persisted(file).epoch.ended).toEqual(['dead'])
+  })
+
+  test('disabled HUD stays silent', async () => {
+    const api = new FakeApi()
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir, enabled: false }).refreshPersistedPins()
+    expect(api.edited).toEqual([])
   })
 })

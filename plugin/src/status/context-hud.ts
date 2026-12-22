@@ -21,7 +21,7 @@
 // that message instead of spamming a fresh one; if the user deleted it we
 // recreate it exactly once.
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { resolveContextWindowForModel } from '../config.js'
@@ -212,9 +212,9 @@ export function renderHud(
     work?.permissionMode !== undefined && work.permissionMode.length > 0
       ? `\n<i>режим: ${modeLabel(work.permissionMode)}</i>`
       : ''
-  // Autonomy pin line (PR-1): one compact line when active mandates / open
-  // owner questions exist. Already HTML-escaped by buildAutonomyHudLine (the
-  // HUD passes escapeHtml), so it is safe under the card's HTML parse mode.
+  // Autonomy pin line (PR-1): one compact line when active mandates exist.
+  // Already HTML-escaped by buildAutonomyHudLine (the HUD passes escapeHtml),
+  // so it is safe under the card's HTML parse mode.
   const autonomyBlock =
     autonomyLine !== undefined && autonomyLine.length > 0 ? `\n${autonomyLine}` : ''
   const tasksBlock = work !== undefined ? renderStatusTasks(work.todos, work.freshness) : ''
@@ -628,6 +628,20 @@ export class ContextHud {
       if (this.heartbeatSuffix.get(chatId) === suffix) return Promise.resolve() // unchanged — no churn
       this.heartbeatSuffix.set(chatId, suffix)
     }
+    return this.editInPlace(chatId)
+  }
+
+  // Channel startup: redraw the card the previous process left pinned, once, so
+  // stale text does not stay up while the chat is idle. EDIT-ONLY — no persisted
+  // pin means no Telegram call, and a failed edit never sends a new message.
+  async refreshPersistedPins(): Promise<void> {
+    if (!this.enabled) return
+    const chats = [...this.owner].filter((id) => this.isOwner(id) && this.loadPersisted(id) !== undefined)
+    await Promise.all(chats.map((chatId) => this.editInPlace(chatId)))
+  }
+
+  // Re-render the EXISTING pin, serialized per chat. Never creates a message.
+  private editInPlace(chatId: string): Promise<void> {
     return this.runSerialized(chatId, async () => {
       try {
         const id = this.messageIds.get(chatId) ?? this.loadPersisted(chatId)
@@ -643,20 +657,20 @@ export class ContextHud {
           const cls = classifyEditError(err)
           if (cls.kind === 'benign') return
           if (cls.kind === 'message_gone') {
-            // The pin was deleted. Unlike edit()'s self-heal, the heartbeat
-            // path must NOT recreate — drop the stale ids and stand down.
+            // The pin was deleted. Unlike edit()'s self-heal, this path must
+            // NOT recreate — drop the stale ids and stand down.
             this.messageIds.delete(chatId)
-            this.clearPersisted(chatId)
+            this.forgetPersistedPin(chatId)
             this.heartbeatSuffix.delete(chatId)
             return
           }
-          this.log.warn('context hud heartbeat edit failed (ignored)', {
+          this.log.warn('context hud in-place edit failed (ignored)', {
             chat_id: chatId,
             kind: cls.kind,
           })
         }
       } catch (err) {
-        this.log.warn('context hud setHeartbeatSuffix failed (ignored)', {
+        this.log.warn('context hud in-place refresh failed (ignored)', {
           chat_id: chatId,
           error: err instanceof Error ? err.message : String(err),
         })
@@ -694,7 +708,7 @@ export class ContextHud {
             // Deliberate persistence cleanup (codex MED #3): the persisted id
             // now points at a deleted message. Drop it so a crash between
             // here and sendFresh can't resurrect the stale id later.
-            this.clearPersisted(chatId)
+            this.forgetPersistedPin(chatId)
           } catch (err) {
             this.log.warn('context hud bump delete failed (will unpin instead)', {
               chat_id: chatId,
@@ -936,17 +950,11 @@ export class ContextHud {
     return join(this.stateDir, `context-hud-${safe}.json`)
   }
 
-  // Remove the persisted id after a successful delete — a file pointing at a
-  // deleted message is worse than no file (bump/updateNow would edit a ghost).
-  private clearPersisted(chatId: string): void {
-    try {
-      rmSync(this.persistPath(chatId), { force: true })
-    } catch (err) {
-      this.log.warn('context hud clearPersisted failed (ignored)', {
-        chat_id: chatId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    }
+  // Drop the persisted id once its message is gone — a file pointing at a
+  // deleted message makes bump/updateNow edit a ghost. The session tombstones
+  // in the same file stay.
+  private forgetPersistedPin(chatId: string): void {
+    this.writePersisted(chatId, undefined)
   }
 
   // Full persisted shape (schema-versioned; v2 adds the epoch block).
@@ -1001,6 +1009,8 @@ export class ContextHud {
   }
 
   private writePersisted(chatId: string, messageId: number | undefined): void {
+    // Never write over tombstones this process has not loaded yet.
+    this.restoreEpochs(chatId)
     try {
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const active = this.sessionIds.get(chatId)

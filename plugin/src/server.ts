@@ -713,20 +713,18 @@ if (resolveTaskReconcilerEnabled()) {
     return Number.isInteger(n) && n > 0
   }
   // M4 mechanical liveness. Runs inside the reality-mirror loop (fed pane
-  // captures for the dead-man, evaluated each ~20s tick for heartbeat +
-  // open-question reminders). Reads the outbound clock + the autonomy registry
-  // (open questions ONLY, read-only — never lease TTLs); sends via the reliable
-  // api and edits the context pin via the HUD's heartbeat suffix.
+  // captures for the dead-man, evaluated each ~20s tick for the heartbeat).
+  // Reads the outbound clock; sends via the reliable api and edits the context
+  // pin via the HUD's heartbeat suffix.
   const heartbeatMonitor = new HeartbeatMonitor({
     log,
-    // skipOutboundStamp (fix-loop-1 #6): a heartbeat nudge / dead-man alert /
-    // question reminder is not a real report — it must not reset the very
-    // silence window it measures (the monitor rate-limits itself instead).
+    // skipOutboundStamp (fix-loop-1 #6): a heartbeat nudge / dead-man alert
+    // is not a real report — it must not reset the very silence window it
+    // measures (the monitor rate-limits itself instead).
     send: (chatId: string, text: string): Promise<void> =>
       telegramApi.sendMessage(chatId, text, { skipOutboundStamp: true }).then(() => undefined),
     pinHeartbeat: (chatId: string, suffix: string | null): Promise<void> =>
       contextHud.setHeartbeatSuffix(chatId, suffix),
-    autonomyPaths: { root: statePaths.root },
     lastOutboundAt: (chatId: string): number | undefined =>
       outboundTracker.lastOutboundAt(chatId),
     isOwnerChat: isReconcilerOwnerChat,
@@ -1798,6 +1796,10 @@ void (async () => {
       error: err instanceof Error ? err.message : String(err),
     })
   }
+
+  // Redraw the card pinned by the previous process (silent edit, never a new
+  // message). Not awaited: the poller must not wait on Telegram for it.
+  void contextHud.refreshPersistedPins()
 
   // Poller starts ONLY after recovery has resolved. The await chain
   // above is what closes the race in M1.
