@@ -46,6 +46,12 @@ describe('markdownToTelegramHtml — quotes', () => {
     expect(markdownToTelegramHtml('<pre>\n> raw\n</pre>')).toBe('<pre>\n&gt; raw\n</pre>')
   })
 
+  test('a half-written tag in prose does not swallow the quote after it', () => {
+    expect(markdownToTelegramHtml('type <pre to start\n> quoted')).toBe(
+      'type &lt;pre to start\n<blockquote>quoted</blockquote>',
+    )
+  })
+
   test('a code block inside a quote keeps its own «>» characters', () => {
     expect(markdownToTelegramHtml('> Output:\n> ```\n> > done\n> ```')).toBe(
       '<blockquote>Output:\n<pre><code>&gt; done</code></pre></blockquote>',
@@ -104,6 +110,18 @@ describe('splitMessage — quotes', () => {
       const chunks = splitMessage(html, max)
       assertWellFormed(chunks, max)
       expect(count(chunks.join(''), 'x')).toBe(500)
+    }
+  })
+
+  test('a hard cut inside bold or a link in a quote keeps every part valid', () => {
+    const words = 'plain **bold words here** [a link label](https://example.com/a?x=1&y=2) *tail* '
+    const html = markdownToTelegramHtml('> ' + words.repeat(12).trim())
+    const visible = (s: string): string => s.replace(/<[^>]*>/g, '').replace(/\s+/g, '')
+    for (let max = 100; max <= 220; max++) {
+      const chunks = splitMessage(html, max)
+      assertWellFormed(chunks, max)
+      expect(visible(chunks.join(''))).toBe(visible(html))
+      for (const chunk of chunks) expect(chunk).not.toMatch(/<(a|b|i)\b[^>]*><\/\1>/)
     }
   })
 

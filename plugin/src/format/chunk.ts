@@ -14,6 +14,8 @@
 // reopen it on the next chunk so each chunk on its own is valid HTML and
 // Telegram accepts each with parse_mode=HTML. <blockquote> is balanced the
 // same way (keeping `expandable`), so a split quote becomes two whole quotes.
+// In a message with a quote the inline tags (b, i, s, u, a …) are balanced
+// too: a hard cut inside a long quoted line must not break any part of it.
 
 export const TELEGRAM_MAX_MESSAGE = 4096
 const DEFAULT_MAX = 4000
@@ -22,7 +24,14 @@ const DEFAULT_MAX = 4000
 // the common one (code blocks) — <code> is wrapped inside <pre> by our
 // markdownToTelegramHtml fenced-block output but might appear alone for
 // inline code. We balance both defensively.
-type BalancedTag = 'pre' | 'code' | 'blockquote'
+type BalancedTag =
+  | 'pre' | 'code' | 'blockquote'
+  | 'b' | 'i' | 's' | 'u' | 'a' | 'strong' | 'em' | 'del' | 'strike' | 'tg-spoiler'
+
+// Opens and closes of the tags to balance.
+const BLOCK_TAGS_RE = /<\s*(\/?)\s*(pre|code)\b[^>]*>/gi
+const ALL_TAGS_RE =
+  /<\s*(\/?)\s*(pre|code|blockquote|tg-spoiler|strike|strong|del|em|a|b|i|s|u)(?![a-z-])[^>]*>/gi
 
 interface OpenTag {
   tag: BalancedTag
@@ -38,18 +47,25 @@ interface OpenTagState {
 
 // Room to keep for the closer of one open tag (`</code>` covers `</pre>`).
 const closerReserve = (tag: BalancedTag): number =>
-  tag === 'blockquote' ? '</blockquote>'.length : '</code>'.length
+  tag === 'pre' || tag === 'code' ? '</code>'.length : `</${tag}>`.length
+
+function reopenTag(tag: BalancedTag, opener: string): string {
+  // A link needs its href again; a quote keeps its collapsible flag.
+  if (tag === 'a') return opener
+  if (tag === 'blockquote' && /\sexpandable\b/i.test(opener)) return '<blockquote expandable>'
+  return `<${tag}>`
+}
 
 /**
- * Scan `text` and report which balanced tags (pre, code) are still open
- * at the end of the substring. We treat opening tags with optional
+ * Scan `text` and report which balanced tags are still open at the end of the
+ * substring (pre and code; every converter tag when `quoted`). We treat opening tags with optional
  * attributes (e.g. `<code class="language-py">`) as opening — closers are
  * the literal `</pre>` / `</code>`.
  */
-function openTagsAt(text: string): OpenTagState {
+function openTagsAt(text: string, quoted: boolean): OpenTagState {
   const stack: OpenTag[] = []
   // Match opens and closes of the balanced tags, in document order.
-  const re = /<\s*(\/?)\s*(pre|code|blockquote)\b[^>]*>/gi
+  const re = new RegExp(quoted ? ALL_TAGS_RE : BLOCK_TAGS_RE)
   let m: RegExpExecArray | null
   while ((m = re.exec(text)) !== null) {
     const isClose = m[1] === '/'
@@ -64,8 +80,7 @@ function openTagsAt(text: string): OpenTagState {
         }
       }
     } else {
-      const expandable = tag === 'blockquote' && /\sexpandable\b/i.test(m[0])
-      stack.push({ tag, reopen: expandable ? '<blockquote expandable>' : `<${tag}>` })
+      stack.push({ tag, reopen: reopenTag(tag, m[0]) })
     }
   }
   return { open: stack }
@@ -164,6 +179,14 @@ function avoidOrphanHeading(text: string, cut: number): number | undefined {
   return prevPara + 2
 }
 
+const EMPTY_PAIR_RE = /<([a-z-]+)(?: [^<>]*)?><\/\1>/g
+
+// Remove empty elements, including the ones that become empty by doing so.
+function dropEmptyPairs(html: string): string {
+  const out = html.replace(EMPTY_PAIR_RE, '')
+  return out === html ? html : dropEmptyPairs(out)
+}
+
 /**
  * Split `text` into chunks that each render under Telegram's parse_mode=HTML.
  * Each chunk is <= `max` (default 4000). Leading newlines are trimmed from
@@ -190,9 +213,8 @@ export function splitMessage(text: string, max: number = DEFAULT_MAX): string[] 
   let iterations = 0
 
   const hasQuote = text.includes('<blockquote')
-  // Worst-case closers when every balanced tag is open at once (M6 hardening).
-  const fullSuffixBudget =
-    closerReserve('pre') + closerReserve('code') + (hasQuote ? closerReserve('blockquote') : 0)
+  // Worst-case closers when both code tags are open at once (M6 hardening).
+  const fullSuffixBudget = closerReserve('pre') + closerReserve('code')
 
   // Join one chunk. Blank lines right inside a split quote are dropped, so
   // neither half starts or ends with an empty quoted line.
@@ -200,7 +222,7 @@ export function splitMessage(text: string, max: number = DEFAULT_MAX): string[] 
     inherited: OpenTagState,
     body: string,
   ): { state: OpenTagState; chunk: string } => {
-    const state = openTagsAt(openingTagsFor(inherited) + body)
+    const state = openTagsAt(openingTagsFor(inherited) + body, hasQuote)
     let inner = body
     if (inherited.open.at(-1)?.tag === 'blockquote') inner = inner.replace(/^\n+/, '')
     if (state.open.at(-1)?.tag === 'blockquote') inner = inner.replace(/\n+$/, '')
@@ -229,18 +251,25 @@ export function splitMessage(text: string, max: number = DEFAULT_MAX): string[] 
     // worst-case suffix budget (all balanced tags open) so the retry can
     // never overshoot again — this is the M6 hardening: previously we
     // used a hand-tuned `+8` fudge that could in theory be undersized.
-    if (chunk.length > max) {
+    if (hasQuote) {
+      // Shrink by exactly the overflow until the closers fit; chooseCut keeps
+      // preferring line ends and never stops inside a tag.
+      while (chunk.length > max) {
+        const next = chooseCut(remaining, Math.max(1, cut - (chunk.length - max)))
+        if (next >= cut) break
+        cut = next
+        ;({ state: afterState, chunk } = assemble(inherited, remaining.slice(0, cut)))
+      }
+    } else if (chunk.length > max) {
       const overflow = chunk.length - max
-      const smaller = Math.max(1, cut - overflow - fullSuffixBudget)
-      // Quotes are prose: keep cutting them at line ends when shrinking.
-      cut = hasQuote ? chooseCut(remaining, smaller) : tagSafeCut(remaining, smaller)
+      cut = tagSafeCut(remaining, Math.max(1, cut - overflow - fullSuffixBudget))
       ;({ state: afterState, chunk } = assemble(inherited, remaining.slice(0, cut)))
     }
     remaining = remaining.slice(cut)
     inherited = afterState
 
-    // A cut right next to a quote tag leaves an empty quote behind.
-    if (hasQuote) chunk = chunk.replace(/<blockquote(?: expandable)?><\/blockquote>/g, '')
+    // A cut right next to a tag leaves an empty pair behind.
+    if (hasQuote) chunk = dropEmptyPairs(chunk)
 
     // Trim leading newlines on subsequent chunks (gateway.py paragraph split
     // does this implicitly — we do it explicitly). Prefix tags don't start

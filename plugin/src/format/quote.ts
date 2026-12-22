@@ -10,7 +10,8 @@ const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
 
 // Where a «>» must be left alone: fenced code, inline code and the agent's own
 // pre/code tags. A blockquote tag region is already a quote.
-const PROTECTED_RE = /```|`[^`\n]+`|<(pre|code|blockquote)\b[^>]*>/gi
+// A tag stays on one line: a stray «<pre» must not run on to a quote's «>».
+const PROTECTED_RE = /```|`[^`\n]+`|<(pre|code|blockquote)\b[^>\n]*>/gi
 
 export function isQuoteLine(line: string): boolean {
   return QUOTE_PREFIX_RE.test(line)
