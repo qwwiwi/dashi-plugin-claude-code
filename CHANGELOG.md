@@ -70,6 +70,16 @@ retroactively marks the state of `main` on 2026-06-14.
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no
   longer answered automatically: an operator confirms it after reading the pane.
 
+### Fixed
+- Markdown quotes (`> …`) arrive as a Telegram quote instead of raw `>`
+  characters: consecutive lines form one `<blockquote>`, `>>` is flattened, code
+  keeps its `>`. Long quotes split into whole quotes; plain-text fallbacks drop
+  the markers.
+- The «Другое» reply prompt is deleted as soon as it can no longer be answered
+  (answered, advanced, timed out, expired, replaced, shutdown), so the reply panel
+  does not stay above the input field. A reply to the prompt of a closed question
+  is delivered as an ordinary message instead of being swallowed.
+
 ### Breaking
 - `install.sh` no longer accepts `--bot-token TOKEN`: a secret in argv is readable
   in `ps` and `/proc/<pid>/cmdline` and stays in shell history. Supply the token via

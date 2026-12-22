@@ -41,6 +41,11 @@
 //      forward).
 //   3. The pending map is pruned on every read and bounded by TTL so a
 //      forgotten tap doesn't leak state.
+//   4. The client shows the reply panel until the prompt message is deleted,
+//      so the prompt is deleted as soon as it can no longer be answered:
+//      reply consumed, question answered / advanced / timed out / expired,
+//      prompt replaced, TTL, shutdown. Best-effort, never awaited by the
+//      answer path.
 
 import type { Logger } from '../log.js'
 import type { AppConfig } from '../config.js'
@@ -243,6 +248,14 @@ export function renderClosedQuestionBody(
 // ─────────────────────────────────────────────────────────────────────
 // Public types
 // ─────────────────────────────────────────────────────────────────────
+
+/** Lifecycle of the «Другое» prompts, for the server wiring. */
+export interface OtherPromptControl {
+  /** Delete the prompts whose question is no longer the open one. */
+  releaseStalePrompts(): void
+  /** Delete every open prompt (shutdown). Never rejects. */
+  releaseAllPrompts(): Promise<void>
+}
 
 export interface AskUserQuestionUiDeps {
   config: AppConfig
@@ -611,7 +624,7 @@ interface AwaitingOtherEntry {
 
 export function createAskUserQuestionUi(
   deps: AskUserQuestionUiDeps,
-): AskUserQuestionUi {
+): AskUserQuestionUi & OtherPromptControl {
   const { config, log, telegramApi, relay } = deps
   const now = deps.now ?? (() => Date.now())
 
@@ -621,11 +634,45 @@ export function createAskUserQuestionUi(
   const awaitingOther = new Map<string, AwaitingOtherEntry>()
   const otherTtlMs = config.ask_user_question.timeout_ms
 
+  // Remove the prompt message so the client drops its reply panel. A failure
+  // (already deleted, no rights, network) only leaves the panel behind.
+  async function deletePrompt(chatId: string, messageId: number): Promise<void> {
+    try {
+      await telegramApi.deleteMessage(chatId, messageId)
+    } catch (err) {
+      log.warn('ask_user_question other prompt delete failed', {
+        chat_id: chatId,
+        message_id: messageId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  // The one way a slot is closed: forgetting it first makes the delete happen once.
+  function dropPrompt(chatId: string): Promise<void> {
+    const entry = awaitingOther.get(chatId)
+    if (entry === undefined) return Promise.resolve()
+    awaitingOther.delete(chatId)
+    return entry.promptMessageId === undefined
+      ? Promise.resolve()
+      : deletePrompt(chatId, entry.promptMessageId)
+  }
+
+  function isOpenQuestion(requestId: string, questionIndex: number): boolean {
+    return relay.getPending(requestId)?.currentIndex === questionIndex
+  }
+
   function pruneOther(): void {
     const t = now()
     for (const [chatId, entry] of awaitingOther) {
-      if (entry.expiresAt <= t) awaitingOther.delete(chatId)
+      if (entry.expiresAt <= t || !isOpenQuestion(entry.requestId, entry.questionIndex)) {
+        void dropPrompt(chatId)
+      }
     }
+  }
+
+  async function releaseAllPrompts(): Promise<void> {
+    await Promise.all(Array.from(awaitingOther.keys(), dropPrompt))
   }
 
   function isAuthorized(userId: number): boolean {
@@ -1192,6 +1239,7 @@ export function createAskUserQuestionUi(
     // Relay refused the mutation (stale/duplicate/out-of-range/empty text)
     // — nothing changed, nothing to render.
     if (!outcome.applied) return
+    pruneOther()
 
     // multiSelect accumulation: an «Другое» free-text entry (or a stray tap)
     // added to the in-flight list WITHOUT advancing. The card stays open —
@@ -1299,6 +1347,8 @@ export function createAskUserQuestionUi(
   // (internal timeout / external expire). Best-effort — never throws.
   async function handleSettle(event: AskSettleEvent): Promise<void> {
     try {
+      // Timeout, expiry or an answer from elsewhere: the prompt goes first.
+      pruneOther()
       // Resolve the persisted intent BEFORE any cleanup — the timeout-closed
       // card must show the same durable scope the open card showed.
       const settleKey = `${event.requestId}:${event.currentIndex}`
@@ -1569,6 +1619,11 @@ export function createAskUserQuestionUi(
           error: err instanceof Error ? err.message : String(err),
         })
       }
+      // The question may have closed while the prompt was on its way.
+      if (promptMessageId !== undefined && !isOpenQuestion(parsed.requestId, parsed.questionIndex)) {
+        void deletePrompt(targetChatId, promptMessageId)
+        return
+      }
       // Seed the awaiting slot AFTER the send so promptMessageId is set
       // on success. On send failure we DO NOT seed: without a prompt
       // anchor any subsequent reply could not be safely validated, and
@@ -1576,6 +1631,8 @@ export function createAskUserQuestionUi(
       // undefined (tryHandleOtherText's gate would treat undefined as
       // «no check», which is exactly the hijack F4 closes).
       if (promptMessageId !== undefined) {
+        // One slot per chat: an earlier prompt is replaced by this one.
+        void dropPrompt(targetChatId)
         awaitingOther.set(targetChatId, {
           requestId: parsed.requestId,
           questionIndex: parsed.questionIndex,
@@ -1665,7 +1722,7 @@ export function createAskUserQuestionUi(
       // «Другое» free-text is the chosen answer (truncated in the echo).
       outcomeLineHtml: formatChosenLine(input.text.trim()),
     }
-    awaitingOther.delete(input.chatId)
+    void dropPrompt(input.chatId)
     const outcome = relay.answerOther(entry.requestId, entry.questionIndex, input.text)
     await advanceAfterAnswer(snap, outcome)
     return true
@@ -1682,5 +1739,7 @@ export function createAskUserQuestionUi(
     tryHandleOtherText,
     handleSettle,
     awaitingOtherCount,
+    releaseStalePrompts: pruneOther,
+    releaseAllPrompts,
   }
 }

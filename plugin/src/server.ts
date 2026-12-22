@@ -96,6 +96,7 @@ import {
   createAskUserQuestionUi,
   type AskCallbackContext,
   type AskUserQuestionUi,
+  type OtherPromptControl,
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi } from './telegram/permission-gate-ui.js'
@@ -831,7 +832,7 @@ const callbackDeps = {
 // fires on a terminal settle — long after both are assigned — so capturing the
 // `let` is safe. This is the seam through which the UI learns about the relay's
 // internal timeout (no callback path runs there) and closes the open keyboard.
-let askUserQuestionUiRef: AskUserQuestionUi | undefined
+let askUserQuestionUiRef: (AskUserQuestionUi & OtherPromptControl) | undefined
 const askUserQuestionRelay = createAskUserQuestionRelay({
   log,
   defaultTimeoutMs: config.ask_user_question.timeout_ms,
@@ -839,8 +840,10 @@ const askUserQuestionRelay = createAskUserQuestionRelay({
     // Fire-and-forget: handleSettle is best-effort and never throws.
     void askUserQuestionUiRef?.handleSettle(event)
   },
+  // An answer over HTTP moves to the next question without touching the UI.
+  onAdvance: () => askUserQuestionUiRef?.releaseStalePrompts(),
 })
-const askUserQuestionUi: AskUserQuestionUi = createAskUserQuestionUi({
+const askUserQuestionUi = createAskUserQuestionUi({
   config,
   log,
   telegramApi,
@@ -1495,8 +1498,10 @@ function shutdown(): void {
   setTimeout(() => process.exit(0), 2000)
   const stopPoller = poller ? poller.stop() : Promise.resolve()
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
+  // Pending questions die with the process; take their reply prompts along.
+  const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget],
+    steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
     stopBot: () => bot.stop(),
     exit: () => process.exit(0),
   })
