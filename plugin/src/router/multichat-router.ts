@@ -38,7 +38,7 @@ import {
   hasCjkGarbleShape,
 } from '../format/rich.js'
 import {
-  isTelegramHtmlParseError,
+  isTelegramHtmlParseRefusal,
   isTelegramTooLongError,
   markdownToTelegramHtml,
 } from '../format/html.js'
@@ -983,7 +983,7 @@ export class MultichatRouter {
             // nothing, so sending the same chunk as plain text cannot duplicate.
             if (
               message.format !== 'auto' ||
-              !(isTelegramHtmlParseError(err) || isTelegramTooLongError(err))
+              !(isTelegramHtmlParseRefusal(err) || isTelegramTooLongError(err))
             ) {
               throw err
             }

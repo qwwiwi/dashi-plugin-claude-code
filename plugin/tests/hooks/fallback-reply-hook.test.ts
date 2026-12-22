@@ -522,14 +522,19 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
   // Async spawn (NOT spawnSync): the stub HTTP route runs in THIS process's
   // event loop, so a synchronous spawn would block the loop and deadlock the
   // route's accept. We resolve on the child's exit.
-  function runHook(port: number, statePath: string, transcriptPath: string): Promise<{ code: number }> {
+  function runHook(
+    port: number,
+    statePath: string,
+    transcriptPath: string,
+    webhookToken = 'tok',
+  ): Promise<{ code: number }> {
     return new Promise((resolve) => {
       const child = spawn('bun', [HOOK], {
         stdio: ['pipe', 'inherit', 'inherit'],
         env: {
           ...process.env,
           TELEGRAM_FALLBACK_REPLY_URL: `http://127.0.0.1:${port}/hooks/fallback-reply`,
-          TELEGRAM_WEBHOOK_TOKEN: 'tok',
+          TELEGRAM_WEBHOOK_TOKEN: webhookToken,
           TELEGRAM_FALLBACK_REPLY_STATE: statePath,
           // Single attempt → no retry sleeps; the text is present immediately.
           FALLBACK_REPLY_RETRY_ATTEMPTS: '1',
@@ -541,26 +546,69 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
     })
   }
 
-  // Review b897 (B1): the hook cuts the text, so it must mask it first.
-  test('a secret at the 4096 cut is masked before the text is truncated', async () => {
+  // Review ctl12 (B1): only the server knows the configured secrets, so the
+  // hook must not run its own pattern pass first: that pass turns a configured
+  // value into `Work***ABCD`, which the server no longer recognises.
+  test('a value the server may know as a secret reaches the route unchanged', async () => {
     dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))
     const transcriptPath = join(dir, 'transcript.jsonl')
-    const marker = 'SyntheticMarker0123456789abcde'
+    const text = 'the key is WorkshopRecorder0123456789ABCD, stored'
     writeFileSync(
       transcriptPath,
-      [
-        line('user', TG_PROMPT('164795011', 10)),
-        line('assistant', [{ type: 'text', text: `${'ж'.repeat(4070)} ${marker} ${'я'.repeat(100)}` }], 'u1'),
-      ].join('\n') + '\n',
+      [line('user', TG_PROMPT('164795011', 10)), line('assistant', [{ type: 'text', text }], 'u1')].join('\n') + '\n',
       'utf8',
     )
     const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
     try {
       await runHook(route.port, join(dir, 'state.json'), transcriptPath)
-      const text = String(route.received[0]?.text)
-      expect(text).not.toContain('SyntheticMark')
-      expect(text).toContain('Synt***bcde')
+      expect(route.received[0]).toEqual({ chat_id: '164795011', text })
+    } finally {
+      await route.close()
+    }
+  })
+
+  test('the hook still hides its own tokens', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))
+    const transcriptPath = join(dir, 'transcript.jsonl')
+    writeFileSync(
+      transcriptPath,
+      [
+        line('user', TG_PROMPT('164795011', 10)),
+        line('assistant', [{ type: 'text', text: 'the bearer is tok-for-the-webhook-0001 here' }], 'u1'),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
+    try {
+      await runHook(route.port, join(dir, 'state.json'), transcriptPath, 'tok-for-the-webhook-0001')
+      expect(route.received[0]?.text).toBe('the bearer is [REDACTED] here')
+    } finally {
+      await route.close()
+    }
+  })
+
+  // The hook cuts a long text. What lies right after the cut comes along, so
+  // the server can mask a secret that the cut went through.
+  test('a long text is cut with the marker, and the start of the cut part comes along', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))
+    const transcriptPath = join(dir, 'transcript.jsonl')
+    const marker = 'SyntheticMarker0123456789abcde'
+    const full = `${'ж'.repeat(4070)} ${marker} ${'я'.repeat(100)}`
+    writeFileSync(
+      transcriptPath,
+      [line('user', TG_PROMPT('164795011', 10)), line('assistant', [{ type: 'text', text: full }], 'u1')].join('\n') + '\n',
+      'utf8',
+    )
+    const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
+    try {
+      await runHook(route.port, join(dir, 'state.json'), transcriptPath)
+      const got = route.received[0]!
+      const text = String(got.text)
       expect(text.length).toBeLessThanOrEqual(4096)
+      expect(text.endsWith('\n…[обрезано]')).toBe(true)
+      const head = text.slice(0, -'\n…[обрезано]'.length)
+      expect(head + String(got.cut_tail)).toBe(full)
+      expect(got.cut_more).toBe(false)
     } finally {
       await route.close()
     }

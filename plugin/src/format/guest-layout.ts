@@ -137,6 +137,14 @@ export function htmlChunkToPlain(html: string): string {
   )
 }
 
+// What ends a text that was cut to one Telegram message.
+export const TRUNCATION_MARKER = '\n…[обрезано]'
+
+/** The part of `text` that stays when it is cut to `max` with the marker. */
+export function headForTruncation(text: string, max: number): string {
+  return boundPlain(text, max - TRUNCATION_MARKER.length)
+}
+
 /** Hard cut of a plain string to `max` UTF-16 units, never splitting a surrogate pair. */
 export function boundPlain(text: string, max: number): string {
   if (text.length <= max) return text

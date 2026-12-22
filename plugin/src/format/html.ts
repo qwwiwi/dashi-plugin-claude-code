@@ -62,6 +62,16 @@ export function isTelegramHtmlParseError(error: unknown): boolean {
 }
 
 /**
+ * A parse failure Telegram answered with a 400. Only the code proves that
+ * nothing was delivered: the same words in another failure (a 5xx, a network
+ * error text) may follow a message that already landed, and sending the text
+ * again in another form would then show it twice.
+ */
+export function isTelegramHtmlParseRefusal(error: unknown): boolean {
+  return hasErrorCode(error, 400) && errorDescriptionMatches(error, PARSE_ERR_RE)
+}
+
+/**
  * True when Telegram refused the body for its size. A 400 delivers nothing, so
  * the same text may be sent again in another form.
  */

@@ -13,6 +13,7 @@ import { join } from 'path'
 
 import { getStatePaths, loadConfig, type AppConfig, type StatePaths } from '../../src/config.js'
 import { createLogger } from '../../src/log.js'
+import { redactSecrets } from '../../src/safety/redact.js'
 import { ensureStateDirs } from '../../src/state/store.js'
 import { addLease, emptyAutonomyState, saveAutonomyState } from '../../src/autonomy/store.js'
 import { startWebhookServer, type WebhookDeps, type WebhookServerHandle } from '../../src/webhook/server.js'
@@ -85,6 +86,7 @@ async function start(
   opts: {
     omitSend?: boolean
     sendMessage?: WebhookDeps['sendMessage']
+    redact?: WebhookDeps['redact']
   } = {},
 ): Promise<{ h: WebhookServerHandle; calls: SendCall[] }> {
   const calls: SendCall[] = []
@@ -101,6 +103,7 @@ async function start(
     log: createLogger('test-fallback'),
     // 503 path: leave the capability unwired entirely.
     ...(opts.omitSend ? {} : { sendMessage }),
+    ...(opts.redact !== undefined ? { redact: opts.redact } : {}),
   }
   const h = await startWebhookServer(config, deps)
   if (!h) throw new Error('expected handle')
@@ -345,6 +348,21 @@ describe('POST /hooks/fallback-reply — markdown quotes', () => {
     })
   }
 
+  test('«parse entities» without a 400 is not a parse refusal: no second send', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const calls: Call[] = []
+    const { h } = await start({
+      sendMessage: async (_chatId, body, opts) => {
+        calls.push({ text: body, parse_mode: opts?.parse_mode })
+        const description = "Internal Server Error: can't parse entities"
+        throw Object.assign(new Error(description), { error_code: 500, description })
+      },
+    })
+    const resp = await post(h, { chat_id: WARCHIEF_ID, text: '> first' })
+    expect(((await resp.json()) as { status: unknown }).status).toBe('send_failed')
+    expect(calls.length).toBe(1)
+  })
+
   test('an answer that renders past one message is split', async () => {
     const { calls } = await run(`> ${'& '.repeat(2000)}`)
     expect(calls.length).toBeGreaterThan(1)
@@ -355,5 +373,115 @@ describe('POST /hooks/fallback-reply — markdown quotes', () => {
   test('secrets are masked before rendering', async () => {
     const { calls } = await run('> secrets/sample-note')
     expect(calls[0]!.text).toBe('<blockquote>secrets/***</blockquote>')
+  })
+})
+
+// Review ctl12 (B1): the server knows the configured secrets, the hook does
+// not. The hook therefore sends the text as it is, and what it had to cut off
+// comes along (`cut_tail`) so that a secret lying across the cut is still seen
+// whole.
+describe('POST /hooks/fallback-reply — configured secrets', () => {
+  const SECRET = 'WorkshopRecorder0123456789ABCD'
+  const MARKER = '\n…[обрезано]'
+  const redact = (text: string): string => redactSecrets(text, [SECRET])
+
+  test('a configured secret in the answer is masked whole, not partly', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const { h, calls } = await start({ redact })
+    const resp = await post(h, { chat_id: WARCHIEF_ID, text: `key is ${SECRET} ok` })
+    expect(await resp.json()).toEqual({ status: 'sent' })
+    expect(calls).toEqual([{ chatId: WARCHIEF_ID, text: 'key is [REDACTED] ok' }])
+  })
+
+  test('a secret lying across the cut of the hook is masked whole', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const { h, calls } = await start({ redact })
+    const full = `${'ж'.repeat(4070)} ${SECRET} ${'я'.repeat(100)}`
+    const head = full.slice(0, 4096 - MARKER.length)
+    const resp = await post(h, {
+      chat_id: WARCHIEF_ID,
+      text: head + MARKER,
+      cut_tail: full.slice(head.length),
+      cut_more: false,
+    })
+    expect(await resp.json()).toEqual({ status: 'sent' })
+    const shown = calls.map((c) => c.text).join('')
+    expect(shown).toContain('[REDACTED]')
+    for (let i = 0; i + 6 <= SECRET.length; i++) expect(shown).not.toContain(SECRET.slice(i, i + 6))
+    for (const c of calls) expect(c.text.length).toBeLessThanOrEqual(4096)
+    // Still one message worth of text, cut with the marker.
+    expect(shown.length).toBeLessThanOrEqual(4096)
+    expect(shown.endsWith('…[обрезано]')).toBe(true)
+  })
+
+  test('more was cut than came along: the marker stays and the cap holds', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const { h, calls } = await start({ redact })
+    const head = 'ж'.repeat(4096 - MARKER.length)
+    await post(h, { chat_id: WARCHIEF_ID, text: head + MARKER, cut_tail: 'я'.repeat(2048), cut_more: true })
+    const shown = calls.map((c) => c.text).join('\n')
+    expect(shown).not.toContain('я')
+    expect(shown.endsWith('…[обрезано]')).toBe(true)
+    expect(shown.replace(/\s/g, '').length).toBe((head + MARKER).replace(/\s/g, '').length)
+  })
+
+  test('a request without the new fields works as before', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const { h, calls } = await start({ redact })
+    const text = 'ж'.repeat(4096 - MARKER.length) + MARKER
+    await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(calls.map((c) => c.text).join('\n').replace(/\s/g, '')).toBe(text.replace(/\s/g, ''))
+  })
+})
+
+// Review ctl12 (B4 regression): a Stop answer of several messages whose
+// second message failed is asked for again by the next Stop. What already
+// reached the owner must not go out a second time.
+describe('POST /hooks/fallback-reply — a partly delivered answer', () => {
+  test('the repeat continues from the message that failed', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const sent: string[] = []
+    let failSecond = true
+    const { h } = await start({
+      sendMessage: async (_chatId, body) => {
+        if (failSecond && sent.length === 1) throw new Error('network down')
+        sent.push(body)
+      },
+    })
+    const text = `> first\n\n${'ж'.repeat(4000)}`
+    const one = await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(await one.json()).toEqual({ status: 'send_failed' })
+    expect(sent.length).toBe(1)
+    expect(sent[0]).toContain('first')
+
+    failSecond = false
+    const two = await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(await two.json()).toEqual({ status: 'sent' })
+    expect(sent.length).toBe(2)
+    expect(sent.filter((s) => s.includes('first')).length).toBe(1)
+    expect(sent[1]).toContain('жжж')
+
+    // Delivered in full: the same text later is a new answer, sent from the start.
+    const three = await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(await three.json()).toEqual({ status: 'sent' })
+    expect(sent.length).toBe(4)
+  })
+
+  test('nothing delivered: the repeat starts from the first message', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const sent: string[] = []
+    let fail = true
+    const { h } = await start({
+      sendMessage: async (_chatId, body) => {
+        if (fail) throw new Error('network down')
+        sent.push(body)
+      },
+    })
+    const text = `> other\n\n${'ж'.repeat(4000)}`
+    await post(h, { chat_id: WARCHIEF_ID, text })
+    fail = false
+    await post(h, { chat_id: WARCHIEF_ID, text })
+    expect(sent.length).toBe(2)
+    expect(sent[0]).toContain('other')
   })
 })

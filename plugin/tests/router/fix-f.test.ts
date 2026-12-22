@@ -489,7 +489,10 @@ describe('deliverClaim format → parse_mode mapping (FIX-F)', () => {
     const send = fx.telegram.api.sendMessage
     fx.telegram.api.sendMessage = async (chatId, text, opts) => {
       const res = await send(chatId, text, opts)
-      if (opts?.parse_mode === 'HTML') throw new Error("Bad Request: can't parse entities: x")
+      if (opts?.parse_mode === 'HTML') {
+        const description = "Bad Request: can't parse entities: x"
+        throw Object.assign(new Error(description), { error_code: 400, description })
+      }
       return res
     }
     const router = makeRouter(fx, policyForOwner())
@@ -508,6 +511,32 @@ describe('deliverClaim format → parse_mode mapping (FIX-F)', () => {
     expect(fx.telegram.calls[1]!.text).toBe('one\n\ntwo')
     expect(fx.telegram.calls[1]!.opts.parse_mode).toBeUndefined()
     expect(fx.loggerState.logs.some(l => JSON.stringify(l).includes('router.outbox.send_failed'))).toBe(false)
+  }, 5_000)
+
+  // Only a 400 proves that nothing was delivered. The same words on another
+  // failure (a 500 after the message landed) must not send the chunk again.
+  test('format=auto: «parse entities» without a 400 → no second send', async () => {
+    const send = fx.telegram.api.sendMessage
+    fx.telegram.api.sendMessage = async (chatId, text, opts) => {
+      const res = await send(chatId, text, opts)
+      const description = "Internal Server Error: can't parse entities"
+      throw Object.assign(new Error(description), { error_code: 500, description })
+      return res
+    }
+    const router = makeRouter(fx, policyForOwner())
+    await seedOutboxFile(fx.stateDir, ownerChat, `${Date.now()}-landed.json`, {
+      text: '> first',
+      chat_id: ownerChat,
+      timestamp: '2026-06-05T00:00:00Z',
+      format: 'auto',
+    })
+
+    await router.start()
+    await new Promise((r) => setTimeout(r, 600))
+    await router.stop()
+
+    expect(fx.telegram.calls.length).toBe(1)
+    expect(fx.loggerState.logs.some(l => JSON.stringify(l).includes('router.outbox.plain_retry'))).toBe(false)
   }, 5_000)
 
   test('format=auto long payload → chunked into multiple sends', async () => {

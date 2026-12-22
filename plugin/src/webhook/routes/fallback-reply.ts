@@ -5,9 +5,11 @@ import type { IncomingMessage, ServerResponse } from 'http'
 
 import { redactToken, resolveAskGuardMode } from '../../config.js'
 import { splitMessage } from '../../format/chunk.js'
-import { htmlChunkToPlain } from '../../format/guest-layout.js'
+import { createHash } from 'node:crypto'
+
+import { TRUNCATION_MARKER, headForTruncation, htmlChunkToPlain } from '../../format/guest-layout.js'
 import {
-  isTelegramHtmlParseError,
+  isTelegramHtmlParseRefusal,
   isTelegramTooLongError,
   markdownToTelegramHtml,
 } from '../../format/html.js'
@@ -24,6 +26,46 @@ import { authGate, chatIdAllowed, readJsonBody, reply } from './shared.js'
 // 4096-char text. 32 KB covers the worst-case multibyte body with headroom
 // while still cheap to abuse-proof.
 const FALLBACK_REPLY_BODY_LIMIT_BYTES = 32 * 1024
+const TELEGRAM_TEXT_MAX = 4096
+
+// An answer of several messages that stopped in the middle: how many of its
+// messages already reached the chat. The hook asks again on the next Stop
+// (it records a delivery only on `sent`), and the repeat continues from the
+// message that failed instead of showing the first ones twice. In memory: a
+// restart forgets it, as it forgets the pending send itself.
+const PARTIAL_TTL_MS = 6 * 60 * 60 * 1000
+const PARTIAL_MAX = 64
+const partialDeliveries = new Map<string, { sent: number; at: number }>()
+
+function partialKey(chatId: string, text: string): string {
+  return createHash('sha256').update(chatId).update('\n').update(text).digest('hex')
+}
+
+function rememberPartial(key: string, sent: number, now: number): void {
+  for (const [k, v] of partialDeliveries) {
+    if (now - v.at >= PARTIAL_TTL_MS) partialDeliveries.delete(k)
+  }
+  partialDeliveries.delete(key)
+  while (partialDeliveries.size >= PARTIAL_MAX) {
+    const oldest = partialDeliveries.keys().next().value
+    if (oldest === undefined) break
+    partialDeliveries.delete(oldest)
+  }
+  partialDeliveries.set(key, { sent, at: now })
+}
+
+// The text the hook meant, masked as a whole. The hook cuts a long answer to
+// one message; what it cut off right after the cut comes along, so a secret
+// lying across the cut is matched whole and never shown by its first part.
+function maskedSource(
+  payload: { text: string; cut_tail?: string | undefined; cut_more?: boolean | undefined },
+  redact: (text: string) => string,
+): string {
+  if (payload.cut_tail === undefined || !payload.text.endsWith(TRUNCATION_MARKER)) return redact(payload.text)
+  const masked = redact(payload.text.slice(0, -TRUNCATION_MARKER.length) + payload.cut_tail)
+  if (payload.cut_more !== true && masked.length <= TELEGRAM_TEXT_MAX) return masked
+  return headForTruncation(masked, TELEGRAM_TEXT_MAX) + TRUNCATION_MARKER
+}
 
 // 2026-06-03 (feature/dm-fallback-reply-hook): POST /hooks/fallback-reply —
 // forward the DM turn's final assistant text to the warchief's Telegram when
@@ -128,23 +170,35 @@ export async function handleFallbackReply(
     }
   }
 
+  const key = partialKey(payload.chat_id, `${payload.text}\u0000${payload.cut_tail ?? ''}`)
+  let delivered = 0
   try {
     // Like an ordinary reply: mask the whole source, render, split, and send a
     // chunk Telegram refuses (nothing delivered) once more as plain text.
     const redact = deps.redact ?? ((text: string): string => redactSecrets(text))
-    for (const chunk of splitMessage(markdownToTelegramHtml(redact(payload.text)))) {
+    const chunks = splitMessage(markdownToTelegramHtml(maskedSource(payload, redact)))
+    const already = partialDeliveries.get(key)
+    const from =
+      already !== undefined && Date.now() - already.at < PARTIAL_TTL_MS && already.sent < chunks.length
+        ? already.sent
+        : 0
+    delivered = from
+    for (const chunk of chunks.slice(from)) {
       try {
         await sendMessage(payload.chat_id, chunk, { parse_mode: 'HTML' })
       } catch (err) {
-        if (!isTelegramHtmlParseError(err) && !isTelegramTooLongError(err)) throw err
+        if (!isTelegramHtmlParseRefusal(err) && !isTelegramTooLongError(err)) throw err
         log.warn('fallback-reply HTML refused, retrying as plain text', {
           chat_id: payload.chat_id,
           error: err instanceof Error ? redactToken(err.message) : String(err),
         })
         await sendMessage(payload.chat_id, htmlChunkToPlain(chunk))
       }
+      delivered++
     }
+    partialDeliveries.delete(key)
   } catch (err) {
+    if (delivered > 0) rememberPartial(key, delivered, Date.now())
     // A failed send must never wedge the hook. We log and answer 200 (not 5xx)
     // with an explicit {status:'send_failed'} so the hook can distinguish a
     // real delivery from a failure: it records dedup ONLY on {status:'sent'},

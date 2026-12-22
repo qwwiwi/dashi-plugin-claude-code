@@ -11,7 +11,8 @@ const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
 // Code fences on their own lines. The info string of a backtick fence cannot
 // hold a backtick, so «```x```» opens nothing.
 const FENCE_OPEN_RE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/
-const FENCE_CLOSE_RE = /^\s*(`{3,}|~{3,})\s*$/
+// A closer stands at most 3 spaces in: indented further it is a line of the code.
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/
 
 // What can protect a «>» from inside a line: a «```» pair (the converter pairs
 // them anywhere), inline code and the agent's own pre/code/blockquote tags.
@@ -48,8 +49,7 @@ export function unquoteLines(lines: ReadonlyArray<string>): UnquotedLine[] {
     }
     let text = line
     for (let i = 0; i < fence.depth; i++) text = text.replace(ONE_MARKER_RE, '')
-    const m = FENCE_RE.exec(text)
-    if (m !== null && m[1]!.startsWith(fence.run) && m[2]!.trim() === '') fence = undefined
+    if (FENCE_CLOSE_RE.exec(text)?.[1]?.startsWith(fence.run)) fence = undefined
     return { text, code: true }
   })
 }

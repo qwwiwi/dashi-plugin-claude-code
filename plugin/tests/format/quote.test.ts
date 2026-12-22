@@ -7,7 +7,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { splitMessage } from '../../src/format/chunk.js'
 import { markdownToTelegramHtml } from '../../src/format/html.js'
-import { splitQuotes, stripQuoteMarkers } from '../../src/format/quote.js'
+import { splitQuotes, stripQuoteMarkers, unquoteLines } from '../../src/format/quote.js'
 import { hardenSoftBreaks } from '../../src/format/rich.js'
 import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 
@@ -246,4 +246,22 @@ describe('splitQuotes — linear time', () => {
       expect(performance.now() - started).toBeLessThan(100)
     })
   }
+})
+
+describe('a fence closer indented by four or more spaces is code, not a closer (B5)', () => {
+  test('the quote-looking line after it is still inside the fence', () => {
+    const src = '```\n> x\n    ```\n> y'
+    expect(stripQuoteMarkers(src)).toBe(src)
+    expect(splitQuotes(src)).toEqual([{ kind: 'text', text: src }])
+  })
+
+  test('up to three spaces still close the fence', () => {
+    expect(stripQuoteMarkers('```\n> x\n   ```\n> y')).toBe('```\n> x\n   ```\ny')
+  })
+
+  test('the same inside a quoted fence', () => {
+    const lines = unquoteLines(['> ```', '> > a', '>     ```', '> > b', '> ```', '> c'])
+    expect(lines.map((l) => l.code)).toEqual([true, true, true, true, true, false])
+    expect(lines[3]!.text).toBe('> b')
+  })
 })

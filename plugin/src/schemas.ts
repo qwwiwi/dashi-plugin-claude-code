@@ -114,6 +114,11 @@ export type ReactRouteRequest = z.infer<typeof ReactRouteRequestSchema>
 export const FallbackReplyRouteRequestSchema = z.object({
   chat_id: z.string().regex(/^-?\d+$/),
   text: z.string().min(1).max(4096),
+  // Set by the hook when it had to cut the text: the first characters of what
+  // it cut off, unmasked, so that the server can see a secret the cut went
+  // through. `cut_more`: the cut part was longer than `cut_tail`.
+  cut_tail: z.string().max(4096).optional(),
+  cut_more: z.boolean().optional(),
 })
 export type FallbackReplyRouteRequest = z.infer<typeof FallbackReplyRouteRequestSchema>
 
