@@ -286,6 +286,7 @@ The gate (`scripts/permission-gate-hook.ts`) is **opt-in** – an extra layer of
 - **You want extra protection** (a new or third-party agent, a shared host, you want to confirm sensitive commands with a Telegram button) – install the gate and configure the policy file as described below.
 - **You don't** – skip the gate. The channel works fully on ordinary Claude Code hooks (the agent's own PreToolUse hooks, `settings.json`); there are no Allow / Deny cards in Telegram.
 - **To remove an installed gate** – delete the `PreToolUse` entry with marker `dashi-permission-gate-hook` from the agent's `settings.json` and restart the channel.
+- **After a change of the webhook port or of the plugin's path** – run `install-hooks.sh` again with `--permission-gate`. A run without that flag keeps the installed gate entry exactly as it is, with the webhook address and the script path it was installed with. Until it is reinstalled, the gate cannot reach the plugin and denies every call the policy sends for confirmation.
 
 Everything below applies only if you installed the gate.
 

@@ -16,6 +16,41 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Fixed
+- Joined release of the live message, the screen dialogs, quotes and the
+  permission card; the last review notes are closed. Install notes:
+  `plugin/docs/install-live-progress-and-dialogs.md`.
+  - Screen alert: a secret the terminal broke over several lines is hidden.
+    The rules also run over a copy of the screen without line breaks, and
+    the masking comes before the cut to 30 lines.
+  - Watchdog: a dialog inside a turn no longer leads to a false «события от
+    неё не приходят»; events of the live-message feeders count as hook events;
+    an open alert stops holding back the dead-man after 3 minutes without a
+    readable screen; alerts and cards of the watchdog are not counted as a
+    report of the agent. The fingerprint of the `/resume` list includes the
+    branch (and the size for rows with one title and branch).
+  - DM Stop answer: the hook sends the text unmasked and the server masks it,
+    so a configured secret is hidden whole (the hook used to turn it into
+    `Work***ABCD` first). When the hook cuts a long answer, the start of the
+    cut part comes along (`cut_tail`) so a secret across the cut is still seen.
+    An answer of several messages that stopped in the middle continues from
+    the message that failed on the next Stop.
+  - Quotes: a fence closer indented by 4+ spaces is code, not a closer. The
+    plain-text retry of the group outbox and of the Stop answer happens only
+    on a Telegram 400 parse refusal.
+  - Live message: a 429 on a live-message call silences the live message and
+    other background calls for `retry_after`; a reply made meanwhile goes out
+    at once and keeps all its attempts (this replaces «waits the same
+    `retry_after`» below). An event without a turn id later than 15 minutes
+    after the owner message opens nothing. The HTML form of a fold waits for
+    the gap and the caps like any other call.
+  - Permission card and redaction: configured secrets are masked before the
+    Zoom join link exemption (card, file and every outgoing text); a long value
+    after a hidden part of a URL gets a normal «[скрыто: N знаков]» label; a
+    hidden program name is also recognised after `sudo -u user`, `exec -a`,
+    `nice`, `xargs`, a leading redirect and in a function body (no card, deny).
+  - `install-hooks.sh`: one run may carry the permission flags and the live
+    flags together; a re-run keeps both kinds of entries, an earlier sentence
+    opt-in and foreign hooks.
 - Live message, review fixes before the first release. Replies come first: a
   live-message call stays out of the per-chat reply queue, takes no token a
   reply needs and goes out only when no reply waits and the chat budget is

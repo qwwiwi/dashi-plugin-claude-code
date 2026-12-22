@@ -11,9 +11,16 @@ export interface Span {
   readonly end: number
 }
 
-// Words in front of a command that are not the command itself.
+// Words in front of a command that are not the command itself. After one of
+// them the next word that is not an option is the program.
 const PREFIX_WORDS = new Set([
-  'sudo', 'env', 'exec', 'nohup', 'command', 'time', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{',
+  'nohup', 'command', 'time', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{',
+])
+// Wrappers whose options take values (`sudo -u user prog`, `exec -a name
+// prog`, `nice -n 10 prog`): which word is the program cannot be told without
+// knowing every option, so every word up to the separator counts as one.
+const WRAPPER_WORDS = new Set([
+  'sudo', 'doas', 'env', 'exec', 'nice', 'ionice', 'xargs', 'timeout', 'stdbuf', 'setsid', 'chrt', 'taskset',
 ])
 const ASSIGNMENT_RE = /^[A-Za-z_]\w*\+?=/
 
@@ -24,10 +31,25 @@ interface Frame {
   wordStart: number
   expectProgram: boolean
   afterPrefix: boolean
+  // Inside the arguments of a wrapper: every word is a program candidate.
+  wrapper: boolean
+  // The next word is a redirect target or a function name, not a program.
+  skipNext: boolean
+  // Opened by a bare `(`: a subshell or the `()` of a function definition.
+  readonly group: boolean
 }
 
-function frame(close: string): Frame {
-  return { close, inQuotes: false, wordStart: -1, expectProgram: true, afterPrefix: false }
+function frame(close: string, group = false): Frame {
+  return {
+    close,
+    inQuotes: false,
+    wordStart: -1,
+    expectProgram: true,
+    afterPrefix: false,
+    wrapper: false,
+    skipNext: false,
+    group,
+  }
 }
 
 export function programSpans(command: string): Span[] {
@@ -38,27 +60,51 @@ export function programSpans(command: string): Span[] {
   const endWord = (end: number): void => {
     const start = cur.wordStart
     cur.wordStart = -1
-    if (start < 0 || !cur.expectProgram) return
+    if (start < 0) return
+    if (cur.skipNext) {
+      cur.skipNext = false
+      return
+    }
+    if (!cur.expectProgram) return
     const word = command.slice(start, end)
     if (ASSIGNMENT_RE.test(word)) return
+    if (WRAPPER_WORDS.has(word)) {
+      cur.afterPrefix = true
+      cur.wrapper = true
+      return
+    }
     if (PREFIX_WORDS.has(word)) {
       cur.afterPrefix = true
       return
     }
+    if (word === 'function') {
+      cur.skipNext = true
+      return
+    }
     if (cur.afterPrefix && word.startsWith('-')) return
     spans.push({ start, end })
-    cur.expectProgram = false
+    if (!cur.wrapper) cur.expectProgram = false
+  }
+  const nextCommand = (): void => {
+    cur.expectProgram = true
+    cur.afterPrefix = false
+    cur.wrapper = false
+    cur.skipNext = false
   }
   const startWord = (i: number): void => {
     if (cur.wordStart < 0) cur.wordStart = i
   }
-  const open = (close: string): void => {
+  const open = (close: string, group = false): void => {
     stack.push(cur)
-    cur = frame(close)
+    cur = frame(close, group)
   }
   const close = (i: number): void => {
+    const group = cur.group
     endWord(i)
     cur = stack.pop() ?? frame('')
+    // After `f()` comes the body of the function, after `( … )` nothing that
+    // is an argument: a word that follows starts a command.
+    if (group) nextCommand()
   }
 
   for (let i = 0; i < command.length; i++) {
@@ -87,18 +133,24 @@ export function programSpans(command: string): Span[] {
       startWord(i)
       const end = command.indexOf("'", i + 1)
       i = end < 0 ? command.length : end
-    } else if (c === ' ' || c === '\t' || c === '<' || c === '>') {
+    } else if (c === ' ' || c === '\t') {
       endWord(i)
+    } else if (c === '<' || c === '>') {
+      // `2>`: the digits are a descriptor, not a word.
+      if (cur.wordStart >= 0 && /^\d+$/.test(command.slice(cur.wordStart, i))) cur.wordStart = -1
+      else endWord(i)
+      // A redirect before the program: its target is a file, the program
+      // is still to come.
+      if (cur.expectProgram) cur.skipNext = true
     } else if (c === ';' || c === '&' || c === '|' || c === '\n') {
       endWord(i)
-      cur.expectProgram = true
-      cur.afterPrefix = false
+      nextCommand()
     } else if (c === '#' && cur.wordStart < 0) {
       const end = command.indexOf('\n', i)
       i = end < 0 ? command.length : end - 1
     } else if (c === '(') {
       endWord(i)
-      open(')')
+      open(')', true)
     } else if (c === ')') {
       if (cur.close === ')') {
         close(i)

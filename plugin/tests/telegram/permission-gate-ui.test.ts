@@ -301,3 +301,26 @@ describe('the approved look of the permission card', () => {
     expect(edited[0]!.text).not.toContain('Без ответа')
   })
 })
+
+// Review b102 (N1, N3) on the card itself.
+describe('permission card: the last review notes', () => {
+  test('N1: a configured secret inside a Zoom join link is hidden on the card and in the file', () => {
+    const secret = 'wh_test_token_32_chars__________'
+    const card = buildPermissionGateCard(
+      { toolName: 'Bash', preview: `curl "https://us02web.zoom.us/j/1234567890?pwd=${secret}"`, reason: '' },
+      [secret],
+    )
+    expect(card.html).not.toContain(secret)
+    expect(card.fullText).not.toContain(secret)
+    expect(card.html).toContain('Часть текста скрыта')
+  })
+
+  test('N3: a hidden program name after `sudo -u user` gets no card', () => {
+    const command = 'sudo -u deploy ./run_integration_tests_nightly_build.sh --all'
+    expect(buildPermissionGateCard({ toolName: 'Bash', preview: command, reason: '' }, []).unreviewable).toBe(true)
+    const plain = './run_integration_tests_nightly_build.sh --all'
+    expect(buildPermissionGateCard({ toolName: 'Bash', preview: plain, reason: '' }, []).unreviewable).toBe(true)
+    // A visible program with a visible wrapper is still offered.
+    expect(buildPermissionGateCard({ toolName: 'Bash', preview: 'sudo -u deploy ./run.sh --all', reason: '' }, []).unreviewable).toBe(false)
+  })
+})

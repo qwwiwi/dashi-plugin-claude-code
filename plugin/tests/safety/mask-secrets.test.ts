@@ -62,3 +62,79 @@ describe('programSpans', () => {
     expect(words("# don't\ncmd `sub`")).toEqual(['cmd', 'sub'])
   })
 })
+
+// Review b102.
+describe('configured secrets come before the Zoom link exemption (N1)', () => {
+  const SECRET = 'hyphen-token-value'
+  const ZOOM = `https://us02web.zoom.us/j/1234567890?pwd=${SECRET}`
+
+  test('maskSecrets hides a configured secret inside a Zoom join link', () => {
+    const s = `curl "${ZOOM}"`
+    const masked = maskSecrets(s, [SECRET])
+    expect(masked.text).not.toContain(SECRET)
+    expect(masked.text).toBe('curl "https://us02web.zoom.us/j/1234567890?pwd=[скрыто: секрет из настроек, 18 знаков]"')
+    expect(masked.hidden.map((h) => s.slice(h.start, h.end))).toEqual([SECRET])
+    expect(redactSecrets(masked.text, [SECRET])).toBe(masked.text)
+  })
+
+  test('redactSecrets hides it too', () => {
+    expect(redactSecrets(`open ${ZOOM} now`, [SECRET])).toBe(
+      'open https://us02web.zoom.us/j/1234567890?pwd=[REDACTED] now',
+    )
+  })
+
+  test('a Zoom link without a configured secret stays as it is', () => {
+    const s = 'open https://us02web.zoom.us/j/1234567890?pwd=abcDEF123 now'
+    expect(redactSecrets(s, [SECRET])).toBe(s)
+    expect(maskSecrets(s, [SECRET])).toEqual({ text: s, hidden: [] })
+  })
+})
+
+describe('a long value after a hidden part of a URL gets a label (N2)', () => {
+  const ID = '0123456789abcdef'.repeat(2)
+
+  test('the value is hidden with its length, and the wire redaction changes nothing', () => {
+    const s = `curl "https://api.example.com/v1/run?token=abc123&session=${ID}"`
+    const masked = maskSecrets(s)
+    expect(masked.text).toBe(
+      'curl "https://api.example.com/v1/run?[скрыто: секретный параметр, 12 знаков]&session=[скрыто: 32 знака]"',
+    )
+    expect(redactSecrets(masked.text)).toBe(masked.text)
+    expect(masked.hidden.map((h) => s.slice(h.start, h.end))).toEqual(['token=abc123', ID])
+  })
+
+  test('a long id in a URL with nothing hidden before it stays readable', () => {
+    const s = `curl https://example.org/builds/${ID}/log`
+    expect(maskSecrets(s)).toEqual({ text: s, hidden: [] })
+  })
+})
+
+describe('programSpans: wrappers with option values, redirects, function bodies (N3)', () => {
+  const words = (c: string): string[] => programSpans(c).map((s) => c.slice(s.start, s.end))
+
+  test('the program after `sudo -u user`', () => {
+    expect(words('sudo -u deploy ./run.sh --all x')).toContain('./run.sh')
+  })
+
+  test('the program after `exec -a name`, `nice -n 10`, `xargs -n 1`', () => {
+    expect(words('exec -a name ./prog x')).toContain('./prog')
+    expect(words('nice -n 10 ./prog x')).toContain('./prog')
+    expect(words('find . | xargs -n 1 ./prog')).toContain('./prog')
+  })
+
+  test('the program after a leading redirect', () => {
+    expect(words('>/dev/null ./prog a')).toEqual(['./prog'])
+    expect(words('2>/dev/null ./prog a')).toEqual(['./prog'])
+    expect(words('< in.txt ./prog a')).toEqual(['./prog'])
+  })
+
+  test('the program in a function body', () => {
+    expect(words('f() { ./prog a; }; f')).toContain('./prog')
+    expect(words('function g { ./other; }')).toContain('./other')
+  })
+
+  test('a keyword takes no option value: only the next word is the program', () => {
+    expect(words('if ./check a; then ./run b c; fi')).toEqual(['./check', './run', 'fi'])
+    expect(words('ls -la > out.txt')).toEqual(['ls'])
+  })
+})

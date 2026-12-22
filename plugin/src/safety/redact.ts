@@ -228,11 +228,13 @@ const URL_TRAILING_PUNCT_RE = /[.:!?]+$/
 function maskLongTokensOutsideUrls(
   text: string,
   mask: (match: string, head: string, tail: string) => string = (_m, head, tail) => `${head}***${tail}`,
+  urlEndsAt?: string,
 ): string {
   const urlRanges: Array<[number, number]> = []
   for (const m of text.matchAll(URL_RE)) {
     if (m.index !== undefined) {
-      const trimmed = m[0].replace(URL_TRAILING_PUNCT_RE, '')
+      const cut = urlEndsAt === undefined ? -1 : m[0].indexOf(urlEndsAt)
+      const trimmed = (cut < 0 ? m[0] : m[0].slice(0, cut)).replace(URL_TRAILING_PUNCT_RE, '')
       urlRanges.push([m.index, m.index + trimmed.length])
     }
   }
@@ -317,19 +319,9 @@ export function redactSecrets(
   // text or model output, and this guarantees any ZOOM placeholder in the
   // string below is one we inserted ourselves (no index injection).
   let out = text.replace(/\u0000/g, '')
-  // Zoom join links are swapped out FIRST and restored LAST: their pwd=
-  // param is a public join passcode, not a secret, and must survive every
-  // rule (incl. QUERY_TOKEN_RE) byte-identical. Only links whose query
-  // params are ALL allowlisted qualify - a zoom-shaped URL carrying e.g.
-  // &token=... is left to the normal rules. See ZOOM_JOIN_URL_RE.
-  const zoomLinks: string[] = []
-  out = out.replace(ZOOM_JOIN_URL_RE, (m) => {
-    if (!isCleanZoomJoinUrl(m)) return m
-    zoomLinks.push(m)
-    return `\u0000ZOOMJOIN${zoomLinks.length - 1}\u0000`
-  })
-  // Extras BEFORE patterns: caller-supplied exact substrings (e.g. webhook
-  // tokens with no public shape) get masked first so the downstream generic
+  // Extras FIRST: caller-supplied exact substrings (e.g. webhook tokens with
+  // no public shape) are masked before anything else, so that no exemption
+  // below (a Zoom join link) can carry one out, and the downstream generic
   // long-token rule doesn't partially eat them and leave a recoverable
   // prefix/suffix. Short (<4 chars) entries are ignored as catastrophic-
   // false-positive guards.
@@ -340,6 +332,17 @@ export function redactSecrets(
       out = out.replace(new RegExp(escaped, 'g'), '[REDACTED]')
     }
   }
+  // Zoom join links are swapped out before the pattern rules and restored
+  // LAST: their pwd= param is a public join passcode, not a secret, and must
+  // survive every rule (incl. QUERY_TOKEN_RE) byte-identical. Only links whose
+  // query params are ALL allowlisted qualify - a zoom-shaped URL carrying e.g.
+  // &token=... is left to the normal rules. See ZOOM_JOIN_URL_RE.
+  const zoomLinks: string[] = []
+  out = out.replace(ZOOM_JOIN_URL_RE, (m) => {
+    if (!isCleanZoomJoinUrl(m)) return m
+    zoomLinks.push(m)
+    return `\u0000ZOOMJOIN${zoomLinks.length - 1}\u0000`
+  })
   for (const rule of RULES) {
     // String replacement: replace() accepts string OR callback. We narrow
     // explicitly so TS picks the right overload.
@@ -407,11 +410,13 @@ export function maskSecrets(
   const expand = (s: string): string =>
     s.replace(PLACEHOLDER_RE, (_whole, idx: string) => expand(parts[Number(idx)]!.raw))
 
-  let out = text.replace(ZOOM_JOIN_URL_RE, (m) => (isCleanZoomJoinUrl(m) ? placeholder(m, null) : m))
+  // Configured secrets first: no exemption below may carry one out.
+  let out = text
   for (const secret of extras ?? []) {
     if (!secret || secret.length < 4) continue
     out = out.split(secret).join(placeholder(secret, 'секрет из настроек'))
   }
+  out = out.replace(ZOOM_JOIN_URL_RE, (m) => (isCleanZoomJoinUrl(m) ? placeholder(m, null) : m))
   for (const rule of RULES) {
     out = out.replace(rule.pattern, (match: string, ...rest: unknown[]) => {
       let ends: readonly [string, string]
@@ -435,28 +440,38 @@ export function maskSecrets(
       return `${head}${placeholder(match.slice(head.length, match.length - tail.length), rule.kind)}${tail}`
     })
   }
-  if (opts.identifier !== true) out = maskLongTokensOutsideUrls(out, (match) => placeholder(match, ''))
+  // A hidden part ends the URL it stands in: its label has blanks, so on the
+  // wire the rest of the URL is no longer part of a link, and a long value
+  // there would be masked without a label.
+  if (opts.identifier !== true) out = maskLongTokensOutsideUrls(out, (match) => placeholder(match, ''), '\u0000M')
 
   const hidden: Array<{ start: number; end: number }> = []
   let shown = ''
-  let at = 0 // position in `out`
   let source = 0 // position in `text`
-  for (const m of out.matchAll(PLACEHOLDER_RE)) {
-    const plain = out.slice(at, m.index)
-    const part = parts[Number(m[1])]!
-    const raw = expand(part.raw)
-    shown += plain
-    source += plain.length
-    at = m.index + m[0].length
-    if (part.label === null) {
-      shown += raw
-    } else {
+  const emit = (s: string): void => {
+    let at = 0
+    for (const m of s.matchAll(PLACEHOLDER_RE)) {
+      const plain = s.slice(at, m.index)
+      shown += plain
+      source += plain.length
+      at = m.index + m[0].length
+      const part = parts[Number(m[1])]!
+      if (part.label === null) {
+        // A public part is shown, but what was hidden inside it stays hidden.
+        emit(part.raw)
+        continue
+      }
+      const raw = expand(part.raw)
       hidden.push({ start: source, end: source + raw.length })
       shown += `[скрыто: ${part.label === '' ? '' : `${part.label}, `}${countedChars(raw.length)}]`
+      source += raw.length
     }
-    source += raw.length
+    const rest = s.slice(at)
+    shown += rest
+    source += rest.length
   }
-  return { text: shown + out.slice(at), hidden }
+  emit(out)
+  return { text: shown, hidden }
 }
 
 /**
