@@ -459,6 +459,12 @@ describe('truncateForTelegram (FIX 5)', () => {
     // Still mostly the original content (not a degenerate empty result).
     expect(out.startsWith('yyyy')).toBe(true)
   })
+  // Review b897 (B2): the cut is between characters.
+  test('does not cut a surrogate pair in half', () => {
+    const out = truncateForTelegram(`a${'😀'.repeat(3000)}`)
+    expect(out.length).toBeLessThanOrEqual(4096)
+    expect(out).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/)
+  })
 })
 
 // ─────────────────────────────────────────────────────────────────────
@@ -534,6 +540,31 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
       child.stdin.end(JSON.stringify({ transcript_path: transcriptPath, session_id: 'sess-e2e' }))
     })
   }
+
+  // Review b897 (B1): the hook cuts the text, so it must mask it first.
+  test('a secret at the 4096 cut is masked before the text is truncated', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))
+    const transcriptPath = join(dir, 'transcript.jsonl')
+    const marker = 'SyntheticMarker0123456789abcde'
+    writeFileSync(
+      transcriptPath,
+      [
+        line('user', TG_PROMPT('164795011', 10)),
+        line('assistant', [{ type: 'text', text: `${'ж'.repeat(4070)} ${marker} ${'я'.repeat(100)}` }], 'u1'),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
+    try {
+      await runHook(route.port, join(dir, 'state.json'), transcriptPath)
+      const text = String(route.received[0]?.text)
+      expect(text).not.toContain('SyntheticMark')
+      expect(text).toContain('Synt***bcde')
+      expect(text.length).toBeLessThanOrEqual(4096)
+    } finally {
+      await route.close()
+    }
+  })
 
   test('200 {status:send_failed} → dedup NOT persisted (a re-run re-attempts)', async () => {
     dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))

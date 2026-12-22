@@ -188,6 +188,9 @@ export interface AskUserQuestionRelayDeps {
   // (chiefly the internal timeout). Never awaited — best-effort, and a
   // throwing handler is logged, never allowed to break settle.
   onSettle?: (event: AskSettleEvent) => void
+  // A question closed but the request goes on to the next one. The UI needs it
+  // for answers that bypass it (the HTTP answer route). Must not throw.
+  onAdvance?: (requestId: string) => void
 }
 
 // Phase 5 FIX-T3 F1 (2026-05-27): submit() returns the requestId
@@ -343,6 +346,15 @@ export function createAskUserQuestionRelay(
     delete req.telegramMessageId
     if (req.currentIndex >= req.questions.length) {
       settle(req, buildAnsweredResult(req))
+      return
+    }
+    try {
+      deps.onAdvance?.(req.requestId)
+    } catch (err) {
+      log.error('ask_user_question onAdvance handler threw', {
+        request_id: req.requestId,
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 

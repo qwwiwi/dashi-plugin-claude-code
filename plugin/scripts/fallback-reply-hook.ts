@@ -76,6 +76,8 @@ import {
 // before the client saw the error) and KEEPS the old suppression to avoid a
 // duplicate delivery. Imported from the guard so the two stay in lockstep.
 import { ASK_GUARD_BLOCK_MARKER } from '../src/safety/ask-guard.js'
+import { redactSecrets } from '../src/safety/redact.js'
+import { boundPlain } from '../src/format/guest-layout.js'
 
 // Re-export the borrowed helpers under this module too, so tests importing
 // from this hook get a single surface. (parseEnvFile is used transitively by
@@ -112,7 +114,7 @@ const TRUNCATION_MARKER = '\n…[обрезано]'
 export function truncateForTelegram(text: string): string {
   if (text.length <= TELEGRAM_TEXT_MAX) return text
   const room = TELEGRAM_TEXT_MAX - TRUNCATION_MARKER.length
-  return text.slice(0, room) + TRUNCATION_MARKER
+  return boundPlain(text, room) + TRUNCATION_MARKER
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -737,8 +739,10 @@ async function main(): Promise<void> {
   }
 
   // FIX 5: truncate-with-marker so a >4096-char answer delivers SOMETHING
-  // rather than 400-dropping at the route's schema cap.
-  const outText = truncateForTelegram(text)
+  // rather than 400-dropping at the route's schema cap. Secrets are masked
+  // first: a secret split by the cut would no longer be recognised.
+  const masked = redactSecrets(text, [env.TELEGRAM_BOT_TOKEN ?? '', env.TELEGRAM_WEBHOOK_TOKEN ?? ''])
+  const outText = truncateForTelegram(masked)
   const ok = await postFallback(config as FallbackConfig, chatId, outText)
   if (ok && statePath) persistDedupState(statePath, next)
 }

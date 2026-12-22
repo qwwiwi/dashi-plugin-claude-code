@@ -96,6 +96,7 @@ import {
   createAskUserQuestionUi,
   type AskCallbackContext,
   type AskUserQuestionUi,
+  type OtherPromptControl,
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
@@ -848,7 +849,7 @@ const callbackDeps = {
 // fires on a terminal settle — long after both are assigned — so capturing the
 // `let` is safe. This is the seam through which the UI learns about the relay's
 // internal timeout (no callback path runs there) and closes the open keyboard.
-let askUserQuestionUiRef: AskUserQuestionUi | undefined
+let askUserQuestionUiRef: (AskUserQuestionUi & OtherPromptControl) | undefined
 const askUserQuestionRelay = createAskUserQuestionRelay({
   log,
   defaultTimeoutMs: config.ask_user_question.timeout_ms,
@@ -856,8 +857,10 @@ const askUserQuestionRelay = createAskUserQuestionRelay({
     // Fire-and-forget: handleSettle is best-effort and never throws.
     void askUserQuestionUiRef?.handleSettle(event)
   },
+  // An answer over HTTP moves to the next question without touching the UI.
+  onAdvance: () => askUserQuestionUiRef?.releaseStalePrompts(),
 })
-const askUserQuestionUi: AskUserQuestionUi = createAskUserQuestionUi({
+const askUserQuestionUi = createAskUserQuestionUi({
   config,
   log,
   telegramApi,
@@ -867,6 +870,8 @@ const askUserQuestionUi: AskUserQuestionUi = createAskUserQuestionUi({
   // a timed-out question is auto-registered. StatePaths is structurally an
   // AutonomyPaths (both expose `root`).
   autonomyPaths: statePaths,
+  // Ids of open «Другое» prompts, deleted at the next start after a crash.
+  promptStatePaths: statePaths,
 })
 askUserQuestionUiRef = askUserQuestionUi
 // Permission gate (2026-06-09): interactive Allow/Deny confirm relay for the
@@ -1275,6 +1280,7 @@ if (
           telegramApi.sendPhoto(chatId, filePath, opts),
       },
       logger: log,
+      redact: (text) => redactSecrets(text, apiSecrets),
     })
     // start() rehydrates sessions.json, prunes dead tmux sessions, and
     // arms the per-chat outbox pollers. Failures are surfaced but do
@@ -1535,8 +1541,10 @@ function shutdown(): void {
   setTimeout(() => process.exit(0), 2000)
   const stopPoller = poller ? poller.stop() : Promise.resolve()
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
+  // Pending questions die with the process; take their reply prompts along.
+  const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget],
+    steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
     stopBot: () => bot.stop(),
     exit: () => process.exit(0),
   })
@@ -1586,6 +1594,9 @@ try {
   throw err
 }
 
+// Prompts an earlier run could not delete. Never rejects.
+void askUserQuestionUi.releaseEarlierPrompts()
+
 // ─────────────────────────────────────────────────────────────────────
 // Optional inbound webhook (/hooks/agent). Disabled by default. When
 // enabled it lets other agents push notifications into this MCP channel
@@ -1626,12 +1637,12 @@ try {
     reactToMessage: (chatId, messageId, emoji) =>
       telegramApi.setMessageReaction(chatId, messageId, emoji),
     // 2026-06-03 (feature/dm-fallback-reply-hook): DM fallback-reply route
-    // capability. Fire-and-forget plain-text send through the same
-    // safe-wrapped, rate-limited telegramApi so the fallback shares the
-    // per-chat rate budget. Drops the returned message_id (the route only
-    // needs Promise<void>).
-    sendMessage: (chatId, text) =>
-      telegramApi.sendMessage(chatId, text, {}).then(() => undefined),
+    // capability. Sends through the same safe-wrapped, rate-limited
+    // telegramApi so the fallback shares the per-chat rate budget. Drops the
+    // returned message_id (the route only needs Promise<void>).
+    sendMessage: (chatId, text, opts) =>
+      telegramApi.sendMessage(chatId, text, opts ?? {}).then(() => undefined),
+    redact: (text) => redactSecrets(text, apiSecrets),
     // Permission gate (2026-06-09): interactive confirm relay + Allow/Deny UI.
     // The route gates on config.permission_gate.enabled internally.
     permissionRelay: permissionGateRelay,

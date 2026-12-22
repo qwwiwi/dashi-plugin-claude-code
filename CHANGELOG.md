@@ -121,6 +121,29 @@ retroactively marks the state of `main` on 2026-06-14.
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no
   longer answered automatically: an operator confirms it after reading the pane.
 
+### Fixed
+- Markdown quotes (`> …`) arrive as a Telegram quote instead of raw `>`
+  characters: consecutive lines form one `<blockquote>`, `>>` is flattened, code
+  keeps its `>`. Long quotes split into whole quotes; plain-text fallbacks drop
+  the markers.
+- The «Другое» reply prompt is deleted as soon as it can no longer be answered
+  (answered, advanced, timed out, expired, replaced, shutdown), so the reply panel
+  does not stay above the input field. A reply to the prompt of a closed question
+  is delivered as an ordinary message instead of being swallowed.
+- Secrets are masked in the source text before formatting and splitting (reply,
+  edit, guest, Stop hook, rich and plain retries), so a quote tag or a chunk
+  boundary no longer hides one from the check made at send time.
+- A hard split never cuts an emoji in half. An edit whose visible text does not
+  fit is retried as bounded plain text instead of being refused.
+- The Stop-hook answer is sent as formatted HTML with a plain-text retry, like an
+  ordinary reply.
+- A group answer whose HTML Telegram refuses is sent again as plain text instead
+  of being dead-lettered.
+- Quote detection is one linear pass: `>` inside an unclosed code fence stays,
+  and tens of thousands of lines no longer take seconds.
+- Shutdown waits for a reply prompt that is still being sent; prompts left by a
+  crashed run are deleted at the next start.
+
 ### Breaking
 - `install.sh` no longer accepts `--bot-token TOKEN`: a secret in argv is readable
   in `ps` and `/proc/<pid>/cmdline` and stays in shell history. Supply the token via

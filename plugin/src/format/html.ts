@@ -13,6 +13,9 @@
 // characters should NOT become <i>, otherwise identifiers like `foo_bar_baz`
 // or `r * x` get mangled. We use lookbehind/lookahead on word boundaries.
 
+import { REDACTION_MASK_RE } from '../safety/redact.js'
+import { splitQuotes } from './quote.js'
+
 // ─────────────────────────────────────────────────────────────────────
 // Escaping
 // ─────────────────────────────────────────────────────────────────────
@@ -56,6 +59,14 @@ const PARSE_ERR_RE =
  */
 export function isTelegramHtmlParseError(error: unknown): boolean {
   return errorDescriptionMatches(error, PARSE_ERR_RE)
+}
+
+/**
+ * True when Telegram refused the body for its size. A 400 delivers nothing, so
+ * the same text may be sent again in another form.
+ */
+export function isTelegramTooLongError(error: unknown): boolean {
+  return hasErrorCode(error, 400) && errorDescriptionMatches(error, /message is too long|MESSAGE_TOO_LONG/i)
 }
 
 // Telegram rejections that are about an inline keyboard / button (invalid
@@ -178,6 +189,15 @@ function stashInlineCode(input: string, store: Placeholder[]): string {
   })
 }
 
+// The redactor's masks are text: «***» is not bold, «[REDACTED](x)» is no link.
+function stashMasks(input: string, store: Placeholder[]): string {
+  return input.replace(REDACTION_MASK_RE, mask => {
+    const key = sentinel('MK', store.length)
+    store.push({ key, html: mask })
+    return key
+  })
+}
+
 function tableToPre(table: string): string {
   // Split into rows, drop separator rows like |---|---|.
   const lines = table.trim().split('\n').map(l => l.trim()).filter(Boolean)
@@ -241,7 +261,7 @@ interface SafeTagToken {
   closing: boolean
 }
 
-function stashSafeTags(input: string, store: Placeholder[]): string {
+function stashSafeTags(input: string, store: Placeholder[], dropQuoteTags: boolean): string {
   // Tokenize safe-tag candidates with positions, then keep only tags that
   // form properly-nested OPEN/CLOSE pairs (void <br> always kept, closing
   // </br> never). Everything else falls through to the escape pass.
@@ -299,10 +319,12 @@ function stashSafeTags(input: string, store: Placeholder[]): string {
   tokens.forEach((t, idx) => {
     if (!keep.has(idx)) return
     out += input.slice(cursor, t.start)
+    cursor = t.end
+    // Inside a markdown quote a second quote would nest; keep its text only.
+    if (dropQuoteTags && t.name === 'blockquote') return
     const key = sentinel('TG', store.length)
     store.push({ key, html: t.raw })
     out += key
-    cursor = t.end
   })
   out += input.slice(cursor)
   return out
@@ -342,13 +364,30 @@ function restoreAll(input: string, stores: Placeholder[][]): string {
  *     survives only as balanced pairs — an unpaired safe tag (a lone
  *     `<pre>` mentioned in prose) is escaped like ordinary text
  *   - snake_case identifiers don't get accidentally italicized
+ *   - consecutive «> » lines become ONE <blockquote> (format/quote.ts)
+ *
+ * `mapPlain` sees the HTML of everything outside the markdown quotes, so a
+ * caller can treat the tags the agent wrote apart from the quotes made here.
  */
-export function markdownToTelegramHtml(text: string): string {
+export function markdownToTelegramHtml(
+  text: string,
+  mapPlain: (html: string) => string = html => html,
+): string {
   if (!text) return text
+  return splitQuotes(text)
+    .map(s =>
+      s.kind === 'quote'
+        ? `<blockquote>${renderMarkdown(s.text, true)}</blockquote>`
+        : mapPlain(renderMarkdown(s.text, false)),
+    )
+    .join('')
+}
 
+function renderMarkdown(text: string, insideQuote: boolean): string {
   const codeStore: Placeholder[] = []
   const tableStore: Placeholder[] = []
   const inlineStore: Placeholder[] = []
+  const maskStore: Placeholder[] = []
   const linkStore: Placeholder[] = []
   const tagStore: Placeholder[] = []
 
@@ -358,10 +397,12 @@ export function markdownToTelegramHtml(text: string): string {
   work = stashTables(work, tableStore)
   // 3. Inline code → <code> placeholders.
   work = stashInlineCode(work, inlineStore)
+  // Masks before links and emphasis; restored after the links that hold them.
+  work = stashMasks(work, maskStore)
   // 4. Markdown links → <a> placeholders BEFORE escaping (avoid double-escape).
   work = stashMdLinks(work, linkStore)
   // 5. Stash agent's safe HTML tags so escaping doesn't mangle them.
-  work = stashSafeTags(work, tagStore)
+  work = stashSafeTags(work, tagStore, insideQuote)
 
   // 5. Escape remaining raw text.
   work = work
@@ -387,6 +428,6 @@ export function markdownToTelegramHtml(text: string): string {
   // (links already stashed before escape — nothing to do here)
 
   // 7. Restore: safe tags → links → inline code → tables → code blocks.
-  work = restoreAll(work, [tagStore, linkStore, inlineStore, tableStore, codeStore])
+  work = restoreAll(work, [tagStore, linkStore, maskStore, inlineStore, tableStore, codeStore])
   return work
 }

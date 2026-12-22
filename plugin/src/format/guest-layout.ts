@@ -128,6 +128,15 @@ export function htmlToPlainText(html: string): string {
     .replace(/&amp;/g, '&')
 }
 
+/** Plain form of a rendered chunk: tags dropped, link urls kept. */
+export function htmlChunkToPlain(html: string): string {
+  return htmlToPlainText(
+    html.replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_all, url: string, label: string) =>
+      label === url ? label : `${label} (${url})`,
+    ),
+  )
+}
+
 /** Hard cut of a plain string to `max` UTF-16 units, never splitting a surrogate pair. */
 export function boundPlain(text: string, max: number): string {
   if (text.length <= max) return text

@@ -67,6 +67,15 @@ const FIREBASE_REs: RedactionRule[] = FIREBASE_FIELDS.map((field) => ({
 // Match the casing flexibly but not the "Bearer" word itself.
 const BEARER_RE = /(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}/gi
 
+// A value that runs «up to the next space» must also stop before what only
+// wraps it: the closing tags of rendered HTML (`secrets/x</blockquote>`) and
+// the «)» that closes a markdown link. Eating those breaks the whole message.
+const VALUE_END = [
+  String.raw`(?:</(?:a|b|i|s|u|em|del|pre|code|strong|strike|blockquote|tg-spoiler)>)+(?:\s|$)`,
+  String.raw`\)(?<=\]\([^\s()]*\))(?:[\s.,;:!?*_|]|$)`,
+].join('|')
+const valueRun = (chars: string): string => `(?:(?!${VALUE_END})${chars})+`
+
 // Query-string / fragment tokens. Anchored by `[?&#]` and the param name
 // so we don't match `&keyword=` etc. The name list deliberately covers
 // signed-URL shapes (AWS/GCS/CloudFront) and OAuth params — with the URL
@@ -74,8 +83,11 @@ const BEARER_RE = /(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}/gi
 // line of defense for secrets riding in URLs. `#` anchor: OAuth implicit
 // flow puts access_token in the FRAGMENT, which is easy to forget is
 // sensitive (Codex review 2026-06-05).
-const QUERY_TOKEN_RE =
-  /([?&#](?:access_token|refresh_token|id_token|api_key|apikey|token|key|secret|auth|password|passwd|pwd|sig|signature|code|policy|key-pair-id|x-amz-signature|x-amz-credential|x-goog-signature)=)[^&#\s"']+/gi
+const QUERY_TOKEN_RE = new RegExp(
+  '([?&#](?:access_token|refresh_token|id_token|api_key|apikey|token|key|secret|auth|password|passwd|pwd|sig|signature|code|policy|key-pair-id|x-amz-signature|x-amz-credential|x-goog-signature)=)' +
+    valueRun(String.raw`[^&#\s"']`),
+  'gi',
+)
 
 // URL userinfo password: `https://user:secret@host/...`. Keep the user
 // visible (debugging), mask the password. Without this the URL exemption
@@ -142,8 +154,14 @@ function ipv4Replacer(full: string, first: string, last: string): string {
 //   2. anchored `secrets/<file>` — catches collapsed summaries like
 //      `secrets/openviking.key`. Must match at string start OR after a
 //      whitespace/path separator so we don't mangle `my-secrets/x`.
-const SECRET_PATH_TILDE_RE = /(~\/?\.\w+\/)secrets\/\S+/g
-const SECRET_PATH_ANCHORED_RE = /(^|[\s/])secrets\/\S+/g
+const SECRET_PATH_TILDE_RE = new RegExp(
+  String.raw`(~\/?\.\w+\/)secrets\/` + valueRun(String.raw`\S`),
+  'g',
+)
+const SECRET_PATH_ANCHORED_RE = new RegExp(
+  String.raw`(^|[\s/])secrets\/` + valueRun(String.raw`\S`),
+  'g',
+)
 
 // Supabase project host: `<projectid>.supabase.co`. The callback masks the
 // inner project-id segment while leaving `.supabase.co` intact so the
@@ -228,6 +246,21 @@ function maskLongTokensOutsideUrls(
     },
   )
 }
+
+// The placeholder and the «*» runs the rules above write, each recognised by
+// its surroundings. Text is masked BEFORE it is formatted, so a markdown
+// converter must keep these literal. A new mask shape belongs here too.
+export const REDACTION_MASK_RE = new RegExp(
+  [
+    String.raw`\[REDACTED\]`,
+    String.raw`(?<=secrets\/)\*{3}`,
+    String.raw`(?<=\d\.)\*{3}\.\*{3}(?=\.\d)`, // IPv4
+    String.raw`(?<=[A-Za-z0-9_]{4})\*{3}(?=[A-Za-z0-9_]{4})`, // long token
+    String.raw`(?<=\d{3})\*{3}(?=:AA)|(?<=:AA\w{2})\*{3}`, // bot token shape
+    String.raw`(?<=[a-z0-9]{4})\*{5}(?=[a-z0-9]{4})|(?<=\.[a-z0-9]{4})\*{3}(?=\.co\b)`, // Supabase
+  ].join('|'),
+  'g',
+)
 
 // ─────────────────────────────────────────────────────────────────────
 // Public API

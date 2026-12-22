@@ -16,6 +16,8 @@
 // → rawTelegramApi (grammY raw escape hatch). NEVER call the raw send
 // directly from the reply tool — that would bypass secret redaction.
 
+import { isQuoteLine, unquoteLines, type UnquotedLine } from './quote.js'
+
 // Telegram Bot API 10.1 rich-message body cap. Telegram measures this in
 // UTF-8 bytes, not JS code-units; contentFitsRichLimits() below compares
 // byte length so a Cyrillic/emoji-heavy answer is gated correctly.
@@ -44,9 +46,12 @@ export const RICH_MESSAGE_MAX_CHARS = 32768
 // SCOPE (deliberately conservative — target the reported bug, nothing else):
 //   * Only a boundary between two *plain prose* lines is hardened. Markdown
 //     block constructs already break on their own, so they are left alone:
-//     list items (`- `, `* `, `1. `), ATX headings (`# `), blockquotes (`> `),
-//     tables (`| … |`), fenced code, and thematic breaks are NOT hardened,
-//     and a break INTO or OUT OF one of them is left untouched.
+//     list items (`- `, `* `, `1. `), ATX headings (`# `), tables (`| … |`),
+//     fenced code, and thematic breaks are NOT hardened, and a break INTO or
+//     OUT OF one of them is left untouched.
+//   * Quotes: the lines of one quote are hardened like prose (judged by the
+//     text after the marker), nested markers are flattened, and a plain line
+//     right after a quote gets a blank line so CommonMark keeps it outside.
 //   * Blank lines (`\n\n+`, paragraph breaks) are never touched.
 //   * Fenced code blocks, inline code content, and table blocks pass through
 //     byte-identical (we only ever append `\` to a *plain prose* line, and a
@@ -126,6 +131,37 @@ export function fenceProtectedLines(lines: ReadonlyArray<string>): boolean[] {
   return mask
 }
 
+/** Rewrite each quoted line in place to a single «>» level. Returns, per line
+ *  index, the content of the quoted ones (`undefined` for the rest). */
+function flattenQuotes(
+  lines: string[],
+  insideFence: ReadonlyArray<boolean>,
+): (UnquotedLine | undefined)[] {
+  const quoted = new Array<UnquotedLine | undefined>(lines.length).fill(undefined)
+  // «>» inside a multi-line <pre> block is code too.
+  let preOpen = false
+  const inPre = lines.map((line, i) => {
+    const inside = preOpen
+    if (!insideFence[i]) {
+      for (const tag of line.match(/<\/?pre\b/gi) ?? []) preOpen = tag[1] !== '/'
+    }
+    return inside
+  })
+  const isQuoted = (i: number): boolean =>
+    i < lines.length && !insideFence[i] && !inPre[i] && isQuoteLine(lines[i] as string)
+  for (let start = 0; start < lines.length; start++) {
+    if (!isQuoted(start)) continue
+    let end = start + 1
+    while (isQuoted(end)) end++
+    unquoteLines(lines.slice(start, end)).forEach((line, k) => {
+      quoted[start + k] = line
+      lines[start + k] = line.text === '' ? '>' : `> ${line.text}`
+    })
+    start = end - 1
+  }
+  return quoted
+}
+
 /**
  * Promote lone soft breaks into CommonMark hard breaks so Telegram's rich
  * (raw-markdown) renderer shows a real line break instead of collapsing the
@@ -145,6 +181,9 @@ export function hardenSoftBreaks(text: string): string {
   // looking lines INSIDE a fence stay byte-identical.
   const insideFence = fenceProtectedLines(lines)
 
+  // Flatten quotes and remember what each quoted line says without markers.
+  const quoted = flattenQuotes(lines, insideFence)
+
   // Rebuild, deciding each boundary (between line i and i+1) independently.
   let out = ''
   for (let i = 0; i < lines.length; i++) {
@@ -153,16 +192,30 @@ export function hardenSoftBreaks(text: string): string {
     if (i === lines.length - 1) break // no trailing boundary to consider
 
     const next = lines[i + 1] as string
+    const here = quoted[i]
+    const there = quoted[i + 1]
+    // Two lines of one quote are judged by their content, without the marker.
+    const sameQuote = here !== undefined && there !== undefined
     const harden =
       !insideFence[i] &&
       !insideFence[i + 1] &&
-      isProseLine(line) &&
-      isProseLine(next) &&
+      !here?.code &&
+      !there?.code &&
+      isProseLine(sameQuote ? here.text : line) &&
+      isProseLine(sameQuote ? there.text : next) &&
       !endsWithHardBreak(line) &&
       !hasUnbalancedBacktick(line)
 
     if (harden) out += HARD_BREAK
     out += '\n'
+    const lazy =
+      here !== undefined &&
+      there === undefined &&
+      !here.code &&
+      !isBlankLine(here.text) &&
+      !insideFence[i + 1] &&
+      isProseLine(next)
+    if (lazy) out += '\n'
   }
   return out
 }
