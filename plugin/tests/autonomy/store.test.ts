@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs'
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -416,7 +417,7 @@ describe('buildAutonomyReminderBlock', () => {
     expect(block).toContain('Act-with-veto')
     expect(block).toContain('Открытый вопрос вождю Q-20260710-bbbb')
     expect(block).toContain('дефолт: wait')
-    expect(block).toContain('бери дефолт')
+    expect(block).toContain('Реши сам')
   })
 
   test('sticky question → NEVER auto-bypass guidance', () => {
@@ -425,7 +426,7 @@ describe('buildAutonomyReminderBlock', () => {
     const block = buildAutonomyReminderBlock(state, NOW) as string
     expect(block).toContain('sticky-вопрос')
     expect(block).toContain('НЕ обходить')
-    expect(block).not.toContain('бери дефолт')
+    expect(block).not.toContain('Реши сам')
   })
 })
 
@@ -497,7 +498,7 @@ describe('buildAutonomyReminderBlock — short open-question list', () => {
     const block = buildAutonomyReminderBlock(state, NOW) as string
     expect(block).toContain('Вне списка ещё открытых вопросов: 1')
     expect(block).not.toContain('Q-aged')
-    expect(block).not.toContain('бери дефолт')
+    expect(block).not.toContain('Реши сам')
   })
 })
 
@@ -538,7 +539,7 @@ describe('buildAutonomyHudLine', () => {
 // scopeDigest, revoke terminal state, corrupt-file forensics.
 // ─────────────────────────────────────────────────────────────────────
 
-import { existsSync, writeFileSync as wfs, readFileSync as rfs } from 'node:fs'
+import { writeFileSync as wfs, readFileSync as rfs } from 'node:fs'
 
 describe('revision counter (fix-loop-2 #1)', () => {
   test('every save increments the on-disk revision', () => {
@@ -703,32 +704,183 @@ describe('revokeLease (fix-loop-2 #4)', () => {
   })
 })
 
+// Reads never touch the file system; only the locked writer moves a damaged file
+// aside, right before it would save over it.
 describe('corrupt-file forensics (fix-loop-2 #5)', () => {
-  test('corrupt file is preserved as evidence; load returns empty; subsequent save works', () => {
-    const file = autonomyStatePath(paths(), '7')
-    wfs(file, '{definitely broken', 'utf8')
-    const loaded = loadAutonomyState(paths(), '7')
-    expect(loaded).toEqual(emptyAutonomyState())
-    // Original renamed aside — the slot is free, evidence kept.
-    expect(existsSync(file)).toBe(false)
-    const evidence = readdirSync(root).filter((f) => f.startsWith('autonomy-7.json.corrupt-'))
-    expect(evidence.length).toBe(1)
-    expect(rfs(join(root, evidence[0]!), 'utf8')).toBe('{definitely broken')
-    // A subsequent save lands cleanly on the canonical name.
-    saveAutonomyState(paths(), '7', addLease(emptyAutonomyState(), { id: 'L-n', scope: 's', expiresAtMs: NOW + HOUR, source: 'manual' }, NOW).state)
-    expect(loadAutonomyState(paths(), '7').leases.length).toBe(1)
+  const evidenceOf = (chat: string): string[] =>
+    readdirSync(root).filter((f) => f.startsWith(`autonomy-${chat}.json.corrupt-`)).sort()
+  // Every file in the state root with its body.
+  const snapshot = (): Array<[string, string]> =>
+    readdirSync(root).sort().map((f) => [f, rfs(join(root, f), 'utf8')])
+  const addOne = (chat: string) =>
+    updateAutonomyState(paths(), chat, (state) => {
+      const r = addQuestion(state, { id: 'Q-new', summary: 'new?', askedAtMs: NOW }, NOW)
+      return { state: r.state, result: r.outcome }
+    })
+
+  test('reading a damaged registry changes nothing on disk', () => {
+    for (let i = 0; i < 3; i++) wfs(join(root, `autonomy-7.json.corrupt-0000000000000${i}`), `old-${i}`, 'utf8')
+    wfs(autonomyStatePath(paths(), '7'), '{definitely broken', 'utf8')
+    const before = snapshot()
+    expect(loadAutonomyState(paths(), '7')).toEqual(emptyAutonomyState())
+    expect(snapshot()).toEqual(before)
   })
 
-  test('keeps at most 3 evidence files, oldest pruned', () => {
+  test('the next writer keeps the damaged copy, then saves', async () => {
+    wfs(autonomyStatePath(paths(), '7'), '{definitely broken', 'utf8')
+    loadAutonomyState(paths(), '7')
+    await addOne('7')
+    const evidence = evidenceOf('7')
+    expect(evidence.length).toBe(1)
+    expect(rfs(join(root, evidence[0]!), 'utf8')).toBe('{definitely broken')
+    expect(loadAutonomyState(paths(), '7').questions.map((q) => q.id)).toEqual(['Q-new'])
+  })
+
+  test('a writer that changes nothing leaves the damaged file in place', async () => {
+    wfs(autonomyStatePath(paths(), '7'), '{definitely broken', 'utf8')
+    await updateAutonomyState(paths(), '7', (state) => ({ state, result: 'noop' }))
+    expect(rfs(autonomyStatePath(paths(), '7'), 'utf8')).toBe('{definitely broken')
+    expect(evidenceOf('7')).toEqual([])
+  })
+
+  test('a sticky question in an entry the loader rejects is kept in the damaged copy', async () => {
+    const body = JSON.stringify({
+      version: 1,
+      revision: 4,
+      leases: [],
+      questions: [{ id: 'Q-root', summary: 'root?', askedAtMs: 'broken', status: 'open', sticky: true }],
+    })
+    wfs(autonomyStatePath(paths(), '7'), body, 'utf8')
+    await addOne('7')
+    const evidence = evidenceOf('7')
+    expect(evidence.length).toBe(1)
+    expect(rfs(join(root, evidence[0]!), 'utf8')).toBe(body)
+  })
+
+  test('a registry of the wrong shape is kept in the damaged copy', async () => {
+    const body = JSON.stringify({ version: 1, questions: { 'Q-root': { sticky: true } } })
+    wfs(autonomyStatePath(paths(), '7'), body, 'utf8')
+    await addOne('7')
+    const evidence = evidenceOf('7')
+    expect(evidence.length).toBe(1)
+    expect(rfs(join(root, evidence[0]!), 'utf8')).toBe(body)
+  })
+
+  test('when the damaged copy cannot be kept, the writer does not save over it', async () => {
+    wfs(autonomyStatePath(paths(), '7'), '{definitely broken', 'utf8')
+    const realRename = fs.renameSync
+    const spy = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to).includes('.corrupt-')) throw new Error('rename refused')
+      realRename(from, to)
+    })
+    try {
+      await expect(addOne('7')).rejects.toThrow('rename refused')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(rfs(autonomyStatePath(paths(), '7'), 'utf8')).toBe('{definitely broken')
+  })
+
+  test('keeps at most 3 evidence files, oldest pruned', async () => {
     for (let i = 0; i < 5; i++) {
       wfs(autonomyStatePath(paths(), '8'), `{broken-${i}`, 'utf8')
-      loadAutonomyState(paths(), '8')
+      await addOne('8')
     }
-    const evidence = readdirSync(root).filter((f) => f.startsWith('autonomy-8.json.corrupt-')).sort()
+    const evidence = evidenceOf('8')
     expect(evidence.length).toBe(3)
     // The NEWEST corruption is among the kept files.
     const bodies = evidence.map((f) => rfs(join(root, f), 'utf8'))
     expect(bodies).toContain('{broken-4')
     expect(bodies).not.toContain('{broken-0')
+  })
+})
+
+describe('buildAutonomyReminderBlock — unanswered questions are settled silently', () => {
+  const ask = (summary: string, ageMs: number, extra: { sticky?: boolean; defaultAction?: string } = {}): string => {
+    const state = addQuestion(
+      emptyAutonomyState(),
+      { id: 'Q-x', summary, askedAtMs: NOW - ageMs, ...extra },
+      NOW,
+    ).state
+    return buildAutonomyReminderBlock(state, NOW) as string
+  }
+
+  test('plain question older than 2h: decide, close, mention only in the next report', () => {
+    const block = ask('катить прод?', 3 * HOUR, { defaultAction: 'ждать' })
+    expect(block).toContain('дефолт: ждать')
+    expect(block).toContain('Реши сам и закрой запись (autonomy resolve_question, bypassed)')
+    expect(block).toContain('только в следующем обычном отчёте')
+    expect(block).toContain('Отдельным сообщением не пиши')
+    expect(block).not.toContain('сообщи')
+  })
+
+  test('no recorded default → no talk of a default', () => {
+    const block = ask('катить прод?', 3 * HOUR)
+    expect(block).toContain('Реши сам')
+    expect(block).not.toContain('дефолт')
+  })
+
+  test('plain question not yet 2h old → no instruction to decide it', () => {
+    const block = ask('катить прод?', 2 * HOUR)
+    expect(block).toContain('Q-x')
+    expect(block).not.toContain('Реши сам')
+  })
+
+  test('sticky question: not decided without the owner, and no reminder message', () => {
+    const block = ask('дать доступ root?', 30 * HOUR, { sticky: true })
+    expect(block).toContain('дождись ответа вождя')
+    expect(block).toContain('не напоминай')
+    expect(block).not.toContain('Реши сам')
+    expect(block).not.toContain('сообщи')
+  })
+})
+
+describe('buildAutonomyReminderBlock — resolved repeats', () => {
+  for (const status of ['answered', 'bypassed'] as const) {
+    test(`an earlier card stays hidden after its repeat is ${status}`, () => {
+      let state = addQuestion(
+        emptyAutonomyState(),
+        { id: 'Q-first', summary: 'катить прод?', askedAtMs: NOW - 3 * HOUR, defaultAction: 'old-default' },
+        NOW,
+      ).state
+      state = addQuestion(state, { id: 'Q-second', summary: 'катить прод?', askedAtMs: NOW - HOUR }, NOW).state
+      state = resolveQuestion(state, 'Q-second', status, NOW).state
+      const block = buildAutonomyReminderBlock(state, NOW) as string
+      expect(block).not.toContain('Q-first')
+      expect(block).not.toContain('old-default')
+      expect(block).toContain('Вне списка ещё открытых вопросов: 1')
+    })
+  }
+})
+
+describe('question subject key — long questions with a shared prefix', () => {
+  const prefix = 'п'.repeat(100)
+  const askLong = (state: AutonomyState, id: string, ending: string, ageMs: number): AutonomyState =>
+    addQuestion(state, { id, summary: prefix, fullText: `${prefix} ${ending}?`, askedAtMs: NOW - ageMs }, NOW).state
+
+  test('different endings are different subjects, also after a save and load', () => {
+    let state = askLong(emptyAutonomyState(), 'Q-a', 'снести базу', HOUR)
+    state = askLong(state, 'Q-b', 'снести кеш', HOUR / 2)
+    saveAutonomyState(paths(), '1', state)
+    const block = buildAutonomyReminderBlock(loadAutonomyState(paths(), '1'), NOW) as string
+    expect(block).toContain('Q-a')
+    expect(block).toContain('Q-b')
+  })
+
+  test('the same full text is still one subject', () => {
+    let state = askLong(emptyAutonomyState(), 'Q-a', 'снести кеш', HOUR)
+    state = askLong(state, 'Q-b', 'снести кеш', HOUR / 2)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).not.toContain('Q-a')
+    expect(block).toContain('Q-b')
+  })
+
+  test('a record stored without a key still matches a new repeat of it', () => {
+    const state = addQuestion(emptyAutonomyState(), { id: 'Q-new', summary: 'катить прод?', askedAtMs: NOW - HOUR }, NOW).state
+    state.questions.unshift({ id: 'Q-old', summary: 'Катить прод?', askedAtMs: NOW - 3 * HOUR, status: 'open' })
+    saveAutonomyState(paths(), '1', state)
+    const block = buildAutonomyReminderBlock(loadAutonomyState(paths(), '1'), NOW) as string
+    expect(block).toContain('Q-new')
+    expect(block).not.toContain('Q-old')
   })
 })

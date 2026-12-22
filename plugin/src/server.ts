@@ -1703,6 +1703,10 @@ void (async () => {
     })
   }
 
+  // Redraw the card pinned by the previous process (silent edit, never a new
+  // message). Not awaited: the poller must not wait on Telegram for it.
+  void contextHud.refreshPersistedPins()
+
   // Poller starts ONLY after recovery has resolved. The await chain
   // above is what closes the race in M1.
   try {

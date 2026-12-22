@@ -26,7 +26,13 @@ import {
   type AskQuestion,
   type AskUserQuestionRelay,
 } from '../../src/channel/ask-user-question.js'
-import { activeLeases, computeScopeDigest, loadAutonomyState, openQuestions } from '../../src/autonomy/store.js'
+import {
+  activeLeases,
+  buildAutonomyReminderBlock,
+  computeScopeDigest,
+  loadAutonomyState,
+  openQuestions,
+} from '../../src/autonomy/store.js'
 import type { AppConfig } from '../../src/config.js'
 import type { Logger } from '../../src/log.js'
 import type {
@@ -397,6 +403,30 @@ describe('ask-card timeout → open question registered', () => {
     expect(qs.length).toBe(1)
     // Deterministic id derived from the settle identity.
     expect(qs[0]!.id).toBe('Q-ask-abcde-0')
+  })
+})
+
+describe('timed-out long questions', () => {
+  test('two cards sharing their first 100 characters stay two subjects', async () => {
+    const h = mkHarness()
+    const prefix = 'п'.repeat(100)
+    for (const [requestId, ending] of [['aaaaa', 'снести базу?'], ['bbbbb', 'снести кеш?']] as const) {
+      await h.ui.handleSettle({
+        requestId,
+        toolUseId: `t-${requestId}`,
+        status: 'timeout',
+        chatId: CHAT,
+        telegramMessageId: undefined,
+        currentIndex: 0,
+        totalQuestions: 1,
+        questionText: `${prefix} ${ending}`,
+        questionMultiSelect: undefined,
+        reason: 'test',
+      })
+    }
+    const block = buildAutonomyReminderBlock(loadAutonomyState({ root }, CHAT), Date.now()) as string
+    expect(block).toContain('Q-ask-aaaaa-0')
+    expect(block).toContain('Q-ask-bbbbb-0')
   })
 })
 

@@ -195,7 +195,7 @@ describe('composeReminder', () => {
 // registry. Fail-open: any error → no block, never gate the turn.
 // ─────────────────────────────────────────────────────────────────────
 
-import { mkdtempSync, rmSync as rmSyncNode, writeFileSync as writeFileSyncNode } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync as rmSyncNode, writeFileSync as writeFileSyncNode } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join as joinNode } from 'node:path'
 
@@ -255,6 +255,18 @@ describe('autonomyReminder (registry injection)', () => {
     const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-autonomy-'))
     writeFileSyncNode(joinNode(dir, 'autonomy-164795011.json'), '{broken', 'utf8')
     expect(await autonomyReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    rmSyncNode(dir, { recursive: true, force: true })
+  })
+
+  test('reading a corrupt registry for the prompt leaves the state dir untouched', async () => {
+    const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-autonomy-'))
+    writeFileSyncNode(joinNode(dir, 'autonomy-164795011.json'), '{broken', 'utf8')
+    for (let i = 0; i < 3; i++) {
+      writeFileSyncNode(joinNode(dir, `autonomy-164795011.json.corrupt-0000000000000${i}`), 'old', 'utf8')
+    }
+    const before = readdirSync(dir).sort()
+    await autonomyReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })
+    expect(readdirSync(dir).sort()).toEqual(before)
     rmSyncNode(dir, { recursive: true, force: true })
   })
 

@@ -628,6 +628,24 @@ export class ContextHud {
       if (this.heartbeatSuffix.get(chatId) === suffix) return Promise.resolve() // unchanged — no churn
       this.heartbeatSuffix.set(chatId, suffix)
     }
+    return this.editInPlace(chatId)
+  }
+
+  // Channel startup: redraw the card the previous process left pinned, once, so
+  // stale text does not stay up while the chat is idle. EDIT-ONLY — no persisted
+  // pin means no Telegram call, and a failed edit never sends a new message.
+  async refreshPersistedPins(): Promise<void> {
+    if (!this.enabled) return
+    const chats = [...this.owner].filter((id) => this.isOwner(id) && this.loadPersisted(id) !== undefined)
+    await Promise.all(chats.map((chatId) => {
+      // Load the session tombstones first: a gone pin clears the state file.
+      this.restoreEpochs(chatId)
+      return this.editInPlace(chatId)
+    }))
+  }
+
+  // Re-render the EXISTING pin, serialized per chat. Never creates a message.
+  private editInPlace(chatId: string): Promise<void> {
     return this.runSerialized(chatId, async () => {
       try {
         const id = this.messageIds.get(chatId) ?? this.loadPersisted(chatId)
@@ -643,20 +661,20 @@ export class ContextHud {
           const cls = classifyEditError(err)
           if (cls.kind === 'benign') return
           if (cls.kind === 'message_gone') {
-            // The pin was deleted. Unlike edit()'s self-heal, the heartbeat
-            // path must NOT recreate — drop the stale ids and stand down.
+            // The pin was deleted. Unlike edit()'s self-heal, this path must
+            // NOT recreate — drop the stale ids and stand down.
             this.messageIds.delete(chatId)
             this.clearPersisted(chatId)
             this.heartbeatSuffix.delete(chatId)
             return
           }
-          this.log.warn('context hud heartbeat edit failed (ignored)', {
+          this.log.warn('context hud in-place edit failed (ignored)', {
             chat_id: chatId,
             kind: cls.kind,
           })
         }
       } catch (err) {
-        this.log.warn('context hud setHeartbeatSuffix failed (ignored)', {
+        this.log.warn('context hud in-place refresh failed (ignored)', {
           chat_id: chatId,
           error: err instanceof Error ? err.message : String(err),
         })

@@ -80,6 +80,18 @@ retroactively marks the state of `main` on 2026-06-14.
   outside the list stays open, grants nothing, and is counted in one extra line.
   The monitor and the card change after a channel restart; the injected list
   changes on the next prompt.
+- A listed plain question older than 2 h now tells the agent to decide it itself,
+  close the record and mention the decision only in the next ordinary report
+  (it used to say «бери дефолт и сообщи»); a default is named only when one is
+  recorded. Sticky questions still wait for the owner, with no reminder message.
+- A resolved repeat keeps the earlier card of the same subject out of the list.
+  The subject of a new question is keyed by its full text, so long questions that
+  share the first 100 characters stay distinct.
+- At startup the channel redraws the already pinned context card once, by a
+  silent edit; it never sends a new message for this.
+- Reading the autonomy registry (prompt, HUD, tools) no longer changes any file.
+  A damaged registry is moved aside by the locked writer, right before it saves
+  over it; if that rename fails, nothing is saved.
 - The wrapper template (`examples/launchd-wrapper.sh.example`) starts a plain shell
   in tmux, types the start command into it and calls the confirm script. The blind
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no

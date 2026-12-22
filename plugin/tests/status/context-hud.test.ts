@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1306,12 +1306,81 @@ describe('ContextHud autonomy integration', () => {
     const dir = stateDir()
     // Write a broken registry file, then confirm the HUD still sends its card.
     saveAutonomyStateStore({ root: dir }, OWNER, emptyAutonomyStateStore())
-    const { writeFileSync } = await import('node:fs')
     writeFileSync(join(dir, `autonomy-${OWNER}.json`), '{broken', 'utf8')
     const hud = makeHud(api, { dir })
     await hud.onSessionStart(OWNER)
     expect(api.sent.length).toBe(1)
     expect(api.sent[0]!.text).toContain('🧠 <b>Контекст</b>:')
     expect(api.sent[0]!.text).not.toContain('Мандат:')
+  })
+
+  test('rendering over a corrupt registry leaves the file where it is', async () => {
+    const dir = stateDir()
+    writeFileSync(join(dir, `autonomy-${OWNER}.json`), '{broken', 'utf8')
+    await makeHud(new FakeApi(), { dir }).onSessionStart(OWNER)
+    expect(readFileSync(join(dir, `autonomy-${OWNER}.json`), 'utf8')).toBe('{broken')
+    expect(readdirSync(dir).filter((f) => f.includes('.corrupt-'))).toEqual([])
+  })
+})
+
+// A channel restart must redraw the card the previous process left pinned.
+describe('ContextHud startup refresh of the persisted pin', () => {
+  const seedPin = (dir: string, messageId: number): void => {
+    writeFileSync(join(dir, `context-hud-${OWNER}.json`), JSON.stringify({ v: 2, message_id: messageId, epoch: {} }))
+  }
+
+  test('edits the persisted pin once, without sending or pinning', async () => {
+    const api = new FakeApi()
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir }).refreshPersistedPins()
+    expect(api.edited.map((e) => [e.chatId, e.messageId])).toEqual([[OWNER, 77]])
+    expect(api.edited[0]!.text).toContain('🧠 <b>Контекст</b>')
+    expect(api.sent).toEqual([])
+    expect(api.pinned).toEqual([])
+  })
+
+  test('no persisted pin → no Telegram call at all', async () => {
+    const api = new FakeApi()
+    await makeHud(api, { dir: stateDir() }).refreshPersistedPins()
+    expect(api.edited).toEqual([])
+    expect(api.sent).toEqual([])
+    expect(api.pinned).toEqual([])
+  })
+
+  test('a deleted pin is not replaced with a new message', async () => {
+    const api = new FakeApi()
+    api.editError = Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir }).refreshPersistedPins()
+    expect(api.sent).toEqual([])
+  })
+
+  test('a deleted pin does not lose the persisted session tombstones', async () => {
+    const api = new FakeApi()
+    api.editError = Object.assign(new Error('Bad Request: message to edit not found'), {
+      error_code: 400,
+      description: 'Bad Request: message to edit not found',
+    })
+    const dir = stateDir()
+    const file = join(dir, `context-hud-${OWNER}.json`)
+    writeFileSync(file, JSON.stringify({ v: 2, message_id: 77, epoch: { ended: ['dead'] } }))
+    const hud = makeHud(api, { dir })
+    await hud.refreshPersistedPins()
+    // The next lifecycle render sends a new pin and writes the state file again.
+    await hud.updateNow(OWNER)
+    expect(JSON.parse(readFileSync(file, 'utf8')).epoch.ended).toEqual(['dead'])
+  })
+
+  test('disabled HUD stays silent', async () => {
+    const api = new FakeApi()
+    const dir = stateDir()
+    seedPin(dir, 77)
+    await makeHud(api, { dir, enabled: false }).refreshPersistedPins()
+    expect(api.edited).toEqual([])
   })
 })
