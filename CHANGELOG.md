@@ -15,6 +15,27 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Fixed
+- Live message, review fixes before the first release. Replies come first: a
+  live-message call stays out of the per-chat reply queue, takes no token a
+  reply needs and goes out only when no reply waits and the chat budget is
+  full; a 429 on it silences the live message for `retry_after`, and a reply
+  made meanwhile waits the same `retry_after` and keeps all its attempts. Step
+  descriptions pass the masking of ordinary replies (patterns and the exact
+  values of our secrets), and a description with a path, a command, an address
+  or an id in any alphabet falls back to the fixed label. Events of the live
+  feeders are marked (`TELEGRAM_HOOK_SOURCE=live`) and never reach the classic
+  status bubble, the progress card or the memory writer. The installer touches
+  only entries with its own marker on `MessageDisplay` / `PreCompact`. Events
+  carry their turn (`prompt_id`): a repeated event counts once, a late Stop of
+  an older turn changes nothing, a step with no end folds after 15 minutes of
+  silence. A segment keeps its last 50 steps plus a counter; folds are paced
+  like edits; an open-message record is dropped only when Telegram confirmed
+  the fold or says the message is gone. `--live-sentences` is experimental and
+  off by default (a sentence may arrive after the step it precedes); a re-run
+  keeps an earlier explicit opt-in, `--no-live-sentences` removes it. With
+  `live_progress.enabled: false` nothing is recovered at start.
+
 ### Added
 - Dialogs on the session's screen (`dialogs` in the config, off by default).
   The watchdog (`dialogs.watchdog`) reads the agent's pane every 5 s; a dialog
@@ -53,6 +74,32 @@ retroactively marks the state of `main` on 2026-06-14.
 - `install-hooks.sh`: registering, re-running or removing one permission hook no
   longer drops the entry of the other. A plain re-run therefore keeps an
   installed `--permission-gate` entry; remove it from `settings.json` by hand.
+- Live message hooks and sentences: `install-hooks.sh --live-progress` registers
+  the step feeders the live message needs (async `PreToolUse` / `PostToolUse`
+  scoped to the tools that make a step, plus `PreCompact`; picked up
+  automatically when the plugin config has `live_progress.enabled: true`,
+  removed by `--no-live-progress`). `--live-sentences` adds a `MessageDisplay`
+  feeder: text the model shows becomes a sentence of the live message only once
+  a tool call follows it, so the text before a reply and the final text are
+  never repeated; code, links and anything technical are stripped or dropped.
+  `MessageDisplay` is not yet proven on a live session, hence the separate flag.
+- Live message (`live_progress`, off by default; `plugin/docs/live-progress.md`):
+  instead of a raw piece of terminal the owner sees one silent Telegram message
+  per turn segment with short human-readable steps in Russian, edited in place
+  and folded into one line («Ход работы: 3 шага, 3 мин», opens on a tap) when
+  the agent replies, the owner writes again, or the turn ends; a short segment
+  is deleted. Steps come from `PreToolUse`: a Bash / Agent `description` is
+  shown only when it is a Russian human step with nothing technical in it,
+  every other call gets a fixed label, so a command, path, file name, id,
+  address or tool output never reaches the message. Private owner chat only
+  (multichat: policy flag `live_progress: true`). Flood rules: an edit only when
+  the content changed, at least 6 s apart, at most 6 a minute and 90 an hour;
+  every call is a background call, and a 429 pauses the message for the real
+  `retry_after` without a retry. Runtime switch `/live on|off`; the live message
+  and the terminal mirror never run together in one chat; kill switch
+  `TELEGRAM_LIVE_PROGRESS=0`. A message left open by a plugin restart is folded
+  as «Ход работы прерван перезапуском» at the next start. While it is on, the
+  channel reminder asks the agent for Russian step descriptions.
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
   `channel-mcp-log`) for a channel session that looks alive but loses inbound:

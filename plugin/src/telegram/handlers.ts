@@ -57,6 +57,7 @@ import {
   handleOobCommand,
   parseOobCommand,
   type OobContext,
+  type LiveProgressControl,
   type TmuxMirrorControl,
 } from '../commands/oob.js'
 import type { TmuxKeysTarget } from '../commands/keys.js'
@@ -171,6 +172,9 @@ export interface HandlerDeps {
   // when tmux_mirror.enabled=false at startup the mirror instance is
   // never created and the OOB handler replies «disabled in config».
   tmuxMirror?: TmuxMirrorControl
+  // Live message: told about every owner message (it closes the current
+  // segment and arms the next one) and driven by the /live OOB command.
+  liveProgress?: LiveProgressControl
   // /card — the model-free status card service (undefined when the feature is
   // off). Structural, so handlers stay decoupled from the service module.
   statusWidget?: OobContext['statusWidget']
@@ -334,6 +338,22 @@ function maybeTriggerWatcher(ctx: Context, deps: HandlerDeps): void {
     })
 }
 
+// Live message: an inbound owner message closes the current segment and arms
+// the next one. Synchronous and best-effort: the live message gates on the
+// owner's private chat itself, and a failure here must never touch the
+// inbound path.
+function noteOwnerMessageForLive(deps: HandlerDeps, chatId: string): void {
+  if (deps.liveProgress === undefined) return
+  try {
+    deps.liveProgress.onOwnerMessage(chatId)
+  } catch (err) {
+    deps.log.warn('live progress owner-message signal failed (ignored)', {
+      chat_id: chatId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+}
+
 // Fire-and-forget mirror bump. Triggered by an inbound message from an
 // allowed sender so the rolling tmux-mirror message is re-anchored at
 // the bottom of the chat (warchief asked for this 2026-05-20: the mirror
@@ -347,11 +367,13 @@ function maybeTriggerWatcher(ctx: Context, deps: HandlerDeps): void {
 function maybeBumpMirror(ctx: Context, deps: HandlerDeps): void {
   const hasMirror = deps.tmuxMirror?.bump !== undefined
   const hasHud = deps.contextHud !== undefined
-  if (!hasMirror && !hasHud) return
+  if (!hasMirror && !hasHud && deps.liveProgress === undefined) return
   if (!isSideEffectAllowed(ctx, deps.config, deps.policy)) return
   const chatNum = ctx.chat?.id
   if (chatNum === undefined) return
   const chatId = String(chatNum)
+  noteOwnerMessageForLive(deps, chatId)
+  if (!hasMirror && !hasHud) return
   // Sequence matters (status-pin wave, 2026-07-04): the pinned status card
   // re-anchors FIRST, the tmux mirror second, so the chat bottom always reads
   // «status card above, mirror below». Each leg is best-effort — a HUD
@@ -1364,9 +1386,13 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
             }
           : {}),
         ...(deps.tmuxMirror ? { tmuxMirror: deps.tmuxMirror } : {}),
+        ...(deps.liveProgress ? { liveProgress: deps.liveProgress } : {}),
         ...(deps.tmuxKeys ? { tmuxKeys: deps.tmuxKeys } : {}),
         ...(deps.statusWidget ? { statusWidget: deps.statusWidget } : {}),
       }
+      // A command is an owner message too: the reply to it lands below the
+      // live message, so the open segment closes first.
+      noteOwnerMessageForLive(deps, chatId)
       const result = await handleOobCommand(parsed, oobCtx)
       await executeOobResult(result, oobCtx, deps.server)
       return

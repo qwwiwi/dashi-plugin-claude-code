@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   EMBEDDED_TOV_REMINDER,
   composeReminder,
+  liveStepsReminder,
   reminderForChat,
   renderContext,
   tovReminder,
@@ -255,6 +256,36 @@ describe('autonomyReminder (registry injection)', () => {
     const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-autonomy-'))
     writeFileSyncNode(joinNode(dir, 'autonomy-164795011.json'), '{broken', 'utf8')
     expect(await autonomyReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    rmSyncNode(dir, { recursive: true, force: true })
+  })
+
+  test('live message on in the config → one line asking for Russian step descriptions', async () => {
+    const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
+    writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }), 'utf8')
+    const env = { CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir, TOV_REMINDER_ENABLED: 'no' }
+    const line = liveStepsReminder(env)
+    expect(line).toContain('description')
+    expect(line).toContain('«Проверить состояние сервера»')
+    expect(line!.split('\n')).toHaveLength(1)
+    expect(await composeReminder(env)).toBe(`${reminderForChat('164795011')}\n\n${line}`)
+
+    // Switched off at runtime by /live off: the line goes away.
+    writeFileSyncNode(joinNode(dir, 'live-progress.json'), JSON.stringify({ switched_off: true }), 'utf8')
+    expect(liveStepsReminder(env)).toBeUndefined()
+    rmSyncNode(dir, { recursive: true, force: true })
+  })
+
+  test('live message off, a group chat, no state dir or a broken config → no line, no throw', () => {
+    const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
+    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: false } }), 'utf8')
+    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }), 'utf8')
+    expect(liveStepsReminder({ CHAT_ID: '-100123', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    expect(liveStepsReminder({ CHAT_ID: '164795011' })).toBeUndefined()
+    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir, TELEGRAM_LIVE_PROGRESS: '0' })).toBeUndefined()
+    writeFileSyncNode(joinNode(dir, 'config.json'), '{broken', 'utf8')
+    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
     rmSyncNode(dir, { recursive: true, force: true })
   })
 

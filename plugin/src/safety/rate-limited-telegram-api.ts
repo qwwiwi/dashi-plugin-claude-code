@@ -42,6 +42,7 @@
 import type { Logger } from '../log.js'
 import type {
   AnswerGuestQueryOpts,
+  BackgroundCallOpts,
   ChatAction,
   DownloadResult,
   EditOpts,
@@ -101,6 +102,9 @@ interface ChatState {
   // chat does not affect others. Worst-case per-chat stall is bounded by
   // `maxRetries * MAX_RETRY_AFTER_S`.
   tail: Promise<void>
+  // Foreground sends of this chat that wait in the FIFO or are in flight.
+  // While it is above zero no progress call goes out.
+  foreground: number
 }
 
 export interface RateLimitOptions {
@@ -162,6 +166,26 @@ export function isFloodGateError(err: unknown): err is FloodGateError {
   )
 }
 
+/**
+ * Local refusal of a `progress` call: a reply waits in this chat or the chat
+ * has no spare budget. Shaped like a 429 so the layers above treat it as a
+ * pause signal for a non-essential surface; nothing reached the API.
+ */
+export interface ProgressBusyError extends Error {
+  error_code: 429
+  description: string
+  parameters: { retry_after: number }
+  progress_busy: true
+}
+
+export function isProgressBusyError(err: unknown): err is ProgressBusyError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { progress_busy?: unknown }).progress_busy === true
+  )
+}
+
 function makeFloodGateError(method: string, remainingMs: number): FloodGateError {
   const retryAfter = Math.max(1, Math.ceil(remainingMs / 1000))
   const err = new Error(
@@ -174,7 +198,23 @@ function makeFloodGateError(method: string, remainingMs: number): FloodGateError
   return err
 }
 
+function makeProgressBusyError(method: string, retryAfterMs: number): ProgressBusyError {
+  const retryAfter = Math.max(1, Math.ceil(retryAfterMs / 1000))
+  const err = new Error(
+    `Too Many Requests: ${method} skipped locally, replies come first (retry after ${retryAfter})`,
+  ) as ProgressBusyError
+  err.error_code = 429
+  err.description = err.message
+  err.parameters = { retry_after: retryAfter }
+  err.progress_busy = true
+  return err
+}
+
 type CallMode = 'normal' | 'background'
+
+function isProgress(o: { progress?: boolean } | undefined): boolean {
+  return o?.progress === true
+}
 
 export function createRateLimitedTelegramApi(
   raw: TelegramApi,
@@ -200,9 +240,21 @@ export function createRateLimitedTelegramApi(
   // Bot-wide flood gate (layer 4): epoch ms until which Telegram told us to
   // back off. 0 / past = open. Only ever extended, never shortened.
   let floodUntil = 0
+  // The part of the gate that costs a user-facing call its retries: closed by
+  // every 429 except a short one on a progress call. A short 429 on a
+  // progress call (the live message) closes `floodUntil` only, and a reply
+  // made meanwhile waits it out (`progressQuietUntil`) with all its attempts.
+  // A long one (above MAX_RETRY_AFTER_S) is a ban like any other.
+  let strictUntil = 0
+  let progressQuietUntil = 0
 
-  function noteFlood(method: string, retryAfterS: number): void {
+  function noteFlood(method: string, retryAfterS: number, fromProgress = false): void {
     const until = now() + retryAfterS * 1000
+    if (fromProgress && retryAfterS <= MAX_RETRY_AFTER_S) {
+      if (until > progressQuietUntil) progressQuietUntil = until
+    } else if (until > strictUntil) {
+      strictUntil = until
+    }
     if (until > floodUntil) {
       floodUntil = until
       log.warn('telegram 429, flood gate closed', {
@@ -222,6 +274,7 @@ export function createRateLimitedTelegramApi(
       s = {
         bucket: makeBucket(cfg.perChatBurstCapacity, cfg.perChatRefillPerSec, now()),
         tail: Promise.resolve(),
+        foreground: 0,
       }
       chatState.set(chatId, s)
     }
@@ -266,7 +319,14 @@ export function createRateLimitedTelegramApi(
     if (mode === 'background' && gated > 0) {
       throw makeFloodGateError(method, gated)
     }
-    const maxAttempts = mode === 'background' || gated > 0 ? 1 : cfg.maxRetries
+    const strict = strictUntil - now() > 0
+    if (mode === 'normal' && !strict) {
+      // Telegram asked a progress call to back off: the reply honours the
+      // same retry_after before its first attempt and keeps every attempt.
+      const quiet = progressQuietUntil - now()
+      if (quiet > 0) await sleep(quiet)
+    }
+    const maxAttempts = mode === 'background' || strict ? 1 : cfg.maxRetries
     let attempt = 0
     let lastErr: unknown
     while (true) {
@@ -316,12 +376,47 @@ export function createRateLimitedTelegramApi(
     state.tail = new Promise<void>((r) => {
       release = r
     })
+    state.foreground += 1
     try {
       await prev.catch(() => {})
       await waitForCapacity(state)
       return await withRetry('send', op, mode)
     } finally {
+      state.foreground -= 1
       release()
+    }
+  }
+
+  // A progress call (the live message). It never enters the per-chat FIFO and
+  // never takes a token, so a reply neither waits for it nor finds the bucket
+  // short because of it. It goes out only when it is in nobody's way:
+  //   * the flood gate is open;
+  //   * no foreground send of this chat waits or is in flight;
+  //   * the chat bucket is full (no reply burst is draining) and the global
+  //     bucket is at least half full.
+  // Otherwise it is refused locally. One attempt, never retried; its own 429
+  // closes the gate for progress and background traffic.
+  async function runProgress<T>(chatId: string, method: string, op: () => Promise<T>): Promise<T> {
+    const gated = gateRemainingMs()
+    if (gated > 0) throw makeFloodGateError(method, gated)
+    const state = getChatState(chatId)
+    if (state.foreground > 0) throw makeProgressBusyError(method, 1000)
+    const t = now()
+    refill(state.bucket, t)
+    refill(globalBucket, t)
+    if (state.bucket.tokens < state.bucket.capacity) {
+      throw makeProgressBusyError(
+        method,
+        (state.bucket.capacity - state.bucket.tokens) / state.bucket.refillPerMs,
+      )
+    }
+    if (globalBucket.tokens < globalBucket.capacity / 2) throw makeProgressBusyError(method, 1000)
+    try {
+      return await op()
+    } catch (err) {
+      const r = parse429(err)
+      if (r !== null) noteFlood(method, r.retryAfter, true)
+      throw err
     }
   }
 
@@ -331,6 +426,9 @@ export function createRateLimitedTelegramApi(
       text: string,
       sendOpts: SendMessageOpts,
     ): Promise<{ message_id: number }> {
+      if (isProgress(sendOpts)) {
+        return runProgress(chatId, 'send', () => raw.sendMessage(chatId, text, sendOpts))
+      }
       return enqueueSend(
         chatId,
         () => raw.sendMessage(chatId, text, sendOpts),
@@ -346,7 +444,23 @@ export function createRateLimitedTelegramApi(
       chatId: string,
       messageId: number,
       rawMarkdown: string,
+      richEditOpts?: BackgroundCallOpts,
     ) {
+      // A background rich edit (the live message fold) obeys the flood gate
+      // like a background editMessageText: skipped while the gate is closed,
+      // one attempt, and its own 429 closes the gate.
+      if (isProgress(richEditOpts)) {
+        return runProgress(chatId, 'editRichMessage', () =>
+          raw.editRichMessage(chatId, messageId, rawMarkdown),
+        )
+      }
+      if (richEditOpts?.background === true) {
+        return withRetry(
+          'editRichMessage',
+          () => raw.editRichMessage(chatId, messageId, rawMarkdown),
+          'background',
+        )
+      }
       // Edits target a message already on screen — they do not create a new
       // one, so they do not go through the per-chat send queue. Pass straight
       // through, exactly like editMessageText does.
@@ -378,6 +492,11 @@ export function createRateLimitedTelegramApi(
       text: string,
       editOpts: EditOpts,
     ): Promise<void> {
+      if (isProgress(editOpts)) {
+        return runProgress(chatId, 'editMessageText', () =>
+          raw.editMessageText(chatId, messageId, text, editOpts),
+        )
+      }
       return withRetry(
         'editMessageText',
         () => raw.editMessageText(chatId, messageId, text, editOpts),
@@ -424,8 +543,19 @@ export function createRateLimitedTelegramApi(
       return raw.downloadFile(fileId, destDir)
     },
 
-    async deleteMessage(chatId: string, messageId: number): Promise<void> {
-      return withRetry('deleteMessage', () => raw.deleteMessage(chatId, messageId))
+    async deleteMessage(
+      chatId: string,
+      messageId: number,
+      deleteOpts?: BackgroundCallOpts,
+    ): Promise<void> {
+      if (isProgress(deleteOpts)) {
+        return runProgress(chatId, 'deleteMessage', () => raw.deleteMessage(chatId, messageId))
+      }
+      return withRetry(
+        'deleteMessage',
+        () => raw.deleteMessage(chatId, messageId),
+        deleteOpts?.background === true ? 'background' : 'normal',
+      )
     },
 
     async answerGuestQuery(

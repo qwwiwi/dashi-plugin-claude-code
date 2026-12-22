@@ -12,7 +12,9 @@
 #     [--permission-gate] [--gate-helper /abs/permission-gate-hook.ts] \
 #     [--policy-path /abs/permission-policy.yaml] \
 #     [--permission-request] [--permission-request-helper /abs/permission-request-hook.ts] \
-#     [--permission-request-timeout-ms 300000] [--no-permission-request]
+#     [--permission-request-timeout-ms 300000] [--no-permission-request] \
+#     [--live-progress | --no-live-progress] \
+#     [--live-sentences | --no-live-sentences]
 #
 # --permission-request registers the PermissionRequest hook: the dialogs
 # Claude Code itself raises go to the owner's Telegram chat as an Allow/Deny
@@ -24,6 +26,14 @@
 # hook (Allow/Deny via Telegram for a bypassPermissions session). The gate
 # hook reads TELEGRAM_WEBHOOK_TOKEN from the agent runtime env — never written
 # to settings.json.
+#
+# --live-progress registers the step feeders of the live "work progress"
+# message (async, scoped PreToolUse/PostToolUse + PreCompact). Without the flag
+# the plugin config decides (live_progress.enabled); --no-live-progress removes
+# them. Only entries with the installer's own marker are touched.
+# --live-sentences is EXPERIMENTAL and off by default: it adds the
+# MessageDisplay feeder (a sentence may arrive after the step it precedes).
+# A re-run without it keeps an earlier opt-in; --no-live-sentences removes it.
 #
 # Hard rules:
 #   * The bearer token (TELEGRAM_WEBHOOK_TOKEN) is NEVER written to
@@ -46,6 +56,7 @@ PERMISSION_REQUEST_HELPER=""
 PERMISSION_REQUEST_TIMEOUT_MS=""
 PERMISSION_REQUEST_TIMEOUT_SET=""
 NO_PERMISSION_REQUEST=""
+LIVE_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -75,8 +86,10 @@ while [ $# -gt 0 ]; do
       PERMISSION_REQUEST_TIMEOUT_MS="$2"; PERMISSION_REQUEST_TIMEOUT_SET="1"; shift 2;;
     --no-permission-request)
       NO_PERMISSION_REQUEST="1"; shift 1;;
+    --live-progress|--no-live-progress|--live-sentences|--no-live-sentences)
+      LIVE_ARGS+=("$1"); shift 1;;
     -h|--help)
-      sed -n 's/^# \{0,1\}//p' "$0" | head -n 26
+      sed -n 's/^# \{0,1\}//p' "$0" | head -n 36
       exit 0;;
     *)
       echo "install-hooks.sh: unknown arg '$1'" >&2
@@ -160,6 +173,10 @@ elif [ -n "$PERMISSION_REQUEST" ] || [ -n "$PERMISSION_REQUEST_HELPER" ]; then
   if [ -n "$PERMISSION_REQUEST_TIMEOUT_SET" ]; then
     ARGS+=(--permission-request-timeout-ms "$PERMISSION_REQUEST_TIMEOUT_MS")
   fi
+fi
+
+if [ "${#LIVE_ARGS[@]}" -gt 0 ]; then
+  ARGS+=("${LIVE_ARGS[@]}")
 fi
 
 # Ensure the parent dir exists so `bun` can write the file atomically.

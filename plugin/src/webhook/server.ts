@@ -21,6 +21,7 @@ import { redactToken } from '../config.js'
 import type { Logger } from '../log.js'
 import { writeDeadLetter } from '../state/store.js'
 import {
+  ClaudeLiveHookPayloadSchema,
   WebhookPayloadSchema,
   type WebhookPayload,
 } from '../schemas.js'
@@ -128,9 +129,27 @@ export interface TaskRealityMirrorForWebhook {
   onTaskEvent(chatId: string, event: TaskMirrorEvent, opts?: { cwd?: string }): void
 }
 
+// The live message seen from the hook route: the two events only it consumes.
+// Both calls are synchronous and must not throw (the route guards anyway).
+export interface LiveHookSink {
+  handleDisplayText(
+    chatId: string,
+    chunk: { messageId: string; delta: string; subagent?: boolean; turnId?: string },
+  ): void
+  handleCompact(chatId: string, turnId?: string): void
+  // An event of a live-message feeder (`hook_source: "live"`). Optional so a
+  // sink that only takes the two events above stays valid.
+  handleEvent?(chatId: string, event: ReturnType<typeof toActivityEvent>): void
+}
+
+// Marker a live-message feeder puts on its payload (see post-hook.ts).
+export const LIVE_HOOK_SOURCE = 'live'
+
 export interface WebhookDeps {
   mcpServer: McpServer
   config: AppConfig
+  // Optional: without it MessageDisplay / PreCompact are accepted and dropped.
+  liveHooks?: LiveHookSink
   statePaths: StatePaths
   log: Logger
   // Optional — if absent, hook-event payloads are accepted but no Telegram
@@ -429,6 +448,48 @@ async function handleRequest(
     return
   }
 
+  // MessageDisplay / PreCompact feed only the live message. They are taken
+  // here, before the general schema, so no other consumer ever sees them, and
+  // they always end in a 200: a hook must never learn about a display problem.
+  const liveHook = ClaudeLiveHookPayloadSchema.safeParse(parsed)
+  if (liveHook.success) {
+    const hook = liveHook.data
+    if (!chatIdAllowed(config, hook.chatId)) {
+      log.warn('webhook chatId not in allowlist', { chat_id: hook.chatId })
+      reply(res, 403, { error: 'chatId not in allowlist' })
+      return
+    }
+    if (hook.agentId !== undefined && hook.agentId !== DEFAULT_AGENT_ID) {
+      reply(res, 404, { error: `agent '${hook.agentId}' not found` })
+      return
+    }
+    try {
+      const subagent = hook.agent_id !== undefined
+      const promptId = (hook as { prompt_id?: unknown }).prompt_id
+      const turnId = typeof promptId === 'string' && promptId !== '' ? promptId : undefined
+      if (hook.hook_event_name === 'MessageDisplay') {
+        const delta = hook.delta ?? hook.text ?? ''
+        if (delta.length > 0) {
+          deps.liveHooks?.handleDisplayText(hook.chatId, {
+            messageId: hook.message_id ?? hook.session_id,
+            delta,
+            ...(subagent ? { subagent: true } : {}),
+            ...(turnId !== undefined ? { turnId } : {}),
+          })
+        }
+      } else if (!subagent) {
+        deps.liveHooks?.handleCompact(hook.chatId, turnId)
+      }
+    } catch (err) {
+      log.warn('live hook dispatch failed (ignored)', {
+        hook: hook.hook_event_name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
   // Validate schema.
   let payload: WebhookPayload
   try {
@@ -458,6 +519,25 @@ async function handleRequest(
 
   // Branch on payload variant. Discriminator was set by the Zod transform
   // so we don't have to re-sniff fields here.
+  if (payload.kind === 'claude_hook' && payload.hook_source === LIVE_HOOK_SOURCE) {
+    // An event of a live-message feeder. Those feeders exist only for the live
+    // message and fire on far more tool calls than the ordinary ones, so the
+    // event goes to the live message and to nothing else: not to the classic
+    // status bubble or progress card, the HUD, the memory writer or the task
+    // surfaces. With the live message absent or off it is dropped. Always 200:
+    // a hook must never learn about a display problem.
+    try {
+      deps.liveHooks?.handleEvent?.(payload.chatId, toActivityEvent(payload))
+    } catch (err) {
+      log.warn('live feeder dispatch failed (ignored)', {
+        hook: payload.hook_event_name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
   if (payload.kind === 'claude_hook') {
     try {
       deps.onHookEvent?.(String(payload.chatId))

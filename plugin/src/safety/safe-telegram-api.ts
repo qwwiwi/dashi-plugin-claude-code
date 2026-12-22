@@ -21,6 +21,7 @@
 import type { Logger } from '../log.js'
 import type {
   AnswerGuestQueryOpts,
+  BackgroundCallOpts,
   ChatAction,
   DownloadResult,
   EditOpts,
@@ -239,6 +240,7 @@ export function createSafeTelegramApi(
       chatId: string,
       messageId: number,
       rawMarkdown: string,
+      richEditOpts?: BackgroundCallOpts,
     ): Promise<EditRichMessageResult> {
       // Mirrors sendRichMessage's contract exactly — see that method for the
       // reasoning behind each branch. Differences are called out inline.
@@ -247,7 +249,7 @@ export function createSafeTelegramApi(
       }
       const redacted = redactSecrets(rawMarkdown, extraSecrets)
       try {
-        return await raw.editRichMessage(chatId, messageId, redacted)
+        return await raw.editRichMessage(chatId, messageId, redacted, richEditOpts)
       } catch (err) {
         // "Message is not modified" is a SUCCESSFUL no-op: the message on
         // screen already shows exactly this rich body. Falling through to a
@@ -356,8 +358,12 @@ export function createSafeTelegramApi(
       return raw.downloadFile(fileId, destDir)
     },
 
-    async deleteMessage(chatId: string, messageId: number): Promise<void> {
-      return raw.deleteMessage(chatId, messageId)
+    async deleteMessage(
+      chatId: string,
+      messageId: number,
+      deleteOpts?: BackgroundCallOpts,
+    ): Promise<void> {
+      return raw.deleteMessage(chatId, messageId, deleteOpts)
     },
 
     async answerGuestQuery(

@@ -150,12 +150,20 @@ export interface SendMessageOpts {
   // window. Consumed and STRIPPED by createReliableTelegramApi; never reaches
   // the wire.
   skipOutboundStamp?: boolean
+  // Deliver without a sound (Bot API disable_notification). Used by the live
+  // message, which must not ping the owner.
+  disable_notification?: boolean
   // Non-essential surface (tmux mirror, status bubble, progress card). While
   // the bot-wide flood gate is closed (an active 429 retry_after) the
   // rate-limited layer skips the call WITHOUT touching the API and throws a
   // locally-built 429; it is also never 429-retried in-process. The raw
   // grammY adapter builds its params explicitly, so this never hits the wire.
   background?: boolean
+  // The live message (always together with background). The rate-limited
+  // layer keeps such a call OUT of the per-chat foreground queue: it goes out
+  // only when no reply waits and the chat has spare budget, takes no token a
+  // reply needs, and its own 429 never costs a reply its retries.
+  progress?: boolean
 }
 
 export interface EditOpts {
@@ -169,6 +177,17 @@ export interface EditOpts {
   reply_markup?: InlineKeyboardLike
   // Non-essential edit (mirror / status / progress). See SendMessageOpts.background.
   background?: boolean
+  // The live message. See SendMessageOpts.progress.
+  progress?: boolean
+}
+
+// Options for calls made by a non-essential surface (the live message).
+// `background` has the meaning of SendMessageOpts.background: skipped while
+// the flood gate is closed and never 429-retried in-process.
+export interface BackgroundCallOpts {
+  background?: boolean
+  // The live message. See SendMessageOpts.progress.
+  progress?: boolean
 }
 
 export interface SendDocumentOpts {
@@ -265,6 +284,7 @@ export interface TelegramApi {
     chatId: string,
     messageId: number,
     rawMarkdown: string,
+    opts?: BackgroundCallOpts,
   ): Promise<EditRichMessageResult>
   editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void>
   // Bot API sendWidget (2026-11-09): an HTML widget with state (chat_data).
@@ -280,7 +300,7 @@ export interface TelegramApi {
   sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   downloadFile(fileId: string, destDir: string): Promise<DownloadResult>
-  deleteMessage(chatId: string, messageId: number): Promise<void>
+  deleteMessage(chatId: string, messageId: number, opts?: BackgroundCallOpts): Promise<void>
   // Guest Mode: answer a guest @-mention exactly once. Telegram's contract
   // takes an InlineQueryResult; we constrain the surface to a text article
   // — the only shape the reply tool emits — so stubs stay trivial.
@@ -330,6 +350,9 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       }
       if (opts.reply_markup !== undefined) {
         other.reply_markup = opts.reply_markup
+      }
+      if (opts.disable_notification === true) {
+        other.disable_notification = true
       }
       const sent = await bot.api.sendMessage(chatId, text, other)
       return { message_id: sent.message_id }

@@ -3,7 +3,7 @@
 // flow is exercised.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -30,7 +30,10 @@ function readJson(): Record<string, unknown> {
   return JSON.parse(readFileSync(settings, 'utf8')) as Record<string, unknown>
 }
 
-function runInstall(extraArgs: string[] = []): { code: number; stderr: string } {
+function runInstall(
+  extraArgs: string[] = [],
+  extraEnv: Record<string, string> = {},
+): { code: number; stderr: string } {
   // The install script invokes `bun` to run patch-claude-settings.ts. In some
   // test runners `~/.bun/bin` is not on PATH, so prepend it explicitly. We
   // also accept BUN_INSTALL_BIN override for CI.
@@ -47,7 +50,7 @@ function runInstall(extraArgs: string[] = []): { code: number; stderr: string } 
       '--agent-id', 'dashi-channel',
       ...extraArgs,
     ],
-    { encoding: 'utf8', env: { ...process.env, PATH: pathPrefix } },
+    { encoding: 'utf8', env: { ...process.env, PATH: pathPrefix, ...extraEnv } },
   )
   return { code: r.status ?? -1, stderr: r.stderr }
 }
@@ -522,5 +525,254 @@ describe('hasWideDashiFeeder', () => {
         },
       }),
     ).toBe(false)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────
+// Live message feeders: the step stream (PreToolUse / PostToolUse / PreCompact)
+// is opt-in, scoped to the tools that make a step and never blocks a tool call.
+// ─────────────────────────────────────────────────────────────────────
+
+const LIVE_MARKER = 'dashi-live-progress-hook'
+const BASE_OPTS = {
+  settingsPath: '/tmp/x',
+  chatId: '1',
+  webhookUrl: 'http://x',
+  helperPath: '/tmp/post-hook.ts',
+}
+
+interface PatchedEntry {
+  marker?: string
+  matcher?: string
+  hooks: Array<{ type: string; command: string; async?: boolean }>
+}
+type PatchedHooks = Record<string, PatchedEntry[] | undefined>
+
+function patchedHooks(out: unknown): PatchedHooks {
+  return (out as { hooks: PatchedHooks }).hooks
+}
+
+describe('applyPatch (pure) — live message feeders', () => {
+  test('default: no step feeder on PreToolUse, no PreCompact, no MessageDisplay', () => {
+    const hooks = patchedHooks(applyPatch({}, BASE_OPTS))
+    expect(hooks.PreToolUse).toBeUndefined()
+    expect(hooks.PreCompact).toBeUndefined()
+    expect(hooks.MessageDisplay).toBeUndefined()
+    expect(hooks.PostToolUse).toHaveLength(1)
+  })
+
+  test('liveProgress: scoped async step feeders on PreToolUse and PostToolUse, plus PreCompact', () => {
+    const hooks = patchedHooks(applyPatch({}, { ...BASE_OPTS, liveProgress: true }))
+    const pre = hooks.PreToolUse!
+    expect(pre).toHaveLength(1)
+    expect(pre[0]!.marker).toBe(LIVE_MARKER)
+    expect(pre[0]!.hooks[0]!.async).toBe(true)
+    expect(pre[0]!.hooks[0]!.command).toContain('/tmp/post-hook.ts')
+    const matcher = pre[0]!.matcher!
+    // Tools that make a step, and the channel tools that close a segment.
+    for (const tool of ['Bash', 'Edit', 'Write', 'WebFetch', 'Agent', 'TaskCreate', 'mcp__.*']) {
+      expect(matcher.split('|')).toContain(tool)
+    }
+    // Reads and lookups never spawn the feeder.
+    for (const tool of ['Read', 'Grep', 'Glob', 'ToolSearch', '.*']) {
+      expect(matcher.split('|')).not.toContain(tool)
+    }
+
+    // PostToolUse: the task feeder stays as it was; the live feeder covers the
+    // rest, so no tool fires two feeders.
+    const post = hooks.PostToolUse!
+    expect(post).toHaveLength(2)
+    expect(post[0]!.matcher).toBe('TaskCreate|TaskUpdate|TodoWrite')
+    expect(post[0]!.hooks[0]!.async).toBeUndefined()
+    expect(post[1]!.marker).toBe(LIVE_MARKER)
+    expect(post[1]!.hooks[0]!.async).toBe(true)
+    for (const tool of ['TaskCreate', 'TaskUpdate', 'TodoWrite']) {
+      expect(post[1]!.matcher!.split('|')).not.toContain(tool)
+    }
+    expect(post[1]!.matcher!.split('|')).toContain('Bash')
+
+    expect(hooks.PreCompact).toHaveLength(1)
+    expect(hooks.PreCompact![0]!.marker).toBe(LIVE_MARKER)
+    expect(hooks.PreCompact![0]!.hooks[0]!.async).toBe(true)
+    expect(hooks.MessageDisplay).toBeUndefined()
+    expect(JSON.stringify(hooks)).not.toContain('TELEGRAM_WEBHOOK_TOKEN')
+  })
+
+  test('liveSentences adds the MessageDisplay feeder, and only with the flag', () => {
+    const hooks = patchedHooks(applyPatch({}, { ...BASE_OPTS, liveProgress: true, liveSentences: true }))
+    expect(hooks.MessageDisplay).toHaveLength(1)
+    expect(hooks.MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
+    expect(hooks.MessageDisplay![0]!.hooks[0]!.async).toBe(true)
+  })
+
+  test('the permission gate stays first on PreToolUse', () => {
+    const hooks = patchedHooks(
+      applyPatch({}, { ...BASE_OPTS, liveProgress: true, permissionGateHelperPath: '/tmp/gate.ts' }),
+    )
+    expect(hooks.PreToolUse!.map((e) => e.marker)).toEqual(['dashi-permission-gate-hook', LIVE_MARKER])
+  })
+
+  test('a re-run replaces the live feeders; a run without the flag removes them', () => {
+    const opts = { ...BASE_OPTS, liveProgress: true, liveSentences: true }
+    const once = applyPatch({}, opts)
+    const twice = applyPatch(once, opts)
+    expect(twice).toEqual(once)
+    const off = patchedHooks(applyPatch(twice, BASE_OPTS))
+    expect(off.PreToolUse).toBeUndefined()
+    expect(off.PreCompact).toBeUndefined()
+    expect(off.MessageDisplay).toBeUndefined()
+    expect(off.PostToolUse).toHaveLength(1)
+  })
+
+  test('unrelated hooks on the live events survive', () => {
+    const foreign = { matcher: 'Bash', hooks: [{ type: 'command' as const, command: 'other-tool' }] }
+    const hooks = patchedHooks(
+      applyPatch({ hooks: { PreToolUse: [foreign], PreCompact: [foreign] } }, { ...BASE_OPTS, liveProgress: true }),
+    )
+    expect(hooks.PreToolUse![0]).toEqual(foreign)
+    expect(hooks.PreCompact![0]).toEqual(foreign)
+  })
+
+  test('a live step feeder is not reported as an old wide install', async () => {
+    const { hasWideDashiFeeder } = await import('../../scripts/patch-claude-settings.js')
+    expect(hasWideDashiFeeder(applyPatch({}, { ...BASE_OPTS, liveProgress: true }))).toBe(false)
+  })
+})
+
+describe('install-hooks.sh — live message flags', () => {
+  test('--live-progress registers the step feeders; --live-sentences adds MessageDisplay', () => {
+    expect(runInstall(['--live-progress']).code).toBe(0)
+    let hooks = patchedHooks(readJson())
+    expect(hooks.PreToolUse![0]!.marker).toBe(LIVE_MARKER)
+    expect(hooks.MessageDisplay).toBeUndefined()
+
+    expect(runInstall(['--live-progress', '--live-sentences']).code).toBe(0)
+    hooks = patchedHooks(readJson())
+    expect(hooks.MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
+  })
+
+  test('without a flag the plugin config decides: live_progress.enabled keeps the step feeders', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }))
+    expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    expect(patchedHooks(readJson()).PreToolUse![0]!.marker).toBe(LIVE_MARKER)
+
+    // --no-live-progress wins over the config.
+    expect(runInstall(['--no-live-progress'], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    expect(patchedHooks(readJson()).PreToolUse).toBeUndefined()
+
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: false } }))
+    expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    expect(patchedHooks(readJson()).PreToolUse).toBeUndefined()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────
+// Review 4bfc. B5: on the two events the live message added, the installer
+// touches only entries that carry its own marker. N3: a re-run keeps an
+// explicit opt-in to sentences. B4: a live feeder marks its payloads.
+// ─────────────────────────────────────────────────────────────────────
+
+describe('applyPatch (pure) — only our own entries on the live-only events (B5)', () => {
+  // Somebody else's hook whose helper happens to be called post-hook.ts too.
+  const foreignSameName = {
+    hooks: [{ type: 'command' as const, command: 'bun /opt/other-product/post-hook.ts' }],
+  }
+
+  test('a default install keeps an unrelated MessageDisplay / PreCompact hook with the same helper name', () => {
+    const hooks = patchedHooks(
+      applyPatch({ hooks: { MessageDisplay: [foreignSameName], PreCompact: [foreignSameName] } }, BASE_OPTS),
+    )
+    expect(hooks.MessageDisplay).toEqual([foreignSameName])
+    expect(hooks.PreCompact).toEqual([foreignSameName])
+  })
+
+  test('with the live message on it stays next to our feeder, and removal takes only ours', () => {
+    const on = applyPatch(
+      { hooks: { MessageDisplay: [foreignSameName], PreCompact: [foreignSameName] } },
+      { ...BASE_OPTS, liveProgress: true, liveSentences: true },
+    )
+    expect(patchedHooks(on).MessageDisplay!.map((e) => e.marker)).toEqual([undefined, LIVE_MARKER])
+    expect(patchedHooks(on).PreCompact!.map((e) => e.marker)).toEqual([undefined, LIVE_MARKER])
+    const off = patchedHooks(applyPatch(on, BASE_OPTS))
+    expect(off.MessageDisplay).toEqual([foreignSameName])
+    expect(off.PreCompact).toEqual([foreignSameName])
+  })
+
+  test('with the feature off the two events are not touched at all', () => {
+    const before = {
+      hooks: {
+        MessageDisplay: [foreignSameName, { marker: 'someone-else', hooks: [] }],
+        PreCompact: [foreignSameName],
+      },
+    }
+    const after = patchedHooks(applyPatch(before, BASE_OPTS))
+    expect(after.MessageDisplay).toEqual(before.hooks.MessageDisplay)
+    expect(after.PreCompact).toEqual(before.hooks.PreCompact)
+  })
+})
+
+describe('applyPatch (pure) — the sentence opt-in on a re-run (N3)', () => {
+  test('a re-run without the sentence flag keeps an earlier explicit opt-in', () => {
+    const once = applyPatch({}, { ...BASE_OPTS, liveProgress: true, liveSentences: true })
+    const again = patchedHooks(applyPatch(once, { ...BASE_OPTS, liveProgress: true }))
+    expect(again.MessageDisplay).toHaveLength(1)
+    expect(again.MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
+  })
+
+  test('without an earlier opt-in a re-run installs no MessageDisplay hook', () => {
+    const once = applyPatch({}, { ...BASE_OPTS, liveProgress: true })
+    expect(patchedHooks(applyPatch(once, { ...BASE_OPTS, liveProgress: true })).MessageDisplay).toBeUndefined()
+  })
+
+  test('an explicit no removes it; so does switching the live message off', () => {
+    const once = applyPatch({}, { ...BASE_OPTS, liveProgress: true, liveSentences: true })
+    expect(
+      patchedHooks(applyPatch(once, { ...BASE_OPTS, liveProgress: true, liveSentences: false })).MessageDisplay,
+    ).toBeUndefined()
+    expect(patchedHooks(applyPatch(once, BASE_OPTS)).MessageDisplay).toBeUndefined()
+  })
+})
+
+describe('applyPatch (pure) — a live feeder marks its payloads (B4)', () => {
+  test('every live entry sets the source, the ordinary feeders do not', () => {
+    const hooks = patchedHooks(applyPatch({}, { ...BASE_OPTS, liveProgress: true, liveSentences: true }))
+    for (const event of ['PreToolUse', 'PostToolUse', 'PreCompact', 'MessageDisplay']) {
+      for (const entry of hooks[event] ?? []) {
+        const command = entry.hooks[0]!.command
+        expect(command.includes("TELEGRAM_HOOK_SOURCE='live'")).toBe(entry.marker === LIVE_MARKER)
+      }
+    }
+    expect(hooks.Stop![0]!.hooks[0]!.command).not.toContain('TELEGRAM_HOOK_SOURCE')
+  })
+})
+
+describe('install-hooks.sh — the sentence flag is experimental and survives a re-run (N3)', () => {
+  test('a config-driven re-run keeps the MessageDisplay hook; --no-live-sentences removes it', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }))
+    const env = { TELEGRAM_STATE_DIR: stateDir }
+
+    // Without the flag: no MessageDisplay hook.
+    expect(runInstall([], env).code).toBe(0)
+    expect(patchedHooks(readJson()).MessageDisplay).toBeUndefined()
+
+    expect(runInstall(['--live-sentences'], env).code).toBe(0)
+    expect(patchedHooks(readJson()).MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
+    // The re-run the installer docs describe: same arguments, no live flags.
+    expect(runInstall([], env).code).toBe(0)
+    expect(patchedHooks(readJson()).MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
+
+    expect(runInstall(['--no-live-sentences'], env).code).toBe(0)
+    expect(patchedHooks(readJson()).MessageDisplay).toBeUndefined()
+    expect(patchedHooks(readJson()).PreToolUse![0]!.marker).toBe(LIVE_MARKER)
+  })
+
+  test('the help marks --live-sentences as experimental', () => {
+    const help = spawnSync('bash', [INSTALL_SH, '--help'], { encoding: 'utf8' })
+    expect(help.status).toBe(0)
+    expect(help.stdout).toMatch(/--live-sentences.*experimental/i)
   })
 })

@@ -37,6 +37,8 @@ export const ChatPolicySchema = z
     mode: z.enum(['private', 'public']),
     streaming: z.enum(['progress', 'off']),
     tmux_mirror: z.boolean(),
+    // Live message (silent steps, folded into one line). Absent = off.
+    live_progress: z.boolean().optional(),
     edit_message_progress: z.boolean(),
     delivery: z.enum(['streamed', 'final_only']),
     persona_file: z.string().min(1),
@@ -363,4 +365,18 @@ export function shouldMirrorTmuxForChat(
   const entry = policy.chats[chatId]
   if (entry === undefined) return false
   return entry.tmux_mirror === true
+}
+
+// Fail-CLOSED live message gate for a chat, the same shape as
+// shouldMirrorTmuxForChat. Without multichat (policy `null`) the caller's own
+// owner-chat check decides; with multichat the chat must be listed and carry
+// `live_progress: true`.
+export function shouldLiveProgressForChat(
+  policy: MultichatPolicy | null,
+  chatId: string,
+): boolean {
+  if (policy === null) return true
+  const entry = policy.chats[chatId]
+  if (entry === undefined) return false
+  return entry.live_progress === true
 }
