@@ -1590,6 +1590,7 @@ try {
     sessionInfo: sessionInfoStore,
     contextHud,
     progressReporter,
+    liveHooks: liveProgress,
     taskMirror,
     ...(taskRealityMirror !== undefined ? { taskRealityMirror } : {}),
     watcher: inboundWatcher,

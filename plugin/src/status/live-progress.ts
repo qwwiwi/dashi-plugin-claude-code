@@ -37,6 +37,8 @@ import {
   renderFoldedHtml,
   renderFoldedRich,
   renderWorking,
+  sentenceFromText,
+  STEP_LABEL_COMPACT,
   stepLabel,
   totalSteps,
   type LiveItem,
@@ -112,6 +114,12 @@ const DEFAULT_FLOOD_PAUSE_MS = 30_000
 // reported its end (a failed call has no PostToolUse) is treated as finished.
 const STALE_RUNNING_MS = 1500
 const HOUR_MS = 60 * 60 * 1000
+// Displayed text kept while it waits for the tool call that proves it was not
+// the answer: a bound per message and on the number of messages.
+const PENDING_TEXT_MAX_CHARS = 4000
+const PENDING_TEXT_MAX_MESSAGES = 4
+// Ends of tools whose start has not arrived yet (async feeders can swap them).
+const EARLY_ENDS_MAX = 32
 const MINUTE_MS = 60 * 1000
 
 interface StepState {
@@ -155,6 +163,16 @@ interface ChatState {
   pausedUntilMs: number
   pump: Promise<void> | null
   wake: (() => void) | null
+  // Displayed text by message id, in arrival order, not yet shown anywhere.
+  pendingText: Map<string, string>
+  earlyEnds: string[]
+}
+
+/** One chunk of text the model displayed (the MessageDisplay hook). */
+export interface DisplayTextChunk {
+  readonly messageId: string
+  readonly delta: string
+  readonly subagent?: boolean
 }
 
 interface OpenRecord {
@@ -167,6 +185,19 @@ interface PersistedState {
   version: 1
   switched_off: boolean
   open: OpenRecord[]
+}
+
+// Text reduced to what a reader would compare: no markup, one case, single spaces.
+function comparable(text: string): string {
+  return text.replace(/[*_#>`]+/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+// A shown sentence counts as repeated when every sentence of it is in the reply.
+function sentenceRepeated(shown: string, reply: string): boolean {
+  const parts = comparable(shown.replace(/…$/, ''))
+    .split(/(?<=[.!?])\s+/)
+    .filter((part) => part.length > 0)
+  return parts.length > 0 && parts.every((part) => reply.includes(part))
 }
 
 type CallOutcome = 'ok' | 'flood' | 'gone' | 'failed'
@@ -231,6 +262,7 @@ export class LiveProgress {
       if (!on) {
         for (const chat of this.chats.values()) {
           chat.armed = false
+          chat.pendingText.clear()
           this.closeSegment(chat)
         }
       }
@@ -250,6 +282,8 @@ export class LiveProgress {
     try {
       if (!this.enabledFor(chatId)) return
       const chat = this.chatState(chatId)
+      // Text still waiting belongs to what was said before this message.
+      chat.pendingText.clear()
       this.closeSegment(chat)
       chat.armed = true
     } catch (err) {
@@ -272,6 +306,8 @@ export class LiveProgress {
         case 'session_stop':
           if (event.subagent === true) break
           chat.armed = false
+          // Text with no tool call after it was the final answer.
+          chat.pendingText.clear()
           this.closeSegment(chat)
           break
         case 'reasoning':
@@ -282,6 +318,40 @@ export class LiveProgress {
       }
     } catch (err) {
       this.warn('live event failed (ignored)', err, chatId)
+    }
+  }
+
+  /**
+   * Text the model displayed. It is only remembered here: it becomes a
+   * sentence of the live message when a tool call follows it, and is dropped
+   * when a reply or the end of the turn shows it was the answer.
+   */
+  handleDisplayText(chatId: string, chunk: DisplayTextChunk): void {
+    try {
+      if (chunk.subagent === true) return
+      if (!this.enabledFor(chatId)) return
+      const chat = this.chatState(chatId)
+      if (!chat.armed) return
+      const known = chat.pendingText.get(chunk.messageId)
+      if (known === undefined && chat.pendingText.size >= PENDING_TEXT_MAX_MESSAGES) {
+        const oldest = chat.pendingText.keys().next()
+        if (oldest.done !== true) chat.pendingText.delete(oldest.value)
+      }
+      chat.pendingText.set(chunk.messageId, `${known ?? ''}${chunk.delta}`.slice(0, PENDING_TEXT_MAX_CHARS))
+    } catch (err) {
+      this.warn('live text failed (ignored)', err, chatId)
+    }
+  }
+
+  /** The session is compacting its context: one step in plain words. */
+  handleCompact(chatId: string): void {
+    try {
+      if (!this.enabledFor(chatId)) return
+      const chat = this.chatState(chatId)
+      if (!chat.armed) return
+      this.addStep(chat, STEP_LABEL_COMPACT, false, `compact_${this.now()}`)
+    } catch (err) {
+      this.warn('live compact failed (ignored)', err, chatId)
     }
   }
 
@@ -313,6 +383,8 @@ export class LiveProgress {
         pausedUntilMs: 0,
         pump: null,
         wake: null,
+        pendingText: new Map(),
+        earlyEnds: [],
       }
       this.chats.set(chatId, chat)
     }
@@ -336,17 +408,37 @@ export class LiveProgress {
       return
     }
     if (toolName.startsWith(CHANNEL_TOOL_PREFIX)) {
-      if (CHANNEL_TOOLS_THAT_POST.has(toolName)) this.closeSegment(chat)
+      if (CHANNEL_TOOLS_THAT_POST.has(toolName)) {
+        // Text right before a reply is the reply; a sentence already shown
+        // that the reply repeats must not be read twice.
+        chat.pendingText.clear()
+        this.dropRepeatedSentences(chat.segment, toolInput)
+        this.closeSegment(chat)
+      }
       return
     }
     if (QUIET_TOOL_NAMES.has(toolName) || QUIET_TOOL_PREFIXES.some((p) => toolName.startsWith(p))) return
     if (!chat.armed) return
 
+    const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
+    this.addStep(chat, stepLabel(toolName, input), isHelperTool(toolName), toolUseId)
+  }
+
+  private addStep(chat: ChatState, label: string, helper: boolean, toolUseId: string): void {
     const now = this.now()
     const segment = chat.segment ?? this.openSegment(chat, now)
-    const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
-    const label = stepLabel(toolName, input)
-    const helper = isHelperTool(toolName)
+
+    // A tool call follows the waiting text, so it was not the answer.
+    for (const raw of chat.pendingText.values()) {
+      const text = sentenceFromText(raw)
+      if (text !== undefined) segment.items.push({ kind: 'sentence', text })
+    }
+    chat.pendingText.clear()
+
+    // The end of this call may have overtaken its start.
+    const early = chat.earlyEnds.indexOf(toolUseId)
+    if (early >= 0) chat.earlyEnds.splice(early, 1)
+    const running = early >= 0 ? [] : [toolUseId]
 
     // A tool that never reported its end is finished once the next one starts.
     for (const item of segment.items) {
@@ -357,7 +449,7 @@ export class LiveProgress {
     const last = segment.items[segment.items.length - 1]
     if (last !== undefined && last.kind === 'step' && last.label === label && !helper && !last.helper) {
       last.count += 1
-      last.running.add(toolUseId)
+      for (const id of running) last.running.add(id)
       last.lastStartAtMs = now
     } else {
       segment.items.push({
@@ -366,7 +458,7 @@ export class LiveProgress {
         helper,
         count: 1,
         subActions: 0,
-        running: new Set([toolUseId]),
+        running: new Set(running),
         lastStartAtMs: now,
       })
     }
@@ -374,13 +466,27 @@ export class LiveProgress {
   }
 
   private onToolEnd(chat: ChatState, toolUseId: string): void {
-    const segment = chat.segment
-    if (segment === null) return
-    for (const item of segment.items) {
+    for (const item of chat.segment?.items ?? []) {
       if (item.kind === 'step' && item.running.delete(toolUseId)) {
         this.markDirty(chat)
         return
       }
+    }
+    chat.earlyEnds.push(toolUseId)
+    if (chat.earlyEnds.length > EARLY_ENDS_MAX) chat.earlyEnds.shift()
+  }
+
+  private dropRepeatedSentences(segment: Segment | null, toolInput: Record<string, unknown>): void {
+    if (segment === null) return
+    const raw = toolInput !== null && typeof toolInput === 'object' ? toolInput.text : undefined
+    if (typeof raw !== 'string' || raw.length === 0) return
+    const reply = comparable(raw)
+    const kept = segment.items.filter(
+      (item) => item.kind !== 'sentence' || !sentenceRepeated(item.text, reply),
+    )
+    if (kept.length !== segment.items.length) {
+      segment.items = kept
+      segment.dirty = true
     }
   }
 

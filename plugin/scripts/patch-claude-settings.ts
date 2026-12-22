@@ -42,6 +42,12 @@ const REMINDER_MARKER = 'dashi-channel-reminder-hook'
 // the legacy entry in place + append the marked one, firing the hook
 // twice (review §6).
 const HELPER_PATH_FINGERPRINT = 'post-hook.ts'
+// Live-message feeders (the "work progress" message). Distinct marker so the
+// narrow notification feeders above stay exactly as they were and the wide-
+// feeder warning can tell a scoped live feeder from an old `.*` install.
+// Only added with --live-progress (or live_progress.enabled in the plugin
+// config); every entry is `async` so a tool call never waits for the feeder.
+const LIVE_MARKER = 'dashi-live-progress-hook'
 
 // All hook events we TOUCH — we filter our own (marker / legacy / gate) entries
 // out of each and rebuild. PreToolUse is iterated so the permission-gate hook
@@ -55,7 +61,37 @@ const HOOK_EVENTS = [
   'Stop',
 ] as const
 
-type HookEvent = (typeof HOOK_EVENTS)[number]
+// Events that carry only live-message feeders. We strip our entries from them
+// on every run, so a run without the flag removes a previous registration.
+const LIVE_ONLY_EVENTS = ['PreCompact', 'MessageDisplay'] as const
+
+type HookEvent = (typeof HOOK_EVENTS)[number] | (typeof LIVE_ONLY_EVENTS)[number]
+
+// Tools that become a step of the live message, plus every MCP tool (the
+// channel's own reply tools close a segment). Reads and lookups (Read / Grep /
+// Glob / ToolSearch) are left out on purpose: they are the bulk of tool calls
+// and never make a step, so they must not spawn a feeder process.
+const TASK_TOOLS = ['TaskCreate', 'TaskUpdate', 'TodoWrite'] as const
+const LIVE_STEP_TOOLS = [
+  'Bash',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'Agent',
+  'Task',
+  ...TASK_TOOLS,
+  'Skill',
+  'mcp__.*',
+] as const
+const LIVE_PRE_MATCHER = LIVE_STEP_TOOLS.join('|')
+// PostToolUse already has the synchronous task feeder for the three task
+// tools; the live feeder covers the rest so no tool fires two feeders.
+const LIVE_POST_MATCHER = LIVE_STEP_TOOLS.filter(
+  (t) => !(TASK_TOOLS as ReadonlyArray<string>).includes(t),
+).join('|')
 
 // NARROW canonical notification-feeder set (2026-07-09). The feeder spawns a
 // `bun` process + HTTP POST for every event it fires on; a `.*` PreToolUse /
@@ -101,12 +137,18 @@ export interface PatchOptions {
    *  the autonomy registry the MCP tool writes. Defaulted by the CLI from
    *  env.TELEGRAM_STATE_DIR ?? ~/.claude/channels/dashi-telegram-canary. */
   readonly reminderStateDir?: string
+  /** Register the live-message step feeders: scoped async PreToolUse and
+   *  PostToolUse entries plus PreCompact. Off unless asked for. */
+  readonly liveProgress?: boolean
+  /** Also register the MessageDisplay feeder (sentences between the steps).
+   *  Separate opt-in: it fires once per chunk of displayed text. */
+  readonly liveSentences?: boolean
 }
 
 interface HookEntry {
   marker?: string
   matcher?: string
-  hooks: Array<{ type: 'command'; command: string }>
+  hooks: Array<{ type: 'command'; command: string; async?: boolean }>
   [k: string]: unknown
 }
 
@@ -138,6 +180,15 @@ function buildEntryFor(event: HookEvent, opts: PatchOptions): HookEntry {
     hooks: [{ type: 'command', command: buildCommand(opts) }],
   }
   const matcher = MATCHER_BY_EVENT[event]
+  if (matcher !== undefined) entry.matcher = matcher
+  return entry
+}
+
+function buildLiveEntry(opts: PatchOptions, matcher?: string): HookEntry {
+  const entry: HookEntry = {
+    marker: LIVE_MARKER,
+    hooks: [{ type: 'command', command: buildCommand(opts), async: true }],
+  }
   if (matcher !== undefined) entry.matcher = matcher
   return entry
 }
@@ -219,7 +270,8 @@ function isLegacyDashiEntry(entry: HookEntry | undefined): boolean {
 export function applyPatch(settings: SettingsShape, opts: PatchOptions): SettingsShape {
   const hooks: NonNullable<SettingsShape['hooks']> = { ...(settings.hooks ?? {}) }
   const withGate = opts.permissionGateHelperPath !== undefined
-  for (const event of HOOK_EVENTS) {
+  const withLive = opts.liveProgress === true
+  for (const event of [...HOOK_EVENTS, ...LIVE_ONLY_EVENTS]) {
     const existing = hooks[event] ?? []
     // Drop anything that's clearly ours: notification marker, legacy
     // markerless notification entry, OR the gate marker (re-added below for
@@ -232,6 +284,7 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
         (e.marker !== MARKER &&
           e.marker !== GATE_MARKER &&
           e.marker !== REMINDER_MARKER &&
+          e.marker !== LIVE_MARKER &&
           !isLegacyDashiEntry(e)),
     )
     const rebuilt = [...filtered]
@@ -239,6 +292,15 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     // PreToolUse is iterated (for the gate below) but no longer gets a feeder.
     if (FEEDER_EVENTS.has(event)) {
       rebuilt.push(buildEntryFor(event, opts))
+    }
+    // Live-message feeders, after the notification feeder.
+    if (withLive) {
+      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_PRE_MATCHER))
+      if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_POST_MATCHER))
+      if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
+      if (event === 'MessageDisplay' && opts.liveSentences === true) {
+        rebuilt.push(buildLiveEntry(opts))
+      }
     }
     // The gate hook lives on PreToolUse only, and is registered FIRST so its
     // deny verdict is evaluated before any later hook runs.
@@ -272,6 +334,8 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   let policyPath: string | undefined
   let reminderHelperPath: string | undefined
   let noReminder = false
+  let liveFlag: boolean | undefined
+  let liveSentences = false
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const next = argv[i + 1]
@@ -284,6 +348,9 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     if (a === '--policy-path' && next) { policyPath = next; i++; continue }
     if (a === '--reminder-helper' && next) { reminderHelperPath = next; i++; continue }
     if (a === '--no-reminder') { noReminder = true; continue }
+    if (a === '--live-progress') { liveFlag = true; continue }
+    if (a === '--no-live-progress') { liveFlag = false; continue }
+    if (a === '--live-sentences') { liveSentences = true; continue }
   }
   if (!settingsPath || !chatId || !webhookUrl) {
     process.stderr.write(
@@ -319,6 +386,10 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     ...(permissionGateHelperPath ? { permissionGateHelperPath } : {}),
     ...(policyPath ? { policyPath } : {}),
     ...(reminderHelperPath ? { reminderHelperPath, reminderStateDir } : {}),
+    // Without a flag the plugin config decides, so re-running the installer on
+    // an agent that has the live message on does not silently drop its feeders.
+    ...((liveFlag ?? pluginLiveProgressEnabled(process.env)) ? { liveProgress: true } : {}),
+    ...(liveSentences ? { liveSentences: true } : {}),
   }
   return opts
 }
@@ -368,8 +439,9 @@ function writeAtomic(path: string, contents: string): void {
 /** True when the pre-patch settings carry one of OUR feeders on a wide surface. */
 export function hasWideDashiFeeder(settings: SettingsShape): boolean {
   const hooks = settings.hooks ?? {}
+  // A scoped live-message feeder is not an old wide install.
   const isOurs = (e: HookEntry | undefined): boolean =>
-    e !== undefined && (e.marker === MARKER || isLegacyDashiEntry(e))
+    e !== undefined && e.marker !== LIVE_MARKER && (e.marker === MARKER || isLegacyDashiEntry(e))
   for (const e of hooks.PreToolUse ?? []) {
     if (isOurs(e)) return true // PreToolUse feeder no longer installed at all
   }
@@ -398,6 +470,22 @@ function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
       progress?: { enabled?: unknown }
     }
     return parsed.status?.enabled === true || parsed.progress?.enabled === true
+  } catch {
+    return false
+  }
+}
+
+// Same best-effort read for the live message switch (default false).
+function pluginLiveProgressEnabled(env: NodeJS.ProcessEnv): boolean {
+  try {
+    const stateRoot =
+      env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
+    const configPath = env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
+    if (!existsSync(configPath)) return false
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      live_progress?: { enabled?: unknown }
+    }
+    return parsed.live_progress?.enabled === true
   } catch {
     return false
   }

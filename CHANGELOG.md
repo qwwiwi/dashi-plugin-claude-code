@@ -16,6 +16,15 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Added
+- Live message hooks and sentences: `install-hooks.sh --live-progress` registers
+  the step feeders the live message needs (async `PreToolUse` / `PostToolUse`
+  scoped to the tools that make a step, plus `PreCompact`; picked up
+  automatically when the plugin config has `live_progress.enabled: true`,
+  removed by `--no-live-progress`). `--live-sentences` adds a `MessageDisplay`
+  feeder: text the model shows becomes a sentence of the live message only once
+  a tool call follows it, so the text before a reply and the final text are
+  never repeated; code, links and anything technical are stripped or dropped.
+  `MessageDisplay` is not yet proven on a live session, hence the separate flag.
 - Live message (`live_progress`, off by default; `plugin/docs/live-progress.md`):
   instead of a raw piece of terminal the owner sees one silent Telegram message
   per turn segment with short human-readable steps in Russian, edited in place

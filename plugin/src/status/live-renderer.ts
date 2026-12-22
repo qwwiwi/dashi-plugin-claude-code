@@ -105,7 +105,11 @@ const FLAG_RE = /(^|\s)--?[A-Za-z]/
 
 /** True when `text` reads as a human step in Russian and carries nothing technical. */
 export function isHumanStep(text: string): boolean {
-  if (text.length === 0 || text.length > LABEL_MAX_CHARS) return false
+  return isHumanText(text, LABEL_MAX_CHARS)
+}
+
+function isHumanText(text: string, maxChars: number): boolean {
+  if (text.length === 0 || text.length > maxChars) return false
   if (!CYRILLIC_RE.test(text)) return false
   if (FORBIDDEN_CHARS_RE.test(text)) return false
   if (LONG_RUN_RE.test(text)) return false
@@ -117,6 +121,50 @@ export function isHumanStep(text: string): boolean {
   // A redaction hit means the text carried something secret-shaped.
   if (redactSecrets(text) !== text) return false
   return true
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Sentences (text the model shows between tool calls)
+// ─────────────────────────────────────────────────────────────────────
+
+const SENTENCE_MAX_CHARS = 220
+const SENTENCE_MAX_COUNT = 2
+const FENCED_CODE_RE = /```[\s\S]*?(```|$)/g
+const INLINE_CODE_RE = /`[^`\n]*`/g
+const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi
+// Markdown marks that carry no meaning in a one-line sentence.
+const MARKDOWN_MARKS_RE = /[*_#>]+/g
+const SENTENCE_SPLIT_RE = /(?<=[.!?…])\s+/
+
+/**
+ * Turn displayed model text into at most two short human sentences, or
+ * `undefined` when nothing safe is left. Code, links and markup are stripped
+ * first; a sentence that still carries anything technical (a path, a file
+ * name, an id, an address, a flag, a secret) is dropped whole, never patched.
+ */
+export function sentenceFromText(raw: string): string | undefined {
+  const plain = raw
+    .replace(FENCED_CODE_RE, ' ')
+    .replace(INLINE_CODE_RE, ' ')
+    .replace(URL_RE, ' ')
+    .replace(MARKDOWN_MARKS_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (plain.length === 0) return undefined
+  const kept: string[] = []
+  for (const part of plain.split(SENTENCE_SPLIT_RE).slice(0, SENTENCE_MAX_COUNT)) {
+    const sentence = part.trim()
+    if (isHumanText(sentence, Number.MAX_SAFE_INTEGER)) kept.push(sentence)
+  }
+  if (kept.length === 0) return undefined
+  let text = kept.join(' ')
+  if (text.length > SENTENCE_MAX_CHARS && kept.length > 1) text = kept[0] ?? text
+  if (text.length > SENTENCE_MAX_CHARS) {
+    const cut = text.slice(0, SENTENCE_MAX_CHARS - 1)
+    const space = cut.lastIndexOf(' ')
+    text = `${(space > 0 ? cut.slice(0, space) : cut).replace(/[\s,;:—–-]+$/, '')}…`
+  }
+  return text
 }
 
 function humanDescription(toolInput: Record<string, unknown>): string | undefined {

@@ -462,6 +462,35 @@ export const ClaudeSessionEndSchema = z
   })
   .passthrough()
 
+// Hook events only the live message consumes. They are kept OUT of
+// ClaudeHookPayloadSchema on purpose: every other consumer (status, HUD,
+// memory, task mirror) switches over the six events above and must not see
+// these. The text fields are loose because the harness contract for
+// MessageDisplay is young: a chunk may come as `delta` or `text`, with or
+// without a message id.
+export const ClaudeMessageDisplaySchema = z
+  .object({
+    ...ClaudeHookCommonShape,
+    hook_event_name: z.literal('MessageDisplay'),
+    message_id: z.string().min(1).optional(),
+    delta: z.string().optional(),
+    text: z.string().optional(),
+  })
+  .passthrough()
+
+export const ClaudePreCompactSchema = z
+  .object({
+    ...ClaudeHookCommonShape,
+    hook_event_name: z.literal('PreCompact'),
+  })
+  .passthrough()
+
+export const ClaudeLiveHookPayloadSchema = z.discriminatedUnion('hook_event_name', [
+  ClaudeMessageDisplaySchema,
+  ClaudePreCompactSchema,
+])
+export type ClaudeLiveHookPayload = z.infer<typeof ClaudeLiveHookPayloadSchema>
+
 export const ClaudeHookPayloadSchema = z.discriminatedUnion('hook_event_name', [
   ClaudePreToolUseSchema,
   ClaudePostToolUseSchema,
