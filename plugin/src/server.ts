@@ -106,7 +106,7 @@ import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { BOT_COMMANDS } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
-import { createDialogWatch, dlgContextOf, type DialogWatch } from './dialogs/index.js'
+import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
 import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
 import { handleNewqCallback } from './telegram/newq-confirm-ui.js'
 import { registerOwnerScopedCommands } from './telegram/command-scope.js'
@@ -747,12 +747,7 @@ if (resolveTaskReconcilerEnabled()) {
     // dead-man as idle, so «сессия молчит» does not come on top of it.
     liveness: {
       observePane: (chatId, paneText, nowMs, turnActive) =>
-        heartbeatMonitor.observePane(
-          chatId,
-          paneText,
-          nowMs,
-          turnActive && dialogWatch?.watchdog.hasOpenAlert() !== true,
-        ),
+        heartbeatMonitor.observePane(chatId, paneText, nowMs, deadManTurnActive(turnActive, dialogWatch)),
       evaluate: (chatId, ctx) => heartbeatMonitor.evaluate(chatId, ctx),
       onTurnEnd: (chatId) => heartbeatMonitor.onTurnEnd(chatId),
       onChatGone: (chatId) => heartbeatMonitor.onChatGone(chatId),

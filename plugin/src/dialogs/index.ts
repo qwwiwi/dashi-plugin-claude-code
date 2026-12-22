@@ -170,3 +170,13 @@ export function dlgContextOf(ctx: {
     },
   }
 }
+
+// What the dead-man is told about the turn. While the watchdog has an open
+// alert the owner already knows why the screen stands still, so the pane is
+// fed as idle and «сессия молчит» does not come on top of the alert.
+export function deadManTurnActive(
+  turnActive: boolean,
+  watch: { watchdog: Pick<DialogWatchdog, 'hasOpenAlert'> } | undefined,
+): boolean {
+  return turnActive && watch?.watchdog.hasOpenAlert() !== true
+}

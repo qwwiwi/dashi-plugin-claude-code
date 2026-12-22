@@ -149,6 +149,8 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     try {
       const sent = await telegramApi.sendMessage(deps.chatId, menuCardHead(dialog, cardOpts), {
         parse_mode: 'HTML',
+        // A card of the plugin, not a report of the agent.
+        skipOutboundStamp: true,
         reply_markup: menuKeyboard(dialog, c.id, secrets),
       })
       c.messageId = sent.message_id

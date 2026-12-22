@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { createDialogRelay, type DialogRelay } from '../../src/dialogs/relay.js'
+import { deadManTurnActive } from '../../src/dialogs/index.js'
 import { createDialogWatchdog, type DialogWatchdog } from '../../src/dialogs/watchdog.js'
 import { COMPOSER, asToolOutput, dialogBlock, quietLog, screen } from './helpers.js'
 
@@ -17,6 +18,8 @@ interface Message {
   buttons: string[]
   replyTo: number | undefined
   messageId: number
+  // The send asked not to count as a report of the agent.
+  skipStamp: boolean
 }
 
 interface Rig {
@@ -45,7 +48,11 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
     sendMessage: async (
       _chat: string,
       text: string,
-      o: { reply_markup?: { inline_keyboard: { callback_data?: string }[][] }; reply_to_message_id?: number },
+      o: {
+        reply_markup?: { inline_keyboard: { callback_data?: string }[][] }
+        reply_to_message_id?: number
+        skipOutboundStamp?: boolean
+      },
     ) => {
       if (net.down) throw new Error('telegram down')
       const messageId = nextId++
@@ -54,6 +61,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
         buttons: (o.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.callback_data ?? ''),
         replyTo: o.reply_to_message_id,
         messageId,
+        skipStamp: o.skipOutboundStamp === true,
       })
       return { message_id: messageId }
     },
@@ -419,5 +427,109 @@ describe('a busy session with no hook events', () => {
     r.pane.text = BUSY
     await r.run(3 * MINUTE)
     expect(r.messages.length).toBe(2)
+  })
+})
+
+describe('a dialog in the middle of a turn', () => {
+  test('a hook event before the dialog still counts after it: no false notice', async () => {
+    const r = rig(BUSY)
+    await r.run(10 * SECOND)
+    r.dog.noteHookEvent()
+    await r.run(30 * SECOND)
+    // A permission prompt for 15 s, answered; then one tool runs for long.
+    r.pane.text = screen('permission')
+    await r.run(15 * SECOND)
+    r.pane.text = BUSY
+    await r.run(10 * MINUTE)
+    expect(r.messages.length).toBe(0)
+  })
+
+  test('with no event at all the notice still comes, the dialog does not hide it', async () => {
+    const r = rig(BUSY)
+    await r.run(40 * SECOND)
+    r.pane.text = screen('permission')
+    await r.run(15 * SECOND)
+    r.pane.text = BUSY
+    await r.run(3 * MINUTE)
+    expect(r.messages.length).toBe(1)
+    expect(r.messages[0]!.text).toContain('события от неё не приходят')
+  })
+
+  test('a session that went idle starts a new count', async () => {
+    const r = rig(BUSY)
+    await r.run(10 * SECOND)
+    r.dog.noteHookEvent()
+    r.pane.text = screen('idle')
+    await r.run(MINUTE)
+    r.pane.text = BUSY
+    await r.run(3 * MINUTE)
+    expect(r.messages.length).toBe(1)
+  })
+})
+
+describe('hasOpenAlert while the pane cannot be read', () => {
+  test('expires after a few minutes without a capture, returns with the dialog', async () => {
+    const r = rig(screen('permissions'))
+    await r.run(MINUTE)
+    expect(r.messages.length).toBe(1)
+    expect(r.dog.hasOpenAlert()).toBe(true)
+    r.pane.text = ''
+    await r.run(MINUTE)
+    // A short gap is not the end of the dialog.
+    expect(r.dog.hasOpenAlert()).toBe(true)
+    await r.run(4 * MINUTE)
+    expect(r.dog.hasOpenAlert()).toBe(false)
+    await r.run(5 * 60 * MINUTE)
+    expect(r.dog.hasOpenAlert()).toBe(false)
+    expect(r.messages.length).toBe(1)
+    r.pane.text = screen('permissions')
+    await r.run(10 * SECOND)
+    expect(r.dog.hasOpenAlert()).toBe(true)
+  })
+
+  test('expires too when the rounds themselves stop', async () => {
+    const r = rig(screen('permissions'))
+    await r.run(MINUTE)
+    expect(r.dog.hasOpenAlert()).toBe(true)
+    r.clock.now += 10 * MINUTE
+    expect(r.dog.hasOpenAlert()).toBe(false)
+  })
+})
+
+describe('the dead-man hold-back', () => {
+  const watch = (open: boolean): { watchdog: { hasOpenAlert(): boolean } } => ({
+    watchdog: { hasOpenAlert: () => open },
+  })
+
+  test('an open alert explains the frozen screen: the turn is fed as idle', () => {
+    expect(deadManTurnActive(true, watch(true))).toBe(false)
+  })
+
+  test('the alert is gone: the dead-man sees the turn again', () => {
+    expect(deadManTurnActive(true, watch(false))).toBe(true)
+    expect(deadManTurnActive(false, watch(false))).toBe(false)
+  })
+
+  test('no watchdog: nothing changes', () => {
+    expect(deadManTurnActive(true, undefined)).toBe(true)
+    expect(deadManTurnActive(false, undefined)).toBe(false)
+  })
+})
+
+describe('messages of the watchdog are not a report of the agent', () => {
+  test('the screen alert, its reminder and the no-events notice skip the outbound stamp', async () => {
+    const r = rig(screen('permissions'))
+    await r.run(11 * MINUTE)
+    r.pane.text = BUSY
+    await r.run(3 * MINUTE)
+    expect(r.messages.length).toBe(3)
+    expect(r.messages.map((m) => m.skipStamp)).toEqual([true, true, true])
+  })
+
+  test('so does a card with option buttons', async () => {
+    const r = rig(screen('model'), { relay: true })
+    await r.run(10 * SECOND)
+    expect(r.messages.length).toBe(1)
+    expect(r.messages[0]!.skipStamp).toBe(true)
   })
 })

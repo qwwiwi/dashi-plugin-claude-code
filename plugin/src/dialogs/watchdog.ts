@@ -74,6 +74,9 @@ const NO_HOOKS_GAP_MS = 60 * MINUTE
 // A hook event this long before the session was first seen working belongs
 // to that work (the capture runs every few seconds, the hook fires at once).
 const HOOK_SLACK_MS = 15_000
+// An alert counts as open only while the pane is being read: after this long
+// without a successful capture nobody knows what is on the screen.
+const ALERT_STALE_MS = 3 * MINUTE
 
 interface Track {
   fingerprint: string
@@ -102,6 +105,8 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
   let busyReported = false
   let lastHookAt: number | undefined
   let lastNoHooksAt: number | undefined
+  // When the pane was last read successfully.
+  let lastCaptureAt: number | undefined
 
   function underCap(times: number[], perHour: number, minGapMs: number, t: number): boolean {
     while (times.length > 0 && t - times[0]! >= 60 * MINUTE) times.shift()
@@ -117,6 +122,9 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
     try {
       const sent = await telegramApi.sendMessage(deps.chatId, html, {
         parse_mode: 'HTML',
+        // A notice of the plugin, not a report of the agent: it must not
+        // reset the silence the heartbeat measures.
+        skipOutboundStamp: true,
         ...(extra.keyboard !== undefined ? { reply_markup: extra.keyboard } : {}),
         ...(extra.replyTo !== undefined ? { reply_to_message_id: extra.replyTo } : {}),
       })
@@ -216,7 +224,10 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
   }
 
   async function watchHooks(text: string, dialog: boolean, t: number): Promise<void> {
-    if (dialog || classifyPane(text) !== 'busy') {
+    // A dialog inside a turn (a permission prompt, answered) is not the end
+    // of the work: the count and the events seen so far stay.
+    if (dialog) return
+    if (classifyPane(text) !== 'busy') {
       busySince = undefined
       busyReported = false
       return
@@ -239,6 +250,7 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
       // An unreadable pane says nothing either way.
       if (text === '') return
       const t = now()
+      lastCaptureAt = t
       const det = detectDialog(text, deps.paneId)
       if (det.kind === 'none') {
         onNoDialog(t)
@@ -261,6 +273,10 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
     noteHookEvent: () => {
       lastHookAt = now()
     },
-    hasOpenAlert: () => track !== undefined && track.alertedAt !== undefined,
+    hasOpenAlert: () =>
+      track !== undefined &&
+      track.alertedAt !== undefined &&
+      lastCaptureAt !== undefined &&
+      now() - lastCaptureAt < ALERT_STALE_MS,
   }
 }
