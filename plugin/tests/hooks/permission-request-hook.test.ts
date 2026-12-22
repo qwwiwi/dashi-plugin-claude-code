@@ -190,7 +190,10 @@ function visibleLength(html: string): number {
 }
 
 function buttonData(card: SentCard, label: 'Allow' | 'Deny'): string {
-  const cell = card.keyboard?.inline_keyboard.flat().find((b) => b.text.includes(label))
+  // Found by what the button does, not by what it says.
+  const cell = card.keyboard?.inline_keyboard
+    .flat()
+    .find((b) => b.callback_data?.startsWith(`pgate:${label.toLowerCase()}:`))
   if (!cell?.callback_data) throw new Error(`no ${label} button on the card`)
   return cell.callback_data
 }
@@ -247,28 +250,30 @@ describe('PermissionRequest hook: the owner decides from Telegram', () => {
     expect(hx.edits.at(-1)!.text).toContain('Запрещено')
   })
 
-  test('the card offers exactly Allow and Deny', async () => {
+  test('the card offers exactly «Разрешить» and «Отклонить»', async () => {
     const hx = await start()
     const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
     await waitFor(() => promptCards(hx).length === 1, 'the card')
     const cells = promptCards(hx)[0]!.keyboard!.inline_keyboard.flat()
-    expect(cells.map((c) => c.text)).toEqual(['✅ Allow', '❌ Deny'])
+    expect(cells.map((c) => c.text)).toEqual(['Разрешить', 'Отклонить'])
     await press(hx, promptCards(hx)[0]!, 'Deny')
     await run
   })
 
-  test('content: plain-words description, the exact command in a code block, then the reason', async () => {
+  test('content: plain-words description, the exact command in a code block, then the wait', async () => {
     const hx = await start()
     const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
     await waitFor(() => promptCards(hx).length === 1, 'the card')
     const text = promptCards(hx)[0]!.text
     const iDesc = text.indexOf('Remove the old git hooks')
     const iCmd = text.indexOf('<pre>rm -rf .git/hooks\n</pre>')
-    const iReason = text.indexOf('Причина:')
+    const iWait = text.indexOf('Без ответа')
     expect(iDesc).toBeGreaterThan(-1)
     expect(iCmd).toBeGreaterThan(iDesc)
-    expect(iReason).toBeGreaterThan(iCmd)
-    expect(text).toContain('Запрос подтверждения')
+    expect(iWait).toBeGreaterThan(iCmd)
+    // Claude Code gave no reason of its own: the card does not invent one.
+    expect(text).not.toContain('Причина:')
+    expect(text).toContain('<b>Нужно твоё разрешение</b>')
     expect(text).not.toContain('показан')
     expect(hx.files).toHaveLength(0)
     await press(hx, promptCards(hx)[0]!, 'Deny')
@@ -284,7 +289,7 @@ describe('PermissionRequest hook: the owner decides from Telegram', () => {
     await waitFor(() => promptCards(hx).length === 1, 'the card')
     const text = promptCards(hx)[0]!.text
     expect(text).toContain('<pre>/work/project/.claude/settings.json\n')
-    expect(text).toContain('Записать файл')
+    expect(text).toContain('Агент хочет записать файл.')
     await press(hx, promptCards(hx)[0]!, 'Deny')
     await run
   })
@@ -1008,7 +1013,7 @@ describe('secrets in the card and the file', () => {
       const { card } = await cardFor(hx, { cwd: '/home/a/secrets/', tool_input: { command } })
       expect(card.text).toContain('</pre>')
       expect(card.text).toContain('</code>')
-      expect(card.text).toContain('<b>Запрос подтверждения</b>')
+      expect(card.text).toContain('<b>Нужно твоё разрешение</b>')
       expect(card.text).not.toContain('***')
       expect(card.text).not.toContain('REDACTED')
       await hx.h.close()

@@ -1,6 +1,13 @@
 // Permission-gate Telegram UX — renders the Allow/Deny card for one pending
 // confirm and dispatches the warchief's tap back into the relay.
 //
+// The look (approved by the owner): bold «Нужно твоё разрешение», one plain
+// sentence of what will happen, the exact command in a code block, how long
+// we wait, and one row of two buttons, «Разрешить» (green) and «Отклонить»
+// (red). The lines a decision rests on (folder, arguments, what is hidden or
+// cut, the agent's own words, the reason) stay between the sentence and the
+// wait line.
+//
 // Callback data uses the `pgate:` prefix (NOT `perm:`, which the headless MCP
 // permission relay in channel/permissions.ts owns) so the two flows never
 // collide in the shared bot.on('callback_query:data') dispatcher.
@@ -25,6 +32,7 @@ import { resolvePermissionGateAllowedUserIds } from '../config.js'
 import { isShortId } from '../channel/short-id.js'
 import { programSpans } from '../safety/program-words.js'
 import { maskSecrets, type MaskedText } from '../safety/redact.js'
+import { waitText } from '../dialogs/ui.js'
 
 const CALLBACK_RE = /^pgate:(allow|deny):([a-km-z]{5})$/
 
@@ -108,8 +116,12 @@ const UNREVIEWABLE_REASON =
   'the program name or more than half of the call looks like a secret and is hidden, so the owner cannot review it. ' +
   'Keep the secret out of the call (read it from a file or an environment variable) and ask again'
 
-const DEFAULT_PERMISSION_REQUEST_REASON =
-  'Claude Code сам запросил подтверждение (встроенная проверка безопасности)'
+const TITLE = `<b>Нужно твоё разрешение</b>`
+
+// How long the card waits, as the last line of an open card.
+function waitLine(req: Pick<PendingPermissionGate, 'createdAt' | 'expiresAt'>): string {
+  return `Без ответа ${waitText(Math.max(1000, req.expiresAt - req.createdAt))} – не выполняю.`
+}
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -119,8 +131,8 @@ function buildKeyboard(requestId: string): InlineKeyboardLike {
   return {
     inline_keyboard: [
       [
-        { text: '✅ Allow', callback_data: `pgate:allow:${requestId}` },
-        { text: '❌ Deny', callback_data: `pgate:deny:${requestId}` },
+        { text: 'Разрешить', callback_data: `pgate:allow:${requestId}`, style: 'success' },
+        { text: 'Отклонить', callback_data: `pgate:deny:${requestId}`, style: 'danger' },
       ],
     ],
   }
@@ -140,21 +152,23 @@ function formatCount(n: number): string {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0')
 }
 
-function toolPhrase(toolName: string): string {
+// What will happen, in plain words. Null for a tool with no phrase of its
+// own: the card then names the tool.
+function toolPhrase(toolName: string): string | null {
   switch (toolName) {
     case 'Bash':
-      return 'Выполнить команду'
+      return 'выполнить команду'
     case 'Write':
-      return 'Записать файл'
+      return 'записать файл'
     case 'Edit':
     case 'MultiEdit':
-      return 'Изменить файл'
+      return 'изменить файл'
     case 'NotebookEdit':
-      return 'Изменить ноутбук'
+      return 'изменить ноутбук'
     case 'Read':
-      return 'Прочитать файл'
+      return 'прочитать файл'
     default:
-      return 'Вызвать инструмент'
+      return null
   }
 }
 
@@ -230,22 +244,16 @@ export function buildPermissionGateCard(
     return line.length > max ? `${clip(line, max - 1)}…` : line
   }
   const description = oneLine(req.description ?? '', MAX_DESCRIPTION)
-  const reason = oneLine(
-    req.reason.trim().length > 0
-      ? req.reason
-      : req.source === 'permission_request'
-        ? DEFAULT_PERMISSION_REQUEST_REASON
-        : '',
-    MAX_REASON,
-  )
+  const reason = oneLine(req.reason, MAX_REASON)
 
+  const phrase = toolPhrase(req.toolName)
   const lines = [
-    `🔐 <b>Запрос подтверждения</b>`,
-    ``,
-    description.length > 0 ? `Со слов агента: ${escapeHtml(description)}` : escapeHtml(toolPhrase(req.toolName)),
-    ``,
-    `Инструмент: <code>${identifierHtml(req.toolName, secrets)}</code>`,
+    TITLE,
+    phrase !== null
+      ? `Агент хочет ${phrase}.`
+      : `Агент хочет вызвать инструмент <code>${identifierHtml(req.toolName, secrets)}</code>.`,
   ]
+  if (description.length > 0) lines.push(`Со слов агента: ${escapeHtml(description)}`)
   if (cwdShown.length > 0) lines.push(`Папка: <code>${escapeHtml(cwdShown)} </code>`)
   if (flags.length > 0) lines.push(`Параметры: <code>${flags.join(', ')} </code>`)
 
@@ -352,7 +360,7 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
       // Expired or withdrawn while the file was on its way: nothing to ask.
       if (!relay.isPending(requestId)) return
     }
-    const sent = await telegramApi.sendMessage(req.chatId, card.html, {
+    const sent = await telegramApi.sendMessage(req.chatId, `${card.html}\n${waitLine(req)}`, {
       parse_mode: 'HTML',
       reply_markup: buildKeyboard(requestId),
       ...(fileMessageId !== undefined ? { reply_to_message_id: fileMessageId } : {}),
@@ -461,7 +469,7 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
   ): Promise<void> {
     // With the request at hand the card keeps its content, so the owner can
     // still see WHAT expired or was closed.
-    const head = request !== undefined ? buildPermissionGateCard(request, secrets).html : `🔐 <b>Запрос подтверждения</b>`
+    const head = request !== undefined ? buildPermissionGateCard(request, secrets).html : TITLE
     await telegramApi
       .editMessageText(chatId, messageId, `${head}\n\n<b>${escapeHtml(note)}</b>`, {
         parse_mode: 'HTML',

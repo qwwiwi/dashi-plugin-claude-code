@@ -2,7 +2,12 @@ import { describe, expect, test } from 'bun:test'
 
 import { Bot } from 'grammy'
 
-import { createPermissionGateUi, parsePgateCallback, pgateContextOf } from '../../src/telegram/permission-gate-ui.js'
+import {
+  buildPermissionGateCard,
+  createPermissionGateUi,
+  parsePgateCallback,
+  pgateContextOf,
+} from '../../src/telegram/permission-gate-ui.js'
 import type { AppConfig } from '../../src/config.js'
 import type { PermissionGateRelay, PendingPermissionGate } from '../../src/channel/permission-gate-relay.js'
 import type { TelegramApi } from '../../src/channel/tools.js'
@@ -16,11 +21,11 @@ const config = {
 } as unknown as AppConfig
 
 function makeTelegramApi() {
-  const sent: { chatId: string; text: string }[] = []
+  const sent: { chatId: string; text: string; keyboard?: unknown }[] = []
   const edited: { chatId: string; messageId: number; text: string }[] = []
   const api = {
-    async sendMessage(chatId: string, text: string) {
-      sent.push({ chatId, text })
+    async sendMessage(chatId: string, text: string, opts?: { reply_markup?: { inline_keyboard: unknown } }) {
+      sent.push({ chatId, text, keyboard: opts?.reply_markup?.inline_keyboard })
       return { message_id: 999 }
     },
     async editMessageText(chatId: string, messageId: number, text: string) {
@@ -92,7 +97,9 @@ describe('permission-gate UI', () => {
     const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [] })
     await ui.sendPrompt('abcde')
     expect(sent).toHaveLength(1)
-    expect(sent[0]!.text).toContain('Bash')
+    expect(sent[0]!.text).toContain('Агент хочет выполнить команду.')
+    expect(sent[0]!.text).toContain('<pre>git push\n</pre>')
+    expect(sent[0]!.text).toContain('Причина: risky')
     expect(getPending()?.telegramMessageId).toBe(999)
   })
 
@@ -217,5 +224,80 @@ describe('permission-gate UI', () => {
     const strip = calls.filter((c) => c.method === 'editMessageReplyMarkup')
     expect(strip).toHaveLength(1)
     expect(strip[0]!.payload).toMatchObject({ chat_id: 164795011, message_id: 5 })
+  })
+})
+
+// The look the owner approved: a bold title, one plain sentence, the exact
+// command in a code block, how long we wait, two buttons in one row.
+describe('the approved look of the permission card', () => {
+  test('a Bash call: title, sentence, command, the wait, green and red buttons', async () => {
+    const { api, sent } = makeTelegramApi()
+    const { relay } = makeFakeRelay({ preview: 'touch a.txt', reason: '', createdAt: 1000, expiresAt: 301_000 })
+    const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [] })
+    await ui.sendPrompt('abcde')
+    expect(sent[0]!.text).toBe(
+      [
+        '<b>Нужно твоё разрешение</b>',
+        'Агент хочет выполнить команду.',
+        '<pre>touch a.txt\n</pre>',
+        'Без ответа 5 минут – не выполняю.',
+      ].join('\n'),
+    )
+    expect(sent[0]!.keyboard).toEqual([
+      [
+        { text: 'Разрешить', callback_data: 'pgate:allow:abcde', style: 'success' },
+        { text: 'Отклонить', callback_data: 'pgate:deny:abcde', style: 'danger' },
+      ],
+    ])
+  })
+
+  test('the wait line tells the real timeout', async () => {
+    const { api, sent } = makeTelegramApi()
+    const { relay } = makeFakeRelay({ createdAt: 0, expiresAt: 120_000 })
+    const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [] })
+    await ui.sendPrompt('abcde')
+    expect(sent[0]!.text).toContain('Без ответа 2 минуты – не выполняю.')
+  })
+
+  test('everything the owner decides on stays on the card: folder, arguments, the agent words, the reason', () => {
+    const card = buildPermissionGateCard(
+      {
+        toolName: 'Bash',
+        preview: 'rm -rf build',
+        reason: 'Rule Bash(rm *) says to ask.',
+        description: 'Clean the build',
+        cwd: '/work/project',
+        flags: [{ name: 'run_in_background', value: 'true' }],
+      },
+      [],
+    )
+    const lines = card.html.split('\n')
+    expect(lines[0]).toBe('<b>Нужно твоё разрешение</b>')
+    expect(lines[1]).toBe('Агент хочет выполнить команду.')
+    expect(card.html).toContain('Со слов агента: Clean the build')
+    expect(card.html).toContain('Папка: <code>/work/project </code>')
+    expect(card.html).toContain('Параметры: <code>run_in_background=true </code>')
+    expect(card.html).toContain('<pre>rm -rf build\n</pre>')
+    expect(card.html).toContain('Причина: Rule Bash(rm *) says to ask.')
+  })
+
+  test('a tool without a sentence of its own is named', () => {
+    const card = buildPermissionGateCard({ toolName: 'mcp__files__delete', preview: '{"path":"/x"}', reason: '' }, [])
+    expect(card.html.split('\n')[1]).toBe('Агент хочет вызвать инструмент <code>mcp__files__delete</code>.')
+    const write = buildPermissionGateCard({ toolName: 'Write', preview: '/x/y', reason: '' }, [])
+    expect(write.html.split('\n')[1]).toBe('Агент хочет записать файл.')
+  })
+
+  test('a decided card no longer says it waits', async () => {
+    const { api, edited } = makeTelegramApi()
+    const { relay } = makeFakeRelay({ telegramMessageId: 999, createdAt: 0, expiresAt: 300_000 })
+    const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [] })
+    await ui.handlePgateCallback({
+      callbackQuery: { data: 'pgate:deny:abcde', messageId: 999, chatId: 164795011 },
+      from: { id: 164795011 },
+      answerCallbackQuery: async () => {},
+    })
+    expect(edited[0]!.text).toContain('<b>Нужно твоё разрешение</b>')
+    expect(edited[0]!.text).not.toContain('Без ответа')
   })
 })
