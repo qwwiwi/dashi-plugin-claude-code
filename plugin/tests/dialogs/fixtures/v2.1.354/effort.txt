@@ -1,0 +1,45 @@
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /home/user/project
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /effort
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Effort
+
+                                  Faster                             Smarter
+                                  ──────────▲───────────────────────────────      Ultracode  off
+                                  low     medium     high     xhigh      max      tab to toggle
+
+                                                 The default effort for this model
+
+
+  ←/→ to adjust · s to use this session only · enter to save · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

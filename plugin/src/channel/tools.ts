@@ -131,7 +131,8 @@ export interface CallToolResult {
 // Minimal shape we accept for an inline keyboard. Matches grammY's
 // InlineKeyboard but kept structural so tests can stub without grammy.
 export interface InlineKeyboardLike {
-  inline_keyboard: { text: string; callback_data?: string }[][]
+  // `style` (Bot API 9.4): danger is red, success is green, primary is blue.
+  inline_keyboard: { text: string; callback_data?: string; style?: 'danger' | 'success' | 'primary' }[][]
 }
 
 export interface SendMessageOpts {
