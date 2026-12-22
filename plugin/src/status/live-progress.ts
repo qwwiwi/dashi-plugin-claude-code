@@ -388,6 +388,9 @@ export class LiveProgress {
       const chat = this.chatState(chatId)
       switch (event.kind) {
         case 'tool_start':
+          // A helper may outlive the turn that started it: its events count
+          // only inside the turn that runs now and never start a turn.
+          if (event.subagent === true && event.turnId !== undefined && event.turnId !== chat.turnId) break
           if (!this.admitTurn(chat, event.turnId)) break
           if (event.turnId !== undefined) chat.turnSawTool = true
           if (seenBefore(chat.seenStarts, event.toolUseId)) break
@@ -508,6 +511,9 @@ export class LiveProgress {
   // True when steps of this event may be shown.
   private isArmed(chat: ChatState, turn: string | undefined): boolean {
     if (turn !== undefined) return chat.armedTurn === turn
+    // An event without an id while turn ids are in use: it belongs to the
+    // running turn and must not take the mark that waits for the next one.
+    if (chat.turnId !== null) return chat.armedTurn !== null
     if (chat.armPending) {
       chat.armPending = false
       if (chat.armedTurn === null) chat.armedTurn = ANON_TURN
@@ -521,14 +527,21 @@ export class LiveProgress {
       if (chat.doneTurns.includes(turn)) return
       this.markDone(chat, turn)
       if (chat.turnId !== null && chat.turnId !== turn) return
-      // An owner message that arrived while this turn ran waits for its own turn.
+      // An owner message waits for its own turn when it arrived while this
+      // turn ran, or when this turn began before we were watching (its prompt
+      // was never seen, e.g. the plugin restarted in the middle of it).
       const waitsForNextTurn =
-        chat.armPending && chat.turnId === turn && chat.armPendingAtMs >= chat.turnStartedAtMs
+        chat.armPending && (chat.turnId === null || chat.armPendingAtMs >= chat.turnStartedAtMs)
       chat.armPending = waitsForNextTurn
       if (waitsForNextTurn) chat.armPendingAtMs = this.now()
       chat.turnId = null
     } else {
+      // No id: an older harness, or the end of the session. Nothing carries over.
       chat.armPending = false
+      if (chat.turnId !== null) {
+        this.markDone(chat, chat.turnId)
+        chat.turnId = null
+      }
     }
     chat.armedTurn = null
     // Text with no tool call after it was the final answer.
@@ -1032,11 +1045,16 @@ export class LiveProgress {
         return
       }
       queue.shift()
-      await this.recoverOne(chat, record, false)
+      await this.recoverOne(chat, record, false, 0)
     }
   }
 
-  private async recoverOne(chat: ChatState, record: OpenRecord, retried: boolean): Promise<void> {
+  private async recoverOne(
+    chat: ChatState,
+    record: OpenRecord,
+    floodRetried: boolean,
+    busyTries: number,
+  ): Promise<void> {
     const outcome = await this.call(chat, 'recover', () =>
       this.api.editMessageText(record.chat_id, record.message_id, INTERRUPTED_TEXT, {
         parse_mode: 'HTML',
@@ -1048,10 +1066,19 @@ export class LiveProgress {
       this.forgetOpen(record.chat_id, record.message_id)
       return
     }
-    if ((outcome === 'flood' || outcome === 'busy') && !retried) {
+    // A local refusal (replies come first) costs nothing and is tried again;
+    // a 429 gets one more attempt after the pause.
+    const again =
+      outcome === 'busy' ? busyTries < BUSY_MAX_TRIES : outcome === 'flood' && !floodRetried
+    if (again) {
       const wait = Math.max(0, chat.pausedUntilMs - this.now())
       this.setTimer(() => {
-        void this.recoverOne(chat, record, true).catch(() => {})
+        void this.recoverOne(
+          chat,
+          record,
+          floodRetried || outcome === 'flood',
+          outcome === 'busy' ? busyTries + 1 : busyTries,
+        ).catch(() => {})
       }, wait)
     }
     // Anything else: the record stays for the next start.

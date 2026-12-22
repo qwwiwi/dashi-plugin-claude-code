@@ -191,6 +191,61 @@ describe('events of another turn (N1)', () => {
     expect(lastText(rig)).toContain('Шаг по сообщению владельца')
   })
 
+  test('a helper event of a turn nobody knows does not replace the running turn', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, prompt('B'))
+    step(rig, 'Первый шаг', 'B', 'b1')
+    // A background helper started many turns ago is still working.
+    rig.live.handleEvent(OWNER, {
+      ...(inTurn(bash('Чужой шаг', 'old1'), 'OLD') as Extract<ActivityStatusEvent, { kind: 'tool_start' }>),
+      subagent: true,
+    })
+    step(rig, 'Второй шаг', 'B', 'b2')
+    await rig.clock.advance(10_000)
+    expect(lastText(rig)).toContain('Первый шаг')
+    expect(lastText(rig)).toContain('Второй шаг')
+  })
+
+  test('an event without a turn id does not use up the owner message that waits for the next turn', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, prompt('A'))
+    await rig.clock.advance(5_000)
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleCompact(OWNER)
+    await rig.clock.advance(1_000)
+    rig.live.handleEvent(OWNER, stop('A'))
+    await rig.clock.advance(10_000)
+    rig.live.handleEvent(OWNER, prompt('B'))
+    step(rig, 'Шаг по новому сообщению', 'B', 'b1')
+    await rig.clock.advance(10_000)
+    expect(lastText(rig)).toContain('Шаг по новому сообщению')
+  })
+
+  test('a Stop of a turn that began before the plugin was watching keeps the owner message', async () => {
+    const rig = makeRig()
+    // The plugin restarted in the middle of turn P0; the owner writes.
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, stop('P0'))
+    rig.live.handleEvent(OWNER, prompt('P1'))
+    step(rig, 'Шаг по сообщению владельца', 'P1', 'p1')
+    await rig.clock.advance(10_000)
+    expect(lastText(rig)).toContain('Шаг по сообщению владельца')
+  })
+
+  test('the end of the session forgets the running turn: the next turn inherits nothing', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, prompt('A'))
+    // SessionEnd: a stop without a turn id.
+    rig.live.handleEvent(OWNER, { kind: 'session_stop', chatId: OWNER })
+    rig.live.handleEvent(OWNER, prompt('C'))
+    step(rig, 'Работа по расписанию', 'C', 'c1')
+    await rig.clock.advance(MINUTE)
+    expect(rig.api.calls).toHaveLength(0)
+  })
+
   test('a step without an end is closed after 15 minutes without any event, and the message folds', async () => {
     const rig = makeRig()
     rig.live.onOwnerMessage(OWNER)
@@ -327,6 +382,20 @@ describe('bounds, cleanup and recovery (N2)', () => {
     expect(rig.api.calls).toHaveLength(before)
     // Telegram did not say the message is gone: it stays recoverable.
     expect(openRecords(rig)).toHaveLength(1)
+  })
+
+  test('recovery refused locally because replies come first keeps trying', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, bash('Первый шаг'))
+    await flushMicrotasks()
+
+    const next = makeRig({ stateFile: rig.stateFile })
+    next.api.fail.editMessageText = [busy(), busy(), busy(), busy(), busy()]
+    await next.live.recoverOrphans()
+    await next.clock.advance(MINUTE)
+    expect(next.api.calls).toHaveLength(6)
+    expect(openRecords(next)).toEqual([])
   })
 
   test('recovery of several messages is paced like edits', async () => {
