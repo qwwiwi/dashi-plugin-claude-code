@@ -6,7 +6,7 @@
 // 200 send_failed, 503 when capability unwired, 403 chat not in allowlist,
 // 401 missing bearer, 400 malformed body, 413 body too large.
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -461,10 +461,10 @@ describe('POST /hooks/fallback-reply — a partly delivered answer', () => {
     expect(sent.filter((s) => s.includes('first')).length).toBe(1)
     expect(sent[1]).toContain('жжж')
 
-    // Delivered in full: the same text later is a new answer, sent from the start.
+    // Delivered in full: a repeat means the answer of the route was lost.
     const three = await post(h, { chat_id: WARCHIEF_ID, text, turn: 'turn-1' })
     expect(await three.json()).toEqual({ status: 'sent' })
-    expect(sent.length).toBe(4)
+    expect(sent.length).toBe(2)
   })
 
   test('the same text of another turn, or with no turn named, is sent whole', async () => {
@@ -504,5 +504,124 @@ describe('POST /hooks/fallback-reply — a partly delivered answer', () => {
     await post(h, { chat_id: WARCHIEF_ID, text })
     expect(sent.length).toBe(2)
     expect(sent[0]).toContain('other')
+  })
+})
+
+// The hook asks again when it saw no answer: while the first request is still
+// sending, or after it finished and only the response was lost. A turn of a
+// chat is delivered once; a failed delivery is never counted as done.
+describe('POST /hooks/fallback-reply — one delivery per chat and turn', () => {
+  interface Stub {
+    sent: Array<{ chatId: string; text: string }>
+    calls: number
+    // The next sends that fail.
+    failures: number
+    // While set, the first send waits for it.
+    hold: Promise<void> | undefined
+  }
+  async function startStub(): Promise<{ h: WebhookServerHandle; stub: Stub }> {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const stub: Stub = { sent: [], calls: 0, failures: 0, hold: undefined }
+    const { h } = await start({
+      sendMessage: async (chatId, text) => {
+        stub.calls++
+        const hold = stub.hold
+        stub.hold = undefined
+        if (hold) await hold
+        if (stub.failures > 0) {
+          stub.failures--
+          throw new Error('network down')
+        }
+        stub.sent.push({ chatId, text })
+      },
+    })
+    return { h, stub }
+  }
+  const status = async (r: Promise<Response>): Promise<unknown> =>
+    ((await (await r).json()) as { status: unknown }).status
+  const until = async (done: () => boolean): Promise<void> => {
+    for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(5)
+    expect(done()).toBe(true)
+  }
+
+  // Both requests are inside the route before the first send ends.
+  async function overlap(failFirst: boolean): Promise<{ stub: Stub; statuses: unknown[] }> {
+    const { h, stub } = await startStub()
+    let release!: () => void
+    stub.hold = new Promise<void>((r) => {
+      release = r
+    })
+    if (failFirst) stub.failures = 1
+    const body = { chat_id: WARCHIEF_ID, text: 'answer', turn: `overlap-${String(failFirst)}` }
+    const one = status(post(h, body))
+    await until(() => stub.calls === 1)
+    const two = status(post(h, body))
+    await Bun.sleep(150)
+    release()
+    return { stub, statuses: [await one, await two] }
+  }
+
+  test('two overlapping requests deliver the answer once', async () => {
+    const { stub, statuses } = await overlap(false)
+    expect(statuses).toEqual(['sent', 'sent'])
+    expect(stub.sent.length).toBe(1)
+  })
+
+  test('the first of two overlapping requests fails: the second delivers', async () => {
+    const { stub, statuses } = await overlap(true)
+    expect(statuses).toEqual(['send_failed', 'sent'])
+    expect(stub.sent.length).toBe(1)
+  })
+
+  test('a repeat after a success is answered as sent and sends nothing', async () => {
+    const { h, stub } = await startStub()
+    const body = { chat_id: WARCHIEF_ID, text: 'done once', turn: 'repeat-ok' }
+    expect(await status(post(h, body))).toBe('sent')
+    expect(await status(post(h, body))).toBe('sent')
+    expect(stub.sent.length).toBe(1)
+    // Another chat, another turn, another text, or no turn at all: a new answer.
+    await post(h, { ...body, chat_id: GROUP_ID })
+    await post(h, { ...body, turn: 'repeat-ok-2' })
+    await post(h, { ...body, text: 'done twice' })
+    await post(h, { chat_id: WARCHIEF_ID, text: 'done once' })
+    await post(h, { chat_id: WARCHIEF_ID, text: 'done once' })
+    expect(stub.sent.length).toBe(6)
+  })
+
+  test('a repeat after a full failure sends', async () => {
+    const { h, stub } = await startStub()
+    const body = { chat_id: WARCHIEF_ID, text: 'lost', turn: 'repeat-failed' }
+    stub.failures = 1
+    expect(await status(post(h, body))).toBe('send_failed')
+    expect(await status(post(h, body))).toBe('sent')
+    expect(stub.sent.map((c) => c.text)).toEqual(['lost'])
+  })
+
+  test('the record is limited in age', async () => {
+    const { h, stub } = await startStub()
+    const body = { chat_id: WARCHIEF_ID, text: 'old', turn: 'aged' }
+    try {
+      setSystemTime(new Date('2026-01-01T00:00:00Z'))
+      await post(h, body)
+      setSystemTime(new Date('2026-01-01T05:00:00Z'))
+      await post(h, body)
+      expect(stub.sent.length).toBe(1)
+      setSystemTime(new Date('2026-01-01T07:00:00Z'))
+      await post(h, body)
+      expect(stub.sent.length).toBe(2)
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test('the record is limited in size: the oldest turn is forgotten first', async () => {
+    const { h, stub } = await startStub()
+    const body = (n: number): object => ({ chat_id: WARCHIEF_ID, text: 'many', turn: `many-${n}` })
+    for (let n = 0; n <= 256; n++) await (await post(h, body(n))).json()
+    expect(stub.sent.length).toBe(257)
+    await (await post(h, body(256))).json()
+    expect(stub.sent.length).toBe(257)
+    await (await post(h, body(0))).json()
+    expect(stub.sent.length).toBe(258)
   })
 })
