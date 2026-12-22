@@ -332,7 +332,8 @@ describe('callTool', () => {
     })
     const deps = makeDeps({ telegramApi: api })
     // Build a body well past 4000 chars with paragraph breaks for clean cuts.
-    const para = 'x'.repeat(1500)
+    // Spaced words: one unbroken run is a «long token» and is masked.
+    const para = 'x '.repeat(750)
     const body = [para, para, para, para].join('\n\n')
     const result = await callTool(
       callReq('reply', {
@@ -489,7 +490,7 @@ describe('callTool', () => {
     })
     const deps = makeDeps({ telegramApi: api })
     // 9000 chars of text with paragraph breaks → expect ≥3 chunks.
-    const para = 'y'.repeat(2900)
+    const para = 'y '.repeat(1450)
     const body = [para, para, para].join('\n\n')
     const result = await callTool(
       callReq('reply', { chat_id: '164795011', text: body, format: 'text' }),
@@ -515,7 +516,7 @@ describe('callTool', () => {
       },
     })
     const deps = makeDeps({ telegramApi: api })
-    const para = 'z'.repeat(2900)
+    const para = 'z '.repeat(1450)
     const body = [para, para, para].join('\n\n')
     const result = await callTool(
       callReq('reply', { chat_id: '164795011', text: body, format: 'markdownv2' }),
@@ -954,7 +955,7 @@ describe('edit_message renders like reply (#149)', () => {
   test('rendered HTML longer than one Telegram message is a tool error, nothing is edited', async () => {
     const { deps, edited } = capturingDeps()
     const res = await callTool(
-      callReq('edit_message', { chat_id: CHAT, message_id: '42', text: '**' + 'a'.repeat(4200) + '**' }),
+      callReq('edit_message', { chat_id: CHAT, message_id: '42', text: '**' + 'a '.repeat(2100) + '**' }),
       deps,
     )
     rmSync(deps.statePaths.root, { recursive: true, force: true })

@@ -103,7 +103,7 @@ const ATOM_RE =
   /(?:<\/?(?:blockquote|pre|code|tg-spoiler|strike|strong|del|em|br|a|b|i|s|u)(?![a-z-])[^<>]*>|&(?:#\d+|[a-z]+);)/iy
 
 // Move a cut that falls inside a tag or an entity back to where it starts.
-function tagSafeCut(text: string, cut: number): number {
+function atomStart(text: string, cut: number): number {
   for (const opener of ['<', '&']) {
     const at = text.lastIndexOf(opener, cut - 1)
     if (at <= 0) continue
@@ -111,6 +111,15 @@ function tagSafeCut(text: string, cut: number): number {
     if (ATOM_RE.test(text) && ATOM_RE.lastIndex > cut) return at
   }
   return cut
+}
+
+// A hard cut never falls inside a tag, an entity or a surrogate pair: a lone
+// half reaches Telegram as U+FFFD. A limit too small for one whole character
+// takes the character.
+function safeCut(text: string, cut: number): number {
+  const at = atomStart(text, cut)
+  if ((text.codePointAt(at - 1) ?? 0) <= 0xffff) return at
+  return at > 1 ? at - 1 : at + 1
 }
 
 /**
@@ -146,7 +155,7 @@ function chooseCut(text: string, max: number): number {
   const lastLine = slice.lastIndexOf('\n')
   if (lastLine >= 0) return lastLine + 1
 
-  return tagSafeCut(text, max)
+  return safeCut(text, max)
 }
 
 // A rendered heading is a whole line that is EXACTLY one bold span —
@@ -262,7 +271,7 @@ export function splitMessage(text: string, max: number = DEFAULT_MAX): string[] 
       }
     } else if (chunk.length > max) {
       const overflow = chunk.length - max
-      cut = tagSafeCut(remaining, Math.max(1, cut - overflow - fullSuffixBudget))
+      cut = safeCut(remaining, Math.max(1, cut - overflow - fullSuffixBudget))
       ;({ state: afterState, chunk } = assemble(inherited, remaining.slice(0, cut)))
     }
     remaining = remaining.slice(cut)

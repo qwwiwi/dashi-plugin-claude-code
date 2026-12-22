@@ -8,10 +8,15 @@ const QUOTE_PREFIX_RE = /^ {0,3}>(?:[ \t]*>)*(?=[ \t]|$)[ \t]?/
 const ONE_MARKER_RE = /^[ \t]{0,3}>[ \t]?/
 const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
 
-// Where a «>» must be left alone: fenced code, inline code and the agent's own
-// pre/code tags. A blockquote tag region is already a quote.
+// Code fences on their own lines. The info string of a backtick fence cannot
+// hold a backtick, so «```x```» opens nothing.
+const FENCE_OPEN_RE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/
+const FENCE_CLOSE_RE = /^\s*(`{3,}|~{3,})\s*$/
+
+// What can protect a «>» from inside a line: a «```» pair (the converter pairs
+// them anywhere), inline code and the agent's own pre/code/blockquote tags.
 // A tag stays on one line: a stray «<pre» must not run on to a quote's «>».
-const PROTECTED_RE = /```|`[^`\n]+`|<(pre|code|blockquote)\b[^>\n]*>/gi
+const TOKEN_RE = /```|`[^`\n]+`|<(pre|code|blockquote)\b[^<>\n]*>/gi
 
 export function isQuoteLine(line: string): boolean {
   return QUOTE_PREFIX_RE.test(line)
@@ -59,13 +64,42 @@ function lineEnd(src: string, from: number): number {
   return i < 0 ? src.length : i
 }
 
+// End of the line that closes the fence `run`, opened on the line ending at
+// `from` — or the end of the text: an unclosed fence is code all the way down.
+function fenceEnd(src: string, from: number, run: string): number {
+  let end = from
+  while (end < src.length) {
+    const start = end + 1
+    end = lineEnd(src, start)
+    if (FENCE_CLOSE_RE.exec(src.slice(start, end))?.[1]?.startsWith(run)) break
+  }
+  return end
+}
+
+// Drop the blank lines around a quote's content (by line: a regex anchored at
+// the end of the text backtracks quadratically over a run of blank lines).
+function trimBlankLines(lines: ReadonlyArray<string>): string {
+  const filled = (line: string): boolean => !/^[ \t]*$/.test(line)
+  const first = lines.findIndex(filled)
+  return first < 0 ? '' : lines.slice(first, lines.findLastIndex(filled) + 1).join('\n')
+}
+
 /**
  * Cut markdown into plain parts and quotes. A quote segment carries its content
  * without markers; the newline after it opens the next text segment.
+ *
+ * One forward pass: a fence or a tag region is jumped over once, and a closer
+ * is searched for only when the text is known to hold one further on.
  */
 export function splitQuotes(input: string): QuoteSegment[] {
   if (!input.includes('>')) return [{ kind: 'text', text: input }]
   const src = input.replace(/\r\n/g, '\n')
+
+  // Where the last closer of each kind starts.
+  const lastCloser: Record<string, number> = { '```': src.lastIndexOf('```') }
+  for (const m of src.matchAll(/<\/(pre|code|blockquote)>/gi)) lastCloser[m[1]!.toLowerCase()] = m.index
+  const nothingClosesAfter = Math.max(...Object.values(lastCloser))
+
   const segments: QuoteSegment[] = []
   let plain = ''
   let plainStart = 0
@@ -74,7 +108,7 @@ export function splitQuotes(input: string): QuoteSegment[] {
 
   while (pos < src.length) {
     let end = lineEnd(src, pos)
-    const line = src.slice(pos, end)
+    let line = src.slice(pos, end)
 
     if (isQuoteLine(line)) {
       const start = pos
@@ -85,13 +119,9 @@ export function splitQuotes(input: string): QuoteSegment[] {
         run.push(next)
         end += 1 + next.length
       }
-      const content = unquoteLines(run)
-        .map(l => l.text)
-        .join('\n')
-        .replace(/^(?:[ \t]*\n)+/, '')
-        .replace(/(?:\n[ \t]*)+$/, '')
+      const content = trimBlankLines(unquoteLines(run).map(l => l.text))
       // A run of bare markers has nothing to quote — leave it as written.
-      if (content.trim() !== '') {
+      if (content !== '') {
         plain += src.slice(plainStart, start)
         if (plain !== '') segments.push({ kind: 'text', text: plain })
         segments.push({ kind: 'quote', text: content })
@@ -103,39 +133,43 @@ export function splitQuotes(input: string): QuoteSegment[] {
       continue
     }
 
-    // Skip protected regions that start on this line; they may span many.
-    const tilde = /^\s*(~{3,})/.exec(line)?.[1]
-    if (tilde !== undefined) {
-      const closer = new RegExp(`\\n[ \\t]*${tilde}~*[ \\t]*(?=\\n|$)`, 'g')
-      closer.lastIndex = end
-      if (closer.exec(src) !== null) end = closer.lastIndex
+    const fence = FENCE_OPEN_RE.exec(line)?.[1]
+    if (fence !== undefined) {
+      pos = fenceEnd(src, end, fence) + 1
+      continue
     }
-    let scan = pos
-    for (;;) {
-      PROTECTED_RE.lastIndex = scan
-      const m = PROTECTED_RE.exec(src)
-      if (m === null || m.index >= end) break
+
+    // Regions that start on this line; they may end many lines further on.
+    let base = pos
+    let from = 0
+    while (base <= nothingClosesAfter) {
+      TOKEN_RE.lastIndex = from
+      const m = TOKEN_RE.exec(line)
+      if (m === null) break
+      from = TOKEN_RE.lastIndex
       const tag = m[1]?.toLowerCase()
-      const after = m.index + m[0].length
-      scan = after
-      if (m[0] === '```') {
-        const close = src.indexOf('```', after)
-        if (close >= 0) scan = close + 3
-      } else if (tag !== undefined) {
-        const closeRe = new RegExp(`</${tag}>`, 'gi')
-        closeRe.lastIndex = after
-        const close = closeRe.exec(src)
-        if (close !== null) {
-          scan = closeRe.lastIndex
-          if (tag === 'blockquote') {
-            // Markers inside an explicit quote would nest — drop them.
-            plain += src.slice(plainStart, after) + stripQuoteMarkers(src.slice(after, close.index))
-            plainStart = close.index
-            changed = true
-          }
-        }
+      const kind = tag ?? (m[0] === '```' ? '```' : undefined)
+      const after = base + from
+      // Inline code, or an opener nothing ever closes.
+      if (kind === undefined || (lastCloser[kind] ?? -1) < after) continue
+      const closeRe = new RegExp(tag === undefined ? '```' : `</${tag}>`, 'gi')
+      closeRe.lastIndex = after
+      const close = closeRe.exec(src)!
+      if (tag === 'blockquote') {
+        // Markers inside an explicit quote would nest — drop them.
+        plain += src.slice(plainStart, after) + stripQuoteMarkers(src.slice(after, close.index))
+        plainStart = close.index
+        changed = true
       }
-      if (scan > end) end = lineEnd(src, scan)
+      const resume = close.index + close[0].length
+      if (resume <= end) {
+        from = resume - base
+      } else {
+        end = lineEnd(src, resume)
+        line = src.slice(resume, end)
+        base = resume
+        from = 0
+      }
     }
     pos = end + 1
   }

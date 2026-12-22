@@ -463,6 +463,27 @@ describe('deliverClaim format → parse_mode mapping (FIX-F)', () => {
     expect(call.text).not.toContain('**')
   }, 5_000)
 
+  // Review b897 (B1): the group Stop hook path converts and splits here.
+  test('format=auto masks secrets before converting and splitting', async () => {
+    const router = makeRouter(fx, policyForOwner())
+    const marker = 'SyntheticMarker0123456789abcde'
+    await seedOutboxFile(fx.stateDir, ownerChat, `${Date.now()}-secret.json`, {
+      text: `> secrets/sample-note\n${'ж'.repeat(3950)}${marker}`,
+      chat_id: ownerChat,
+      timestamp: '2026-06-05T00:00:00Z',
+      format: 'auto',
+    })
+
+    await router.start()
+    await new Promise((r) => setTimeout(r, 600))
+    await router.stop()
+
+    const all = fx.telegram.calls.map((c) => (c.text as string).replace(/<[^>]*>/g, '')).join('')
+    expect(all).not.toContain('sample-note')
+    expect(all).not.toContain('Marker01234')
+    expect(all).toContain('Synt***bcde')
+  }, 5_000)
+
   test('format=auto long payload → chunked into multiple sends', async () => {
     const router = makeRouter(fx, policyForOwner())
     const para = `${'строка анализа воркшопа '.repeat(40)}\n\n`

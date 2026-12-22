@@ -4,9 +4,16 @@
 import type { IncomingMessage, ServerResponse } from 'http'
 
 import { redactToken, resolveAskGuardMode } from '../../config.js'
-import { stripQuoteMarkers } from '../../format/quote.js'
+import { splitMessage } from '../../format/chunk.js'
+import { htmlChunkToPlain } from '../../format/guest-layout.js'
+import {
+  isTelegramHtmlParseError,
+  isTelegramTooLongError,
+  markdownToTelegramHtml,
+} from '../../format/html.js'
 import { activeLeases, loadAutonomyState } from '../../autonomy/store.js'
 import { analyzeAskDetailed } from '../../safety/ask-guard.js'
+import { redactSecrets } from '../../safety/redact.js'
 import { FallbackReplyRouteRequestSchema } from '../../schemas.js'
 import type { WebhookDeps } from '../server.js'
 import { authGate, chatIdAllowed, readJsonBody, reply } from './shared.js'
@@ -122,8 +129,21 @@ export async function handleFallbackReply(
   }
 
   try {
-    // Plain-text send: a markdown quote would arrive as raw «>» characters.
-    await sendMessage(payload.chat_id, stripQuoteMarkers(payload.text))
+    // Like an ordinary reply: mask the whole source, render, split, and send a
+    // chunk Telegram refuses (nothing delivered) once more as plain text.
+    const redact = deps.redact ?? ((text: string): string => redactSecrets(text))
+    for (const chunk of splitMessage(markdownToTelegramHtml(redact(payload.text)))) {
+      try {
+        await sendMessage(payload.chat_id, chunk, { parse_mode: 'HTML' })
+      } catch (err) {
+        if (!isTelegramHtmlParseError(err) && !isTelegramTooLongError(err)) throw err
+        log.warn('fallback-reply HTML refused, retrying as plain text', {
+          chat_id: payload.chat_id,
+          error: err instanceof Error ? redactToken(err.message) : String(err),
+        })
+        await sendMessage(payload.chat_id, htmlChunkToPlain(chunk))
+      }
+    }
   } catch (err) {
     // A failed send must never wedge the hook. We log and answer 200 (not 5xx)
     // with an explicit {status:'send_failed'} so the hook can distinguish a

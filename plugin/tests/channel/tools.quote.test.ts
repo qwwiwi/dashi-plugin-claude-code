@@ -31,11 +31,14 @@ interface Sent {
   parse_mode: string | undefined
 }
 
-function stubApi(sent: Sent[], failHtml = false): TelegramApi {
+function stubApi(sent: Sent[], failHtml = false, failWith?: string): TelegramApi {
   const record = (method: string, text: string, parseMode: string | undefined): void => {
     sent.push({ method, text, parse_mode: parseMode })
     if (failHtml && parseMode === 'HTML') {
       throw new Error("Bad Request: can't parse entities: unsupported start tag")
+    }
+    if (failWith !== undefined && parseMode === 'HTML') {
+      throw Object.assign(new Error(failWith), { error_code: 400, description: failWith })
     }
   }
   return {
@@ -80,14 +83,27 @@ function makeConfig(rich: boolean): AppConfig {
 async function call(
   name: 'reply' | 'edit_message',
   args: Record<string, unknown>,
-  opts: { failHtml?: boolean; rich?: boolean; guests?: GuestQueryRegistry; api?: TelegramApi } = {},
+  opts: {
+    failHtml?: boolean
+    failWith?: string
+    rich?: boolean
+    guests?: GuestQueryRegistry
+    api?: TelegramApi
+    // Wrap the stub in the real safety wrapper, as server.ts does.
+    safe?: boolean
+    redact?: (text: string) => string
+  } = {},
 ): Promise<Sent[]> {
   const sent: Sent[] = []
+  const stub = opts.api ?? stubApi(sent, opts.failHtml, opts.failWith)
   const root = mkdtempSync(join(tmpdir(), 'dashi-quote-test-'))
   const deps: ToolDeps = {
     config: makeConfig(opts.rich ?? false),
     statePaths: { root, inbox: join(root, 'inbox') } as unknown as StatePaths,
-    telegramApi: opts.api ?? stubApi(sent, opts.failHtml),
+    telegramApi: opts.safe === true
+      ? createSafeTelegramApi(stub, silentLog, undefined, createRichLatch())
+      : stub,
+    ...(opts.redact !== undefined ? { redact: opts.redact } : {}),
     log: silentLog,
     statusManager: {
       isActive: () => false,
@@ -191,3 +207,149 @@ describe('guest answers — quotes', () => {
     expect(sent[1]!.parse_mode).toBeUndefined()
   })
 })
+
+// Review b897 (B1): masking must see the source, not the formatted or cut text.
+// All values below are synthetic.
+describe('secrets are masked before formatting and splitting (B1)', () => {
+  const PATH_QUOTE = '> secrets/sample-note'
+  const MARKER = 'SyntheticMarker0123456789abcde'
+  const LONG_QUOTE = `> ${'ж'.repeat(3961)}${MARKER}`
+  const visible = (sent: Sent[]): string =>
+    sent.map(s => s.text.replace(/<[^>]*>/g, '')).join('')
+
+  test('reply: a quoted secret path', async () => {
+    const sent = await call('reply', { text: PATH_QUOTE }, { safe: true })
+    expect(sent).toEqual([
+      { method: 'send', text: '<blockquote>secrets/***</blockquote>', parse_mode: 'HTML' },
+    ])
+  })
+
+  test('reply: a long token straddling the chunk boundary', async () => {
+    const sent = await call('reply', { text: LONG_QUOTE }, { safe: true })
+    expect(visible(sent)).not.toContain('Marker01234')
+    expect(visible(sent)).toEndWith('Synt***bcde')
+  })
+
+  for (const format of ['text', 'markdownv2'] as const) {
+    test(`reply format=${format}: a server secret straddling the chunk boundary`, async () => {
+      const secret = 'correct horse battery staple'
+      const sent = await call(
+        'reply',
+        { text: `${'ж'.repeat(3990)}${secret}`, format },
+        { redact: t => t.replaceAll(secret, '[REDACTED]') },
+      )
+      expect(sent.map(s => s.text).join('')).toBe(`${'ж'.repeat(3990)}[REDACTED]`)
+    })
+  }
+
+  test('edit_message: a quoted secret path', async () => {
+    const sent = await call('edit_message', { message_id: '42', text: PATH_QUOTE }, { safe: true })
+    expect(sent[0]!.text).toBe('<blockquote>secrets/***</blockquote>')
+  })
+
+  test('guest answer: a quoted secret path', async () => {
+    const sent = await call(
+      'reply',
+      { text: PATH_QUOTE, guest_query_id: 'g1' },
+      { safe: true, guests: oneGuest() },
+    )
+    expect(sent[0]!.text).toBe('<blockquote>secrets/***</blockquote>')
+  })
+
+  test('plain retries of reply, edit and guest carry no secret', async () => {
+    const text = '> see secrets/sample-note'
+    const runs = [
+      await call('reply', { text }, { safe: true, failHtml: true }),
+      await call('edit_message', { message_id: '42', text }, { safe: true, failHtml: true }),
+      await call('reply', { text, guest_query_id: 'g1' }, { safe: true, failHtml: true, guests: oneGuest() }),
+    ]
+    for (const sent of runs) expect(sent.at(-1)!.text).toBe('see secrets/***')
+  })
+
+  test('automatic rich reply: a quoted secret path', async () => {
+    const table = '| a | b |\n|---|---|\n| 1 | 2 |'
+    const sent = await call('reply', { text: `${table}\n\n${PATH_QUOTE}` }, { rich: true, safe: true })
+    expect(sent).toEqual([
+      { method: 'rich', text: `${table}\n\n> secrets/***`, parse_mode: undefined },
+    ])
+  })
+
+  test('the second masking pass does not eat the closing tag of a quote or bold', async () => {
+    const sent = await call(
+      'reply',
+      { text: '> see secrets/sample-note\nurl <b>https://example.com/?token=abc123</b>' },
+      { safe: true },
+    )
+    expect(sent).toEqual([{
+      method: 'send',
+      text: '<blockquote>see secrets/***</blockquote>\nurl <b>https://example.com/?token=[REDACTED]</b>',
+      parse_mode: 'HTML',
+    }])
+  })
+
+  test('the masks are not read as markdown', async () => {
+    const sent = await call(
+      'reply',
+      { text: 'host 10.1.2.3, key ghp_' + 'a1B2'.repeat(9) + '(old) and **bold**, secrets/x **too**' },
+      { safe: true },
+    )
+    expect(sent[0]!.text).toBe(
+      'host 10.***.***.3, key [REDACTED](old) and <b>bold</b>, secrets/*** <b>too</b>',
+    )
+  })
+
+  test('a masked markdown link stays a link', async () => {
+    const sent = await call('reply', { text: '[doc](https://example.com/?code=abc123) next' }, { safe: true })
+    expect(sent[0]!.text).toBe('<a href="https://example.com/?code=[REDACTED]">doc</a> next')
+  })
+})
+
+// Review b897 (B3): the edit limit is on the visible text.
+describe('edit_message — long bodies (B3)', () => {
+  const edit = (text: string, opts: Parameters<typeof call>[2] = {}): Promise<Sent[]> =>
+    call('edit_message', { message_id: '42', text }, opts)
+
+  test('a quote of 4072 characters is edited, not refused', async () => {
+    const sent = await edit(`> ${'ж'.repeat(4072)}`)
+    expect(sent).toEqual([
+      { method: 'edit', text: `<blockquote>${'ж'.repeat(4072)}</blockquote>`, parse_mode: 'HTML' },
+    ])
+  })
+
+  test('«message is too long» from Telegram gets a plain retry', async () => {
+    const sent = await edit(`> ${'ж'.repeat(4072)}`, { failWith: 'Bad Request: message is too long' })
+    expect(sent[1]).toEqual({ method: 'edit', text: 'ж'.repeat(4072), parse_mode: undefined })
+  })
+
+  test('the plain retry is bounded to 4096 and cut between characters', async () => {
+    // Renders short (the separator row is dropped), but the source is long.
+    const source = `| ${'a'.repeat(10)} |\n|${'-'.repeat(5000)}|\n| 1 |\n`
+    const sent = await edit(source, { failHtml: true })
+    expect(sent[1]!.text).toBe(source.slice(0, 4096))
+  })
+
+  test('a body that only masking pushes over the limit goes out plain', async () => {
+    const sent = await edit(`${'ж'.repeat(4087)} 1.1.1.1`, { safe: true })
+    expect(sent.length).toBe(1)
+    expect(sent[0]!.parse_mode).toBeUndefined()
+    expect(sent[0]!.text.length).toBe(4096)
+  })
+})
+
+// Review b897 (N1): private-use characters in the text are text.
+describe('guest answers — private-use characters (N1)', () => {
+  test('literal U+E001 / U+E002 in inline code do not become quote tags', async () => {
+    const sent = await call(
+      'reply',
+      { text: 'a `\uE001x\uE002` b\n> q', guest_query_id: 'g1' },
+      { guests: oneGuest() },
+    )
+    expect(sent[0]!.text).toBe('a <code>\uE001x\uE002</code> b\n<blockquote>q</blockquote>')
+  })
+})
+
+function oneGuest(): GuestQueryRegistry {
+  const r = new GuestQueryRegistry()
+  r.register({ guestQueryId: 'g1', callerUserId: CHAT, callerChatId: CHAT, messageText: 'q' })
+  return r
+}

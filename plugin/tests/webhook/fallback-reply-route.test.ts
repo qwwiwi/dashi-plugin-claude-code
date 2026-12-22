@@ -214,7 +214,9 @@ describe('POST /hooks/fallback-reply', () => {
     const resp = await post(h, { chat_id: WARCHIEF_ID, text: cjk })
     expect(resp.status).toBe(200)
     expect(await resp.json()).toEqual({ status: 'sent' })
-    expect(calls).toEqual([{ chatId: WARCHIEF_ID, text: cjk }])
+    // Split like an ordinary reply (4000 per message); nothing is lost.
+    expect(calls.map(c => c.text.length)).toEqual([4000, 96])
+    expect(calls.map(c => c.text).join('')).toBe(cjk)
   })
 })
 
@@ -308,10 +310,50 @@ describe('POST /hooks/fallback-reply — ask-guard', () => {
 })
 
 describe('POST /hooks/fallback-reply — markdown quotes', () => {
-  test('the plain-text send carries no «>» markers', async () => {
+  interface Call {
+    text: string
+    parse_mode: string | undefined
+  }
+  async function run(text: string, failWith?: string): Promise<{ calls: Call[]; status: unknown }> {
     process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
-    const { h, calls } = await start()
-    await post(h, { chat_id: WARCHIEF_ID, text: '> one\n>\n> two\nthree > two' })
-    expect(calls).toEqual([{ chatId: WARCHIEF_ID, text: 'one\n\ntwo\nthree > two' }])
+    const calls: Call[] = []
+    const { h } = await start({
+      sendMessage: async (_chatId, body, opts) => {
+        calls.push({ text: body, parse_mode: opts?.parse_mode })
+        if (failWith !== undefined && opts?.parse_mode === 'HTML') {
+          throw Object.assign(new Error(failWith), { error_code: 400, description: failWith })
+        }
+      },
+    })
+    const resp = await post(h, { chat_id: WARCHIEF_ID, text })
+    const json = (await resp.json()) as { status: unknown }
+    return { calls, status: json.status }
+  }
+
+  // Review b897 (B4).
+  test('the answer goes out as HTML with its quote', async () => {
+    const { calls, status } = await run('> one')
+    expect(status).toBe('sent')
+    expect(calls).toEqual([{ text: '<blockquote>one</blockquote>', parse_mode: 'HTML' }])
+  })
+
+  for (const failure of ["Bad Request: can't parse entities: x", 'Bad Request: message is too long']) {
+    test(`«${failure}» → plain retry without «>» markers or tags`, async () => {
+      const { calls, status } = await run('> one\n>\n> two\nthree > two', failure)
+      expect(status).toBe('sent')
+      expect(calls[1]).toEqual({ text: 'one\n\ntwo\nthree > two', parse_mode: undefined })
+    })
+  }
+
+  test('an answer that renders past one message is split', async () => {
+    const { calls } = await run(`> ${'& '.repeat(2000)}`)
+    expect(calls.length).toBeGreaterThan(1)
+    for (const c of calls) expect(c.text.length).toBeLessThanOrEqual(4096)
+  })
+
+  // Review b897 (B1).
+  test('secrets are masked before rendering', async () => {
+    const { calls } = await run('> secrets/sample-note')
+    expect(calls[0]!.text).toBe('<blockquote>secrets/***</blockquote>')
   })
 })

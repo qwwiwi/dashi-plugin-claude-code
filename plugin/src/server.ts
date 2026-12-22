@@ -853,6 +853,8 @@ const askUserQuestionUi = createAskUserQuestionUi({
   // a timed-out question is auto-registered. StatePaths is structurally an
   // AutonomyPaths (both expose `root`).
   autonomyPaths: statePaths,
+  // Ids of open «Другое» prompts, deleted at the next start after a crash.
+  promptStatePaths: statePaths,
 })
 askUserQuestionUiRef = askUserQuestionUi
 // Permission gate (2026-06-09): interactive Allow/Deny confirm relay for the
@@ -1258,6 +1260,7 @@ if (
           telegramApi.sendPhoto(chatId, filePath, opts),
       },
       logger: log,
+      redact: (text) => redactSecrets(text, apiSecrets),
     })
     // start() rehydrates sessions.json, prunes dead tmux sessions, and
     // arms the per-chat outbox pollers. Failures are surfaced but do
@@ -1551,6 +1554,9 @@ try {
   throw err
 }
 
+// Prompts an earlier run could not delete. Never rejects.
+void askUserQuestionUi.releaseEarlierPrompts()
+
 // ─────────────────────────────────────────────────────────────────────
 // Optional inbound webhook (/hooks/agent). Disabled by default. When
 // enabled it lets other agents push notifications into this MCP channel
@@ -1584,12 +1590,12 @@ try {
     reactToMessage: (chatId, messageId, emoji) =>
       telegramApi.setMessageReaction(chatId, messageId, emoji),
     // 2026-06-03 (feature/dm-fallback-reply-hook): DM fallback-reply route
-    // capability. Fire-and-forget plain-text send through the same
-    // safe-wrapped, rate-limited telegramApi so the fallback shares the
-    // per-chat rate budget. Drops the returned message_id (the route only
-    // needs Promise<void>).
-    sendMessage: (chatId, text) =>
-      telegramApi.sendMessage(chatId, text, {}).then(() => undefined),
+    // capability. Sends through the same safe-wrapped, rate-limited
+    // telegramApi so the fallback shares the per-chat rate budget. Drops the
+    // returned message_id (the route only needs Promise<void>).
+    sendMessage: (chatId, text, opts) =>
+      telegramApi.sendMessage(chatId, text, opts ?? {}).then(() => undefined),
+    redact: (text) => redactSecrets(text, apiSecrets),
     // Permission gate (2026-06-09): interactive confirm relay + Allow/Deny UI.
     // The route gates on config.permission_gate.enabled internally.
     permissionRelay: permissionGateRelay,

@@ -2,7 +2,10 @@
 // the client keeps the reply panel above the input field until the prompt
 // message is deleted.
 
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
 import {
   createAskUserQuestionRelay,
@@ -34,6 +37,10 @@ interface HarnessOptions {
   deleteMessage?: (messageId: number) => Promise<void>
   // Runs while the «Другое» prompt is being sent.
   duringPromptSend?: () => void
+  // The «Другое» prompt send does not resolve before this does.
+  holdPromptSend?: Promise<void>
+  // State root for the on-disk record of open prompts.
+  root?: string
   now?: () => number
 }
 
@@ -55,6 +62,7 @@ function mk(options: HarnessOptions = {}): Harness {
       if (text.includes('Введи ответ текстом')) {
         promptIds.push(message_id)
         options.duringPromptSend?.()
+        await options.holdPromptSend
       }
       return { message_id }
     },
@@ -81,6 +89,7 @@ function mk(options: HarnessOptions = {}): Harness {
     telegramApi: api,
     relay,
     ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.root !== undefined ? { promptStatePaths: { root: options.root } } : {}),
   })
   const tap = async (data: string): Promise<void> => {
     await ui.handleAskCallback({
@@ -265,5 +274,114 @@ describe('«Другое» prompt is deleted when its question ends', () => {
     await tick()
     expect(h.relay.isPending(id)).toBe(false)
     expect(h.warnings).toContain('ask_user_question other prompt delete failed')
+  })
+})
+
+// Review b897 (B6): shutdown and restart must not leave a prompt behind.
+describe('«Другое» prompt across shutdown and restart', () => {
+  const roots: string[] = []
+  const mkRoot = (): string => {
+    const root = mkdtempSync(join(tmpdir(), 'dashi-prompts-'))
+    roots.push(root)
+    return root
+  }
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  })
+
+  test('shutdown waits for a prompt that is still being sent, and deletes it', async () => {
+    let release = (): void => {}
+    const h = mk({ holdPromptSend: new Promise<void>(r => { release = r }) })
+    const id = await h.ask()
+    const tapping = h.tapOther(id)
+    await tick()
+    let done = false
+    const closing = h.ui.releaseAllPrompts().then(() => { done = true })
+    await tick()
+    expect(done).toBe(false)
+    release()
+    await closing
+    await tapping
+    expect(h.prompts().length).toBe(1)
+    expect(h.deleted).toEqual(h.prompts())
+    expect(h.ui.awaitingOtherCount()).toBe(0)
+  })
+
+  test('shutdown waits for a deletion already under way', async () => {
+    let release = (): void => {}
+    const held = new Promise<void>(r => { release = r })
+    const h = mk({ deleteMessage: () => held })
+    const id = await h.ask()
+    await h.tapOther(id)
+    await h.reply(h.prompts()[0]!)
+    let done = false
+    const closing = h.ui.releaseAllPrompts().then(() => { done = true })
+    await tick()
+    expect(done).toBe(false)
+    release()
+    await closing
+  })
+
+  test('no new prompt is sent once shutdown has begun', async () => {
+    const h = mk()
+    const id = await h.ask()
+    await h.ui.releaseAllPrompts()
+    await h.tapOther(id)
+    expect(h.prompts()).toEqual([])
+  })
+
+  test('a prompt open at a crash is deleted at the next start; a reply to it is ordinary', async () => {
+    const root = mkRoot()
+    const first = mk({ root })
+    await first.tapOther(await first.ask())
+    const prompt = first.prompts()[0]!
+
+    const second = mk({ root })
+    await second.ui.releaseEarlierPrompts()
+    expect(second.deleted).toEqual([prompt])
+    expect(await second.reply(prompt)).toBe(false)
+
+    const third = mk({ root })
+    await third.ui.releaseEarlierPrompts()
+    expect(third.deleted).toEqual([])
+  })
+
+  test('a deleted prompt leaves the record', async () => {
+    const root = mkRoot()
+    const first = mk({ root })
+    await first.tapOther(await first.ask())
+    await first.reply(first.prompts()[0]!)
+    await tick()
+    const second = mk({ root })
+    await second.ui.releaseEarlierPrompts()
+    expect(second.deleted).toEqual([])
+  })
+
+  test('a prompt whose deletion failed is retried at the next start', async () => {
+    const root = mkRoot()
+    const first = mk({ root, deleteMessage: async () => { throw new Error('network') } })
+    await first.tapOther(await first.ask())
+    await first.ui.releaseAllPrompts()
+    const second = mk({ root })
+    await second.ui.releaseEarlierPrompts()
+    expect(second.deleted).toEqual(first.prompts())
+  })
+
+  test('the start cleanup leaves prompts of this run alone', async () => {
+    const root = mkRoot()
+    const h = mk({ root })
+    await h.tapOther(await h.ask())
+    await h.ui.releaseEarlierPrompts()
+    expect(h.deleted).toEqual([])
+    expect(h.ui.awaitingOtherCount()).toBe(1)
+  })
+
+  test('a corrupt record is logged and ignored', async () => {
+    const root = mkRoot()
+    writeFileSync(join(root, 'ask-other-prompts.json'), '{not json')
+    const h = mk({ root })
+    await h.ui.releaseEarlierPrompts()
+    expect(h.deleted).toEqual([])
+    expect(h.warnings).toContain('ask_user_question prompt record unreadable')
   })
 })

@@ -7,6 +7,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { splitMessage } from '../../src/format/chunk.js'
 import { markdownToTelegramHtml } from '../../src/format/html.js'
+import { splitQuotes, stripQuoteMarkers } from '../../src/format/quote.js'
 import { hardenSoftBreaks } from '../../src/format/rich.js'
 import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 
@@ -165,4 +166,84 @@ describe('hardenSoftBreaks — quotes on the rich (raw markdown) path', () => {
     const top = '```\n>> a\n> b\nc\n```'
     expect(hardenSoftBreaks(top)).toBe(top)
   })
+})
+
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+// Review b897 (B2).
+describe('splitMessage — code-point boundaries', () => {
+  test('a hard cut in a quote does not split a surrogate pair', () => {
+    const chunks = splitMessage(markdownToTelegramHtml(`> ${'ж'.repeat(3974)}😀${'ж'.repeat(30)}`))
+    expect(chunks.length).toBe(2)
+    for (const chunk of chunks) expect(chunk).not.toMatch(LONE_SURROGATE)
+    expect(chunks.join('').split('😀').length).toBe(2)
+  })
+
+  test('neither does a hard cut in ordinary text or code, at any limit', () => {
+    for (const text of ['😀'.repeat(200), `<pre>${'a😀'.repeat(100)}</pre>`]) {
+      for (let max = 30; max <= 45; max++) {
+        for (const chunk of splitMessage(text, max)) {
+          expect(chunk).not.toMatch(LONE_SURROGATE)
+          expect(chunk.length).toBeLessThanOrEqual(max)
+        }
+      }
+    }
+  })
+
+  test('a limit smaller than one character still terminates with whole characters', () => {
+    expect(splitMessage('😀😀', 1)).toEqual(['😀', '😀'])
+  })
+})
+
+// Review b897 (B5): a fence is open until a matching closer or the end.
+describe('quotes and code fences', () => {
+  const untouched = [
+    '```\n> x',
+    '```sh\n> x\n> y',
+    '~~~\n> x',
+    '````\n```\n> x',
+    '````\n> x\n```\n> y',
+    '~~~~\n~~~\n> x',
+    '```\n~~~\n> x',
+    'code: ```\n> x\n``` done',
+    '<pre>\n> x\n</pre>',
+    '<code>\n> x\n</code>',
+  ]
+  for (const text of untouched) {
+    test(`«>» is code in ${JSON.stringify(text)}`, () => {
+      expect(stripQuoteMarkers(text)).toBe(text)
+      expect(markdownToTelegramHtml(text)).not.toContain('<blockquote')
+    })
+  }
+
+  test('a quote after the closing fence is a quote again', () => {
+    expect(stripQuoteMarkers('````\n```\n> code\n````\n> y')).toBe('````\n```\n> code\n````\ny')
+    expect(stripQuoteMarkers('```x``` inline\n> y')).toBe('```x``` inline\ny')
+    expect(stripQuoteMarkers('a lone ``` mid-line\n> y')).toBe('a lone ``` mid-line\ny')
+    expect(stripQuoteMarkers('a lone <pre> in prose\n> y')).toBe('a lone <pre> in prose\ny')
+  })
+
+  test('a fence inside a model-written quote keeps its «>»', () => {
+    expect(stripQuoteMarkers('<blockquote>\n> a\n```\n> code\n```\n</blockquote>')).toBe(
+      '<blockquote>\na\n```\n> code\n```\n</blockquote>',
+    )
+  })
+})
+
+// Review b897 (N2): one linear pass.
+describe('splitQuotes — linear time', () => {
+  const inputs: Record<string, string> = {
+    'plain lines': `${'plain\n'.repeat(48_000)}> q`,
+    'unclosed tags': `${'a <pre> b <code> <blockquote>\n'.repeat(48_000)}> q`,
+    'blank quote lines': `${'> \n'.repeat(48_000)}> q\n${'> \n'.repeat(48_000)}> end`,
+    'open tags on one line': `${'<pre '.repeat(48_000)}\n> q`,
+    'markers on one line': `${'> '.repeat(48_000)}q`,
+  }
+  for (const [name, input] of Object.entries(inputs)) {
+    test(`48 000 × ${name} take under 100 ms`, () => {
+      const started = performance.now()
+      splitQuotes(input)
+      expect(performance.now() - started).toBeLessThan(100)
+    })
+  }
 })

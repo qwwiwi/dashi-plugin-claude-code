@@ -193,12 +193,15 @@ export interface WebhookDeps {
   // normally answers through the `mcp__dashi-channel__reply` MCP tool. When a
   // turn ends WITHOUT having sent such a reply, the fallback-reply Stop hook
   // posts the turn's final assistant text to POST /hooks/fallback-reply and we
-  // send it via this capability — a fire-and-forget plain-text Telegram
-  // message so the warchief still sees the answer. Wired through the same
+  // send it via this capability — HTML like an ordinary reply, plain on a
+  // refusal — so the warchief still sees the answer. Wired through the same
   // safe-wrapped, rate-limited telegramApi as every other outbound send.
   // Optional so tests/legacy paths can omit; when absent the route answers 503
   // and the hook degrades to a no-op (no fallback, no crash).
-  sendMessage?: (chatId: string, text: string) => Promise<void>
+  sendMessage?: (chatId: string, text: string, opts?: { parse_mode?: 'HTML' }) => Promise<void>
+  // Secret masking with the server's extra secrets, applied to the whole
+  // fallback text before rendering. Default: the built-in patterns only.
+  redact?: (text: string) => string
   // Permission gate (2026-06-09): the interactive confirm relay + its
   // Telegram Allow/Deny UI. POST /hooks/permission/request submits to the
   // relay, sends the keyboard via permissionUi.sendPrompt, and long-waits for

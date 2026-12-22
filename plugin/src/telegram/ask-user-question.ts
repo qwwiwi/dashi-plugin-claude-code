@@ -44,8 +44,9 @@
 //   4. The client shows the reply panel until the prompt message is deleted,
 //      so the prompt is deleted as soon as it can no longer be answered:
 //      reply consumed, question answered / advanced / timed out / expired,
-//      prompt replaced, TTL, shutdown. Best-effort, never awaited by the
-//      answer path.
+//      prompt replaced, TTL, shutdown, and at the next start for a run that
+//      did not get that far (ask-prompt-messages.ts). Best-effort, never
+//      awaited by the answer path.
 
 import type { Logger } from '../log.js'
 import type { AppConfig } from '../config.js'
@@ -59,6 +60,7 @@ import type {
 import type { InlineKeyboardLike, TelegramApi } from '../channel/tools.js'
 import { escapeHtml } from '../format/html.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
+import { createPromptMessages } from './ask-prompt-messages.js'
 import { addQuestion, computeScopeDigest, updateAutonomyState, type AutonomyPaths } from '../autonomy/store.js'
 import {
   grantLease,
@@ -253,8 +255,11 @@ export function renderClosedQuestionBody(
 export interface OtherPromptControl {
   /** Delete the prompts whose question is no longer the open one. */
   releaseStalePrompts(): void
-  /** Delete every open prompt (shutdown). Never rejects. */
+  /** Shutdown: delete every open prompt, those still being sent included, and
+   *  send no more. Never rejects. */
   releaseAllPrompts(): Promise<void>
+  /** Start: delete the prompts an earlier run left open. Never rejects. */
+  releaseEarlierPrompts(): Promise<void>
 }
 
 export interface AskUserQuestionUiDeps {
@@ -270,6 +275,9 @@ export interface AskUserQuestionUiDeps {
   // (and tests that don't exercise autonomy) still construct the UI. Every
   // registry access is fail-open — a store error NEVER breaks the ask flow.
   autonomyPaths?: AutonomyPaths
+  // State root for the ids of open «Другое» prompts, so that a restart can
+  // delete them.
+  promptStatePaths?: AutonomyPaths
 }
 
 export interface AskUserQuestionUi {
@@ -634,19 +642,11 @@ export function createAskUserQuestionUi(
   const awaitingOther = new Map<string, AwaitingOtherEntry>()
   const otherTtlMs = config.ask_user_question.timeout_ms
 
-  // Remove the prompt message so the client drops its reply panel. A failure
-  // (already deleted, no rights, network) only leaves the panel behind.
-  async function deletePrompt(chatId: string, messageId: number): Promise<void> {
-    try {
-      await telegramApi.deleteMessage(chatId, messageId)
-    } catch (err) {
-      log.warn('ask_user_question other prompt delete failed', {
-        chat_id: chatId,
-        message_id: messageId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    }
-  }
+  // The prompt messages themselves: deletion, what shutdown waits for, and the
+  // record a restart cleans up from.
+  const promptMessages = createPromptMessages({ telegramApi, log, paths: deps.promptStatePaths })
+  // Set at shutdown: a prompt sent from then on could not be taken back.
+  let closing = false
 
   // The one way a slot is closed: forgetting it first makes the delete happen once.
   function dropPrompt(chatId: string): Promise<void> {
@@ -655,7 +655,7 @@ export function createAskUserQuestionUi(
     awaitingOther.delete(chatId)
     return entry.promptMessageId === undefined
       ? Promise.resolve()
-      : deletePrompt(chatId, entry.promptMessageId)
+      : promptMessages.remove(chatId, entry.promptMessageId)
   }
 
   function isOpenQuestion(requestId: string, questionIndex: number): boolean {
@@ -672,7 +672,10 @@ export function createAskUserQuestionUi(
   }
 
   async function releaseAllPrompts(): Promise<void> {
-    await Promise.all(Array.from(awaitingOther.keys(), dropPrompt))
+    closing = true
+    for (const chatId of [...awaitingOther.keys()]) void dropPrompt(chatId)
+    // A send still under way deletes its own prompt on arrival.
+    await promptMessages.settled()
   }
 
   function isAuthorized(userId: number): boolean {
@@ -1601,36 +1604,36 @@ export function createAskUserQuestionUi(
         selective: true,
         input_field_placeholder: 'Введи ответ',
       }
-      let promptMessageId: number | undefined
-      try {
-        const sent = await telegramApi.sendMessage(
-          targetChatId,
-          '<i>Введи ответ текстом одним сообщением.</i>',
-          {
-            parse_mode: 'HTML',
-            reply_markup: forceReply as unknown as InlineKeyboardLike,
-          },
-        )
-        promptMessageId = sent.message_id
-      } catch (err) {
-        log.warn('ask_user_question other prompt send failed', {
-          request_id: parsed.requestId,
-          chat_id: targetChatId,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-      // The question may have closed while the prompt was on its way.
-      if (promptMessageId !== undefined && !isOpenQuestion(parsed.requestId, parsed.questionIndex)) {
-        void deletePrompt(targetChatId, promptMessageId)
-        return
-      }
-      // Seed the awaiting slot AFTER the send so promptMessageId is set
-      // on success. On send failure we DO NOT seed: without a prompt
-      // anchor any subsequent reply could not be safely validated, and
-      // a stray reply would otherwise be eaten if we left promptMessageId
-      // undefined (tryHandleOtherText's gate would treat undefined as
-      // «no check», which is exactly the hijack F4 closes).
-      if (promptMessageId !== undefined) {
+      if (closing) return
+      // Tracked, so that shutdown waits for the prompt to arrive.
+      await promptMessages.track((async () => {
+        let promptMessageId: number
+        try {
+          const sent = await telegramApi.sendMessage(
+            targetChatId,
+            '<i>Введи ответ текстом одним сообщением.</i>',
+            {
+              parse_mode: 'HTML',
+              reply_markup: forceReply as unknown as InlineKeyboardLike,
+            },
+          )
+          promptMessageId = sent.message_id
+        } catch (err) {
+          // DO NOT seed a slot: without a prompt anchor any later reply could
+          // not be safely validated (the hijack F4 closes).
+          log.warn('ask_user_question other prompt send failed', {
+            request_id: parsed.requestId,
+            chat_id: targetChatId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+          return
+        }
+        promptMessages.remember(targetChatId, promptMessageId)
+        // The question may have closed, or shutdown begun, while it was on its way.
+        if (closing || !isOpenQuestion(parsed.requestId, parsed.questionIndex)) {
+          void promptMessages.remove(targetChatId, promptMessageId)
+          return
+        }
         // One slot per chat: an earlier prompt is replaced by this one.
         void dropPrompt(targetChatId)
         awaitingOther.set(targetChatId, {
@@ -1639,7 +1642,7 @@ export function createAskUserQuestionUi(
           expiresAt: now() + otherTtlMs,
           promptMessageId,
         })
-      }
+      })())
     } catch (err) {
       log.error('ask_user_question callback handler threw', {
         request_id: parsed.requestId,
@@ -1741,5 +1744,6 @@ export function createAskUserQuestionUi(
     awaitingOtherCount,
     releaseStalePrompts: pruneOther,
     releaseAllPrompts,
+    releaseEarlierPrompts: () => promptMessages.removeEarlier(),
   }
 }

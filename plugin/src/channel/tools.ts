@@ -55,15 +55,18 @@ import type { GuestQueryRegistry } from '../telegram/guest-queries.js'
 import {
   isTelegramHtmlParseError,
   isTelegramMarkupError,
+  isTelegramTooLongError,
   markdownToTelegramHtml,
 } from '../format/html.js'
 import {
   boundPlain,
   GUEST_INNER_MAX,
+  htmlChunkToPlain,
   htmlToPlainText,
   shouldCollapseGuestAnswer,
   stripBlockquoteTags,
   truncateHtmlBalanced,
+  visibleLength,
   wrapGuestBlock,
 } from '../format/guest-layout.js'
 import { splitMessage, TELEGRAM_MAX_MESSAGE } from '../format/chunk.js'
@@ -900,19 +903,6 @@ async function deliverComponent(api: TelegramApi, d: ComponentDelivery): Promise
   }
 }
 
-// Stand-ins for quotes made from markdown, while the guest path strips the
-// blockquote tags the model wrote.
-const GUEST_QUOTE_MARKS: readonly [string, string] = ['\uE001', '\uE002']
-
-// Plain-text form of a rendered chunk: tags dropped, link urls kept.
-function quoteChunkToPlain(html: string): string {
-  return htmlToPlainText(
-    html.replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_all, url: string, label: string) =>
-      label === url ? label : `${label} (${url})`,
-    ),
-  )
-}
-
 function textFallbackResult(component: ComponentName, out: { messageId: number; reason: string; unthreaded: boolean }): string {
   const thread = out.unthreaded ? ' It was sent without threading: the reply_to message was not found.' : ''
   return (
@@ -934,7 +924,7 @@ function zodErrorMessage(err: z.ZodError): string {
 
 export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<CallToolResult> {
   const { telegramApi, log, config, statePaths, statusManager } = deps
-  const componentRedact = deps.redact ?? ((text: string): string => redactSecrets(text))
+  const redact = deps.redact ?? ((text: string): string => redactSecrets(text))
   const name = req.params.name
   const rawArgs: unknown = req.params.arguments ?? {}
 
@@ -947,6 +937,10 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         if (args.guest_button !== undefined && args.guest_query_id === undefined) {
           return toolError(name, 'guest_button is only valid together with guest_query_id (Guest Mode replies)')
         }
+        // Secrets are masked in the whole source, before any formatting or
+        // splitting can move or cut them. Everything sent below comes from
+        // `text`; the safe wrapper masks once more right before the send.
+        const text = redact(args.text)
 
         // Guest Mode path (2026-07-04). Authorization = registry membership
         // (only allowlisted callers' queries get registered), NOT the chat
@@ -977,15 +971,11 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // attribute-carrying quote can downgrade the whole answer, and
           // the layout is ours to choose. Escaped `&lt;blockquote&gt;`
           // is text and stays.
-          // Quotes made from markdown «> » lines are ours, not the model's: they
-          // are marked while the tags are stripped, then restored. A collapsed
+          // Quotes made from markdown «> » lines are ours, not the model's: the
+          // tags are stripped only from what lies outside them. A collapsed
           // answer drops them too (no quote inside the expandable one).
           const body =
-            guestFormat === 'html'
-              ? stripBlockquoteTags(markdownToTelegramHtml(args.text, GUEST_QUOTE_MARKS))
-                  .replaceAll(GUEST_QUOTE_MARKS[0], '<blockquote>')
-                  .replaceAll(GUEST_QUOTE_MARKS[1], '</blockquote>')
-              : args.text
+            guestFormat === 'html' ? markdownToTelegramHtml(text, stripBlockquoteTags) : text
           // Layout (#861): a long HTML answer becomes ONE collapsed
           // expandable quote. The cut happens on the INNER text with a
           // budget that leaves room for the wrapper, then
@@ -1017,7 +1007,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // a public foreign chat reads worse than unrendered markdown.
           // Tags the model wrote are stripped (and entities decoded) so the
           // fallback shows neither visible tags nor literal &lt;…&gt;.
-          const unquoted = guestFormat === 'text' ? args.text : stripQuoteMarkers(args.text)
+          const unquoted = guestFormat === 'text' ? text : stripQuoteMarkers(text)
           const plainSource = guestFormat === 'html' ? htmlToPlainText(unquoted) : unquoted
           const plainBody = boundPlain(
             plainSource.trim() === '' ? htmlToPlainText(single) : plainSource,
@@ -1250,7 +1240,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         // body we actually send, not on the pre-hardened text (review fix —
         // a 32756-byte input hardened past the 32768 cap and burned a doomed
         // API call before the transparent fallback).
-        const richBody = hardenSoftBreaks(args.text)
+        const richBody = hardenSoftBreaks(text)
         // Selective delivery (owner directive 2026-08-29, ported 1:1 from
         // Hermes v0.20.6): rich is NOT a default mode — it auto-enables only
         // when the body carries a construct HTML degrades (table, task list,
@@ -1304,7 +1294,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // never exceed Telegram's 4096 sendMessage cap. reply_to applies
           // only to the first chunk so a long answer doesn't quote-spam the
           // user's original message N times.
-          const rendered = markdownToTelegramHtml(args.text)
+          const rendered = markdownToTelegramHtml(text)
           const chunks = splitMessage(rendered)
           for (let i = 0; i < chunks.length; i++) {
             const chunkOpts: SendMessageOpts = { parse_mode: 'HTML' }
@@ -1325,7 +1315,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                 const plainOpts: SendMessageOpts = {}
                 if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
                 // A quote cannot exist without markup: send its text, not tags.
-                const plain = chunk.includes('<blockquote') ? quoteChunkToPlain(chunk) : chunk
+                const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
                 const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
                 sentIds.push(out.message_id)
               } else {
@@ -1340,7 +1330,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // chunk.ts' tag-balancing is HTML-specific; for text/markdownv2 we
           // still rely on the same paragraph/line/hard-cut preference order
           // (the tag-balance path is a no-op when no <pre>/<code> tags).
-          const chunks = splitMessage(args.text)
+          const chunks = splitMessage(text)
           for (let i = 0; i < chunks.length; i++) {
             const chunkOpts: SendMessageOpts = {}
             if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
@@ -1476,7 +1466,8 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         // that grew a table stops collapsing into bullet lists on every
         // update. `hardenSoftBreaks` runs first for the same CommonMark
         // reason as the send path, and the size gate measures what we send.
-        const editRichBody = hardenSoftBreaks(args.text)
+        const text = redact(args.text)
+        const editRichBody = hardenSoftBreaks(text)
         const editRichEligible =
           config.richMessages.enabled &&
           args.format !== 'text' &&
@@ -1503,32 +1494,48 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
 
         // Legacy path — renders exactly like reply (#149): 'html' / 'rich'
         // convert markdown → Telegram HTML, 'text' / 'markdownv2' ship raw.
-        // An edit is ONE message, so there is no chunking: a body past
-        // Telegram's cap is refused loudly instead of truncated.
+        // An edit is ONE message, so there is no chunking. Telegram's cap is on
+        // the visible text, not the markup; a source past it is refused loudly
+        // instead of truncated.
         const renderHtml = args.format === 'html' || args.format === 'rich'
-        const editBody = renderHtml ? markdownToTelegramHtml(args.text) : args.text
-        if (editBody.length > TELEGRAM_MAX_MESSAGE) {
+        const editBody = renderHtml ? markdownToTelegramHtml(text) : text
+        const visible = renderHtml ? visibleLength(editBody) : editBody.length
+        const tooLong = visible > TELEGRAM_MAX_MESSAGE
+        if (tooLong && args.text.length > TELEGRAM_MAX_MESSAGE) {
           return toolError(
             name,
-            `edited text renders to ${editBody.length} chars, over Telegram's ${TELEGRAM_MAX_MESSAGE}-char limit for one message — shorten it or send the rest with reply`,
+            `edited text renders to ${visible} chars, over Telegram's ${TELEGRAM_MAX_MESSAGE}-char limit for one message — shorten it or send the rest with reply`,
           )
         }
+        // The plain form of the same update: the PRE-render text, like the guest
+        // path (raw <b> tag soup reads worse than unrendered markdown), bounded
+        // to one message.
+        const unquoted = stripQuoteMarkers(text)
+        const plainBody = boundPlain(unquoted, TELEGRAM_MAX_MESSAGE)
+        let sentPlain = tooLong
         const opts: EditOpts = {}
         if (renderHtml) opts.parse_mode = 'HTML'
         else if (args.format === 'markdownv2') opts.parse_mode = 'MarkdownV2'
-        try {
-          await telegramApi.editMessageText(args.chat_id, messageId, editBody, opts)
-        } catch (err) {
-          if (!renderHtml || !isTelegramHtmlParseError(err)) throw err
-          // Telegram rejected our HTML — retry once as plain text so the
-          // update still lands. The PRE-render text, like the guest path:
-          // raw <b> tag soup reads worse than unrendered markdown.
-          log.warn('telegram HTML parse failed on edit, retrying as plain text', {
-            error: err instanceof Error ? err.message : String(err),
-          })
-          await telegramApi.editMessageText(args.chat_id, messageId, stripQuoteMarkers(args.text), {})
+        if (tooLong) {
+          // The source fitted and only rendering or masking outgrew the cap.
+          await telegramApi.editMessageText(args.chat_id, messageId, plainBody, {})
+        } else {
+          try {
+            await telegramApi.editMessageText(args.chat_id, messageId, editBody, opts)
+          } catch (err) {
+            if (!renderHtml || !(isTelegramHtmlParseError(err) || isTelegramTooLongError(err))) throw err
+            // Telegram rejected our HTML — retry once as plain text so the
+            // update still lands.
+            log.warn('telegram rejected the edit, retrying as plain text', {
+              error: err instanceof Error ? err.message : String(err),
+            })
+            await telegramApi.editMessageText(args.chat_id, messageId, plainBody, {})
+            sentPlain = true
+          }
         }
-        return { content: [{ type: 'text', text: `edited (id: ${args.message_id})` }] }
+        const cut = sentPlain && plainBody.length < unquoted.length
+        const note = cut ? `, as plain text cut to ${TELEGRAM_MAX_MESSAGE} chars` : ''
+        return { content: [{ type: 'text', text: `edited (id: ${args.message_id}${note})` }] }
       }
 
       case 'status': {
@@ -1766,7 +1773,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           chatId: args.chat_id,
           component: args.component,
           data: args.data,
-          redact: componentRedact,
+          redact,
         }
         if (args.caption !== undefined) delivery.caption = args.caption
         if (args.reply_to !== undefined) delivery.replyTo = Number(args.reply_to)
@@ -1808,7 +1815,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           chatId: args.chat_id,
           component: args.component,
           data: args.data,
-          redact: componentRedact,
+          redact,
         })
         switch (out.kind) {
           case 'widget': {

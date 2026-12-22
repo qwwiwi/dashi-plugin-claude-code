@@ -79,6 +79,17 @@ retroactively marks the state of `main` on 2026-06-14.
   (answered, advanced, timed out, expired, replaced, shutdown), so the reply panel
   does not stay above the input field. A reply to the prompt of a closed question
   is delivered as an ordinary message instead of being swallowed.
+- Secrets are masked in the source text before formatting and splitting (reply,
+  edit, guest, Stop hook, rich and plain retries), so a quote tag or a chunk
+  boundary no longer hides one from the check made at send time.
+- A hard split never cuts an emoji in half. An edit whose visible text does not
+  fit is retried as bounded plain text instead of being refused.
+- The Stop-hook answer is sent as formatted HTML with a plain-text retry, like an
+  ordinary reply.
+- Quote detection is one linear pass: `>` inside an unclosed code fence stays,
+  and tens of thousands of lines no longer take seconds.
+- Shutdown waits for a reply prompt that is still being sent; prompts left by a
+  crashed run are deleted at the next start.
 
 ### Breaking
 - `install.sh` no longer accepts `--bot-token TOKEN`: a secret in argv is readable
