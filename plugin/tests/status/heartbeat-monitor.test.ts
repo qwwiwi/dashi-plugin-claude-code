@@ -1,10 +1,10 @@
 // Tests for HeartbeatMonitor (M4, fix-loop 1): mechanical heartbeat (pin @25m
 // / message @60m, hourly budget PER CHAT persistent across turns, silence
 // window seeded when no outbound record exists), dead-man (pane frozen >10m),
-// and open-question reminders (2h once / sticky 6h cadence, restart-burst
-// seeding). Deterministic clock + injected send/pin callbacks; the autonomy
-// registry is a real on-disk file so we can also prove the heartbeat path
-// NEVER mutates it (byte-identical assertion — no lease field touched).
+// and SILENCE about open questions: whatever the autonomy registry holds, the
+// monitor sends nothing about it. Deterministic clock + injected send/pin
+// callbacks; the registry is a real on-disk file so we can also prove the
+// monitor never mutates it.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -66,7 +66,10 @@ function make(overrides: Partial<HeartbeatMonitorOptions> = {}): Harness {
     pinHeartbeat: (chatId, suffix) => {
       h.pins.push({ chatId, suffix })
     },
-    autonomyPaths: { root },
+    // The monitor takes no registry root. Handing it one anyway (a spread, so
+    // it type-checks) keeps the silence tests able to catch a reintroduced
+    // question reminder.
+    ...({ autonomyPaths: { root } } as object),
     lastOutboundAt: () => h.outbound,
     now: () => h.now,
     ...overrides,
@@ -222,110 +225,78 @@ describe('dead-man alert', () => {
   })
 })
 
-// ── open-question reminders ───────────────────────────────────────────
+// ── open questions ────────────────────────────────────────────────────
 
 function seed(mutate: (s: AutonomyState, now: number) => AutonomyState, now: number): void {
   const s = mutate(emptyAutonomyState(), now)
   saveAutonomyState({ root }, CHAT, s)
 }
 
-describe('open-question reminders', () => {
-  // Normal (non-restart) flow: the monitor sees the question while it is
-  // FRESH (first evaluate seeds it at ~asked time), so the 2h window is
-  // effectively age-based.
-  test('2h reminder fires once with default', () => {
+// Evaluate across several hours of ticks — past every former 2h / 6h threshold.
+function evaluateForHours(h: Harness, hours: number): void {
+  for (let i = 0; i <= hours; i += 1) {
+    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
+    h.now += HOUR
+  }
+}
+
+describe('open questions never reach the chat', () => {
+  test('a question crossing 2h unanswered sends nothing', () => {
     const h = make()
     seed((s, now) => addQuestion(s, { summary: 'катить прод?', defaultAction: 'катить', askedAtMs: now }, now).state, h.now)
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends).toEqual([]) // fresh question — nothing yet
-    h.now += 3 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-    expect(h.sends[0]?.text).toBe('Вопрос без ответа 2ч: "катить прод?". Беру дефолт: катить. Скажи стоп, если против.')
-    // re-evaluated → NOT repeated
-    h.now += 20 * 1000
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-  })
-
-  test('2h reminder without default uses the fallback phrasing', () => {
-    const h = make()
-    seed((s, now) => addQuestion(s, { summary: 'что дальше?', askedAtMs: now }, now).state, h.now)
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    h.now += 3 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends[0]?.text).toBe('Вопрос без ответа 2ч: "что дальше?". Жду или беру безопасный дефолт по ситуации.')
-  })
-
-  test('question younger than 2h → no reminder', () => {
-    const h = make()
-    seed((s, now) => addQuestion(s, { summary: 'x', askedAtMs: now }, now).state, h.now)
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    h.now += 1 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
+    evaluateForHours(h, 4)
     expect(h.sends).toEqual([])
   })
 
-  test('question appearing AFTER the seed pass fires on its normal age threshold', () => {
+  test('a question already older than 2h when it appears sends nothing', () => {
     const h = make()
-    // First evaluate on an EMPTY registry consumes the seed pass.
     h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    // A question asked 3h ago materialises later (no seed entry for it).
-    seed((s, now) => addQuestion(s, { summary: 'late?', defaultAction: 'да', askedAtMs: now - 3 * HOUR }, now).state, h.now)
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-    expect(h.sends[0]?.text).toContain('Вопрос без ответа 2ч: "late?"')
+    seed((s, now) => addQuestion(s, { summary: 'late?', askedAtMs: now - 3 * HOUR }, now).state, h.now)
+    evaluateForHours(h, 1)
+    expect(h.sends).toEqual([])
   })
 
-  test('sticky (security) question re-reminds at most every 6h', () => {
+  test('restart with many open questions sends nothing, then or later', () => {
+    const h = make()
+    seed((s, now) => {
+      let st = s
+      for (let i = 0; i < 29; i += 1) {
+        st = addQuestion(st, { id: `Q-${i}`, summary: `вопрос ${i}?`, askedAtMs: now - (i + 1) * HOUR }, now).state
+      }
+      return st
+    }, h.now)
+    evaluateForHours(h, 8)
+    expect(h.sends).toEqual([])
+  })
+
+  test('a sticky (security) question sends nothing', () => {
     const h = make()
     seed((s, now) => addQuestion(s, { summary: 'дать доступ root?', sticky: true, askedAtMs: now }, now).state, h.now)
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
+    evaluateForHours(h, 20)
     expect(h.sends).toEqual([])
-    // 7h after the seed → first sticky reminder.
-    h.now += 7 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-    expect(h.sends[0]?.text).toBe('Security-вопрос всё ещё без ответа: "дать доступ root?"')
-    // 3h later — within the 6h cadence → NOT repeated
-    h.now += 3 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-    // 6h+ after the first → repeats
-    h.now += 4 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(2)
   })
 
-  test('restart burst protection (fix-loop-1 #8): pre-existing questions re-arm a fresh window', () => {
+  test('with open questions present, heartbeat and dead-man are the only sends', () => {
     const h = make()
-    // Simulated restart: BOTH questions were already long past their
-    // thresholds when this (fresh) monitor first sees them.
     seed((s, now) => {
-      let st = addQuestion(s, { summary: 'старый?', defaultAction: 'д', askedAtMs: now - 5 * HOUR }, now).state
+      let st = addQuestion(s, { summary: 'старый?', askedAtMs: now - 5 * HOUR }, now).state
       st = addQuestion(st, { summary: 'root?', sticky: true, askedAtMs: now - 9 * HOUR }, now).state
       return st
     }, h.now)
-    // First pass → NO burst.
     h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends).toEqual([])
-    // 20s later still nothing (window re-armed, not skipped by one tick).
-    h.now += 20 * 1000
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends).toEqual([])
-    // 2h after the seed → the 2h question reminds (its NEXT threshold crossing).
-    h.now += 2 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(1)
-    expect(h.sends[0]?.text).toContain('старый?')
-    // 6h after the seed → the sticky question reminds too.
-    h.now += 4 * HOUR
-    h.monitor.evaluate(CHAT, { turnActive: false, inProgressTask: null, nowMs: h.now })
-    expect(h.sends.length).toBe(2)
-    expect(h.sends[1]?.text).toContain('root?')
+    h.now += 7 * HOUR
+    h.outbound = h.now - 61 * MIN
+    h.monitor.evaluate(CHAT, { turnActive: true, inProgressTask: 'билд', nowMs: h.now })
+    h.monitor.observePane(CHAT, 'frame', h.now, true)
+    h.now += 11 * MIN
+    h.monitor.observePane(CHAT, 'frame', h.now, true)
+    expect(h.sends.map((x) => x.text)).toEqual([
+      'Работаю дольше часа без отчёта: билд. Продолжаю.',
+      'Сессия молчит >10 мин при активном ходе — возможно OOM/зависание или жду подтверждения (карточка/гейт)',
+    ])
   })
 
-  test('reminder path NEVER mutates the registry (leases untouched, byte-identical)', () => {
+  test('the monitor never mutates the registry (byte-identical)', () => {
     const h = make()
     seed((s, now) => {
       let st = addLease(s, { scope: 'do X', expiresAtMs: now + HOUR, source: 'manual' }, now).state
@@ -334,13 +305,11 @@ describe('open-question reminders', () => {
     }, h.now)
     const path = join(root, `autonomy-${CHAT}.json`)
     const before = readFileSync(path, 'utf8')
-    // Multiple evaluations (reminder fires, dead-man observed) — all read-only.
     h.monitor.evaluate(CHAT, { turnActive: true, inProgressTask: 'X', nowMs: h.now })
     h.monitor.observePane(CHAT, 'p', h.now, true)
     h.now += 7 * HOUR
     h.monitor.evaluate(CHAT, { turnActive: true, inProgressTask: 'X', nowMs: h.now })
-    const after = readFileSync(path, 'utf8')
-    expect(after).toBe(before)
+    expect(readFileSync(path, 'utf8')).toBe(before)
   })
 })
 

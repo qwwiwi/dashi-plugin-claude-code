@@ -1243,6 +1243,7 @@ describe('ContextHud — model-aware window', () => {
 
 import {
   addLease as addLeaseStore,
+  addQuestion as addQuestionStore,
   emptyAutonomyState as emptyAutonomyStateStore,
   saveAutonomyState as saveAutonomyStateStore,
 } from '../../src/autonomy/store.js'
@@ -1274,6 +1275,22 @@ describe('ContextHud autonomy integration', () => {
     await hud.onSessionStart(OWNER)
     expect(api.sent[0]!.text).toContain('Мандат: L-hud')
     expect(api.sent[0]!.text).toContain('ship it')
+  })
+
+  test('open questions add nothing to the pinned card, not even an empty line', async () => {
+    const emptyApi = new FakeApi()
+    await makeHud(emptyApi, { dir: stateDir() }).onSessionStart(OWNER)
+
+    const api = new FakeApi()
+    const dir = stateDir()
+    const state = addQuestionStore(
+      emptyAutonomyStateStore(),
+      { summary: 'deploy now?', askedAtMs: Date.now() - 3 * 3_600_000 },
+      Date.now(),
+    ).state
+    saveAutonomyStateStore({ root: dir }, OWNER, state)
+    await makeHud(api, { dir }).onSessionStart(OWNER)
+    expect(api.sent[0]!.text).toBe(emptyApi.sent[0]!.text)
   })
 
   test('no line when the registry is empty', async () => {

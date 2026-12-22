@@ -429,18 +429,91 @@ describe('buildAutonomyReminderBlock', () => {
   })
 })
 
+// The injected list is a VIEW: it drops repeated and old questions without
+// touching the registry, so leaving it can never answer or approve anything.
+describe('buildAutonomyReminderBlock — short open-question list', () => {
+  const ask = (
+    state: AutonomyState,
+    id: string,
+    summary: string,
+    ageMs: number,
+    extra: { sticky?: boolean; defaultAction?: string } = {},
+  ): AutonomyState => addQuestion(state, { id, summary, askedAtMs: NOW - ageMs, ...extra }, NOW).state
+
+  test('a repeated card on the same subject replaces the earlier one', () => {
+    let state = ask(emptyAutonomyState(), 'Q-first', 'Катить прод?', 3 * HOUR, { defaultAction: 'old-default' })
+    state = ask(state, 'Q-second', '  катить   ПРОД ??', HOUR)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).toContain('Q-second')
+    expect(block).not.toContain('Q-first')
+    expect(block).not.toContain('old-default')
+  })
+
+  test('a question older than 24h leaves the list, a younger one stays', () => {
+    let state = ask(emptyAutonomyState(), 'Q-aged', 'старое?', 25 * HOUR)
+    state = ask(state, 'Q-fresh', 'свежее?', 23 * HOUR)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).toContain('Q-fresh')
+    expect(block).not.toContain('Q-aged')
+  })
+
+  test('the newest questions are listed, not the oldest', () => {
+    let state = emptyAutonomyState()
+    for (let i = 1; i <= 5; i += 1) state = ask(state, `Q-h${i}`, `вопрос ${i}?`, i * HOUR)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    for (const id of ['Q-h1', 'Q-h2', 'Q-h3']) expect(block).toContain(id)
+    for (const id of ['Q-h4', 'Q-h5']) expect(block).not.toContain(id)
+  })
+
+  test('sticky questions stay listed whatever their age or the number of newer ones', () => {
+    let state = ask(emptyAutonomyState(), 'Q-root', 'дать доступ root?', 100 * HOUR, { sticky: true })
+    for (let i = 1; i <= 5; i += 1) state = ask(state, `Q-h${i}`, `вопрос ${i}?`, i * HOUR)
+    // A later plain card on the same subject must not shadow the security one.
+    state = ask(state, 'Q-plain', 'Дать доступ root?', HOUR / 2)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).toContain('Q-root')
+    expect(block).not.toContain('Q-plain')
+  })
+
+  test('a replaced or aged question gives no authority', () => {
+    let state = ask(emptyAutonomyState(), 'Q-aged', 'снести базу?', 30 * HOUR, { defaultAction: 'aged-default' })
+    state = ask(state, 'Q-first', 'катить прод?', 3 * HOUR, { defaultAction: 'replaced-default' })
+    state = ask(state, 'Q-second', 'катить прод?', HOUR)
+    const before = JSON.stringify(state)
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(JSON.stringify(state)).toBe(before)
+    expect(openQuestions(state).map((q) => q.id)).toEqual(['Q-aged', 'Q-first', 'Q-second'])
+    expect(activeLeases(state, NOW)).toEqual([])
+    expect(block).not.toContain('Активный мандат')
+    expect(block).not.toContain('aged-default')
+    expect(block).not.toContain('replaced-default')
+    expect(block).toContain('Вне списка ещё открытых вопросов: 2')
+    expect(block).toContain('не отвечен и не одобрен')
+    expect(renderAutonomyStatus(state, NOW)).toContain('Q-aged')
+  })
+
+  test('only aged questions → just the note, no default-taking guidance', () => {
+    const state = ask(emptyAutonomyState(), 'Q-aged', 'старое?', 48 * HOUR, { defaultAction: 'd' })
+    const block = buildAutonomyReminderBlock(state, NOW) as string
+    expect(block).toContain('Вне списка ещё открытых вопросов: 1')
+    expect(block).not.toContain('Q-aged')
+    expect(block).not.toContain('бери дефолт')
+  })
+})
+
 describe('buildAutonomyHudLine', () => {
   test('empty state → undefined', () => {
     expect(buildAutonomyHudLine(emptyAutonomyState(), NOW)).toBeUndefined()
   })
 
-  test('renders mandate + unanswered-questions count', () => {
+  test('renders the mandate and says nothing about open questions', () => {
     const line = buildAutonomyHudLine(seedState(), NOW) as string
-    expect(line).toContain('Мандат: L-20260710-aaaa')
-    expect(line).toContain('ещё 4ч')
-    expect(line).toContain('Вопросы без ответа: 1')
-    expect(line).toContain('старший 3ч')
-    expect(line).toContain(' · ')
+    expect(line).toBe('Мандат: L-20260710-aaaa (catch up the payments wave, ещё 4ч)')
+  })
+
+  test('open questions alone → no line at all', () => {
+    const state = addQuestion(emptyAutonomyState(), { summary: 'q?', askedAtMs: NOW - 3 * HOUR }, NOW).state
+    expect(buildAutonomyHudLine(state, NOW)).toBeUndefined()
   })
 
   test('applies the injected escaper to scope + id', () => {

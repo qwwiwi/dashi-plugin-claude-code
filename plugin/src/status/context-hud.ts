@@ -212,9 +212,9 @@ export function renderHud(
     work?.permissionMode !== undefined && work.permissionMode.length > 0
       ? `\n<i>режим: ${modeLabel(work.permissionMode)}</i>`
       : ''
-  // Autonomy pin line (PR-1): one compact line when active mandates / open
-  // owner questions exist. Already HTML-escaped by buildAutonomyHudLine (the
-  // HUD passes escapeHtml), so it is safe under the card's HTML parse mode.
+  // Autonomy pin line (PR-1): one compact line when active mandates exist.
+  // Already HTML-escaped by buildAutonomyHudLine (the HUD passes escapeHtml),
+  // so it is safe under the card's HTML parse mode.
   const autonomyBlock =
     autonomyLine !== undefined && autonomyLine.length > 0 ? `\n${autonomyLine}` : ''
   const tasksBlock = work !== undefined ? renderStatusTasks(work.todos, work.freshness) : ''

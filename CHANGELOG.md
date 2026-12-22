@@ -15,6 +15,14 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Removed
+- Messages to the owner about unanswered questions: the 2-hour reminder and the
+  6-hour sticky (security) reminder of the liveness monitor, with the
+  `questionReminderMs` / `stickyReminderMs` options. After a restart they could
+  all come due at once, long after the questions had stopped mattering.
+- The «Вопросы без ответа» part of the pinned context card. The card now shows
+  active mandates only. The records and the `autonomy` tool stay.
+
 ### Added
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
@@ -65,6 +73,13 @@ retroactively marks the state of `main` on 2026-06-14.
 - `docs/07-startup-screen-confirm.md`.
 
 ### Changed
+- The open-question list injected into the agent's turn is short: a repeated
+  question replaces the earlier one in the list, a non-sticky question older than
+  24 h leaves it, and at most the newest three non-sticky ones are shown. Sticky
+  questions stay listed until resolved. The registry is not changed: a question
+  outside the list stays open, grants nothing, and is counted in one extra line.
+  The monitor and the card change after a channel restart; the injected list
+  changes on the next prompt.
 - The wrapper template (`examples/launchd-wrapper.sh.example`) starts a plain shell
   in tmux, types the start command into it and calls the confirm script. The blind
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no

@@ -1319,7 +1319,7 @@ export function createAskUserQuestionUi(
       // timeout/expire family leaves a card open with a live keyboard.
       if (event.status !== 'timeout') return
       // Autonomy M2: auto-register the un-answered question so it survives a
-      // compact/restart and surfaces in the reminder/HUD until resolved.
+      // compact/restart and surfaces in the agent's per-turn reminder block.
       // Runs even when the card can't be closed (no chatId/messageId) — a
       // registry write only needs the chat id. Fail-open (never throws).
       await maybeRegisterTimedOutQuestion(event)

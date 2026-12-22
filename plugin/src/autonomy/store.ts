@@ -669,6 +669,34 @@ const SUMMARY_MAX_CHARS = 100
 // Cap how many entries each read surface lists so the injected/pinned text
 // stays short even with a pile of leases/questions.
 const RENDER_MAX_ENTRIES = 3
+// A non-sticky question older than this leaves the per-turn injected list.
+const QUESTION_INJECT_MAX_AGE_MS = 24 * 3_600_000
+
+// Two cards are about the same subject when their text matches up to case,
+// spacing and trailing punctuation.
+function questionSubject(summary: string): string {
+  return summary.toLowerCase().replace(/\s+/g, ' ').replace(/[\s?!.…]+$/, '').trim()
+}
+
+// The short list injected into the agent's turn: every sticky question, plus
+// the newest few non-sticky ones that are recent and not repeated. A VIEW only —
+// the registry is untouched, so a question left out stays open.
+function injectedQuestions(open: OpenQuestion[], nowMs: number): OpenQuestion[] {
+  const sticky = open.filter((q) => q.sticky === true)
+  // Seeded with sticky subjects: a plain repeat must not offer a default for a
+  // security question.
+  const seen = new Set(sticky.map((q) => questionSubject(q.summary)))
+  const recent: OpenQuestion[] = []
+  for (const q of [...open].reverse()) {
+    if (recent.length === RENDER_MAX_ENTRIES) break
+    if (q.sticky === true || questionAgeMs(q, nowMs) > QUESTION_INJECT_MAX_AGE_MS) continue
+    const subject = questionSubject(q.summary)
+    if (seen.has(subject)) continue
+    seen.add(subject)
+    recent.push(q)
+  }
+  return [...sticky, ...recent.reverse()]
+}
 
 /**
  * Compact human-readable status for the `autonomy` tool's `status` action:
@@ -712,15 +740,17 @@ export function renderAutonomyStatus(state: AutonomyState, nowMs: number): strin
 /**
  * The per-turn reminder block appended by channel-reminder.ts (plain text,
  * Russian). Returns undefined when there is nothing active — the caller then
- * emits only the bridge/TOV reminder. Lists at most RENDER_MAX_ENTRIES of each.
+ * emits only the bridge/TOV reminder. Lists at most RENDER_MAX_ENTRIES leases;
+ * for questions see injectedQuestions, plus a one-line count of the rest.
  */
 export function buildAutonomyReminderBlock(
   state: AutonomyState,
   nowMs: number,
 ): string | undefined {
   const leases = activeLeases(state, nowMs).slice(0, RENDER_MAX_ENTRIES)
-  const questions = openQuestions(state).slice(0, RENDER_MAX_ENTRIES)
-  if (leases.length === 0 && questions.length === 0) return undefined
+  const open = openQuestions(state)
+  if (leases.length === 0 && open.length === 0) return undefined
+  const questions = injectedQuestions(open, nowMs)
 
   const lines: string[] = []
   for (const l of leases) {
@@ -740,14 +770,22 @@ export function buildAutonomyReminderBlock(
       `Открытый вопрос вождю ${q.id}: «${truncate(q.summary, SUMMARY_MAX_CHARS)}» — без ответа ${age}; дефолт: ${def}.${stickyNote}`,
     )
   }
+  const unlisted = open.length - questions.length
+  if (unlisted > 0) {
+    lines.push(
+      `Вне списка ещё открытых вопросов: ${unlisted} (autonomy status). ` +
+        'Такой вопрос не отвечен и не одобрен: мандата, согласия и дефолта он не даёт.',
+    )
+  }
   return lines.join('\n')
 }
 
 /**
- * The single optional HUD line (context-hud.ts). Returns undefined when there
- * is nothing active. `escape` is injected by the HUD (its escapeHtml) so the
+ * The single optional HUD line (context-hud.ts): active mandates only — open
+ * questions are never shown to the owner. Returns undefined when there is no
+ * active mandate. `escape` is injected by the HUD (its escapeHtml) so the
  * line is safe under HTML parse mode; defaults to identity for plain contexts.
- * Shape: `Мандат: L-… (<short scope>, ещё <h>) · Вопросы без ответа: N (старший <age>)`.
+ * Shape: `Мандат: L-… (<short scope>, ещё <h>) +N`.
  */
 export function buildAutonomyHudLine(
   state: AutonomyState,
@@ -756,23 +794,12 @@ export function buildAutonomyHudLine(
 ): string | undefined {
   const escape = opts.escape ?? ((s: string) => s)
   const leases = activeLeases(state, nowMs)
-  const questions = openQuestions(state)
-  if (leases.length === 0 && questions.length === 0) return undefined
-
-  const parts: string[] = []
   const primary = leases[0]
-  if (primary !== undefined) {
-    const left = humanizeDurationMs(primary.expiresAtMs - nowMs)
-    const scope = escape(truncate(primary.scope, 32))
-    const extra = leases.length > 1 ? ` +${leases.length - 1}` : ''
-    parts.push(`Мандат: ${escape(primary.id)} (${scope}, ещё ${left})${extra}`)
-  }
-  if (questions.length > 0) {
-    const oldest = questions[0] as OpenQuestion
-    const age = humanizeDurationMs(questionAgeMs(oldest, nowMs))
-    parts.push(`Вопросы без ответа: ${questions.length} (старший ${age})`)
-  }
-  return parts.join(' · ')
+  if (primary === undefined) return undefined
+  const left = humanizeDurationMs(primary.expiresAtMs - nowMs)
+  const scope = escape(truncate(primary.scope, 32))
+  const extra = leases.length > 1 ? ` +${leases.length - 1}` : ''
+  return `Мандат: ${escape(primary.id)} (${scope}, ещё ${left})${extra}`
 }
 
 // ─────────────────────────────────────────────────────────────────────
