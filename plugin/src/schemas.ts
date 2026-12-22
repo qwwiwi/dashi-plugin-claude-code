@@ -131,15 +131,22 @@ export const PermissionRequestRouteSchema = z.object({
   reason: z.string().max(1024).default(''),
   timeout_ms: z.number().int().positive().optional(),
   // PermissionRequest hook (scripts/permission-request-hook.ts) only. All
-  // three are optional so the PreToolUse gate hook keeps posting its old body.
+  // are optional so the PreToolUse gate hook keeps posting its old body.
   //   description: the tool call's own plain-words description;
   //   full_text:   the WHOLE command / path (the card shows a cut of it and
   //                attaches the rest as a file); the hook refuses to ask about
   //                anything longer than this cap;
-  //   source:      which hook asked (selects the default reason line).
+  //   source:      which hook asked (selects the default reason line);
+  //   cwd:         working directory of the session;
+  //   flags:       simple arguments full_text does not show;
+  //   origin_tool_use_id: the event's own id, for the audit only. The
+  //                request is keyed by tool_use_id, fresh for every dialog.
   description: z.string().max(2000).optional(),
   full_text: z.string().max(100_000).optional(),
   source: z.enum(['pre_tool_use', 'permission_request']).optional(),
+  cwd: z.string().max(4096).optional(),
+  flags: z.array(z.object({ name: z.string().max(200), value: z.string().max(200) })).max(20).optional(),
+  origin_tool_use_id: z.string().max(256).optional(),
 })
 export type PermissionRequestRoute = z.infer<typeof PermissionRequestRouteSchema>
 

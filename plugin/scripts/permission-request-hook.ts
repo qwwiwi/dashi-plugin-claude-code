@@ -79,10 +79,18 @@ export function renderDeny(message: string): string {
 
 // ── envelope → what the owner is asked about ────────────────────────────
 
+export interface PermissionFlag {
+  readonly name: string
+  readonly value: string
+}
+
 export interface PermissionAsk {
   readonly toolName: string
-  // The exact command / path, whole.
+  // The command, the file and its change, or the whole input.
   readonly fullText: string
+  // Simple arguments fullText does not show (dangerouslyDisableSandbox, timeout).
+  readonly flags: readonly PermissionFlag[]
+  readonly cwd: string
   // The tool call's own plain-words description, when it has one.
   readonly description: string
 }
@@ -91,20 +99,67 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 }
 
-// The exact thing to approve: the command for Bash, the path for file tools,
-// the URL for a fetch, otherwise the whole input as JSON.
-export function exactText(toolName: string, toolInput: Record<string, unknown>): string {
-  if (toolName === 'Bash' && typeof toolInput.command === 'string') return toolInput.command
-  for (const key of ['file_path', 'notebook_path', 'path', 'url'] as const) {
-    const v = toolInput[key]
-    if (typeof v === 'string' && v.length > 0) return v
+// Longer than this, or not a plain value, is not a flag: the whole input is
+// shown instead.
+const MAX_FLAG_CHARS = 100
+const MAX_FLAGS_TOTAL_CHARS = 200
+
+function prefixed(prefix: string, text: string): string {
+  return text.split('\n').map((l) => `${prefix}${l}`).join('\n')
+}
+
+// The readable form of a built-in tool call, and the arguments it covers. Null
+// for every other tool: a `path` next to an `action` of an unknown tool is not
+// the thing to approve, the whole input is.
+function readableForm(
+  toolName: string,
+  input: Record<string, unknown>,
+): { readonly text: string; readonly covers: readonly string[] } | null {
+  if (toolName === 'Bash') {
+    return typeof input.command === 'string' 
+      ? { text: input.command, covers: typeof input.description === 'string' ? ['command', 'description'] : ['command'] }
+      : null
   }
-  if (Object.keys(toolInput).length === 0) return ''
-  try {
-    return JSON.stringify(toolInput, null, 2)
-  } catch {
-    return ''
+  if (typeof input.file_path !== 'string') return null
+  // The path is always the whole first line.
+  const path = input.file_path.replace(/\n/g, '[U+000A]')
+  switch (toolName) {
+    case 'Read':
+      return { text: path, covers: ['file_path'] }
+    case 'Write':
+      return typeof input.content === 'string'
+        ? { text: `${path}\n\n${input.content}`, covers: ['file_path', 'content'] }
+        : null
+    case 'Edit':
+      return typeof input.old_string === 'string' && typeof input.new_string === 'string'
+        ? {
+            text: `${path}\n\n${prefixed('- ', input.old_string)}\n${prefixed('+ ', input.new_string)}`,
+            covers: ['file_path', 'old_string', 'new_string'],
+          }
+        : null
+    default:
+      return null
   }
+}
+
+// Everything the owner has to see: the command, the file with its new content
+// or change, or the whole input as JSON. Arguments the text does not cover come
+// back as flags, so nothing is left out silently.
+export function describeInput(
+  toolName: string,
+  toolInput: unknown,
+): { readonly fullText: string; readonly flags: readonly PermissionFlag[] } {
+  if (toolInput === undefined) return { fullText: '', flags: [] }
+  const whole = { fullText: JSON.stringify(toolInput, null, 2), flags: [] }
+  const input = asRecord(toolInput)
+  const form = readableForm(toolName, input)
+  if (form === null) return whole
+  const rest = Object.entries(input).filter(([name]) => !form.covers.includes(name))
+  if (rest.some(([, v]) => !['string', 'number', 'boolean'].includes(typeof v))) return whole
+  const flags = rest.map(([name, v]) => ({ name, value: String(v) }))
+  const lengths = flags.map((f) => f.name.length + f.value.length)
+  if (lengths.some((n) => n > MAX_FLAG_CHARS) || lengths.reduce((a, n) => a + n + 3, 0) > MAX_FLAGS_TOTAL_CHARS) return whole
+  return { fullText: form.text, flags }
 }
 
 export function describeAsk(envelope: Record<string, unknown>): PermissionAsk | null {
@@ -114,8 +169,9 @@ export function describeAsk(envelope: Record<string, unknown>): PermissionAsk | 
   const description = typeof toolInput.description === 'string' ? toolInput.description : ''
   return {
     toolName,
-    fullText: exactText(toolName, toolInput),
+    ...describeInput(toolName, envelope.tool_input),
     description: description.slice(0, MAX_DESCRIPTION_CHARS),
+    cwd: typeof envelope.cwd === 'string' ? envelope.cwd : '',
   }
 }
 
@@ -132,9 +188,8 @@ export interface PermissionHookRequest {
 }
 
 function parsePositiveInt(raw: string | undefined): number | null {
-  if (raw === undefined) return null
-  const n = Number.parseInt(raw, 10)
-  return Number.isFinite(n) && n > 0 ? n : null
+  // Digits only: parseInt would read `300s` as 300 ms.
+  return raw !== undefined && /^[1-9]\d{0,8}$/.test(raw) ? Number(raw) : null
 }
 
 export function buildRequest(args: {
@@ -159,15 +214,18 @@ export function buildRequest(args: {
   if (!loopback.ok) return { deny: `the Telegram relay URL is refused (${loopback.reason ?? 'loopback gate'})` }
 
   const waitMs = parsePositiveInt(env.PERMISSION_REQUEST_TIMEOUT_MS) ?? DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS
-  // PermissionRequest carries no id of its own in every version, and the relay
-  // keys a request by this id: two dialogs at once must never share one.
-  const toolUseId =
-    typeof envelope.tool_use_id === 'string' && envelope.tool_use_id.length > 0 && envelope.tool_use_id.length <= 256
-      ? envelope.tool_use_id
-      : `preq-${randomUUID()}`
+  // The relay keys a request by this id, so every dialog gets a fresh one. The
+  // id of the event, when there is one, goes along for the audit only.
+  const toolUseId = `preq-${randomUUID()}`
+  const originId = envelope.tool_use_id
   const body = JSON.stringify({
     session_id: typeof envelope.session_id === 'string' ? envelope.session_id.slice(0, 256) : '',
     tool_use_id: toolUseId,
+    ...(typeof originId === 'string' && originId.length > 0 && originId.length <= 256
+      ? { origin_tool_use_id: originId }
+      : {}),
+    cwd: ask.cwd,
+    flags: ask.flags,
     tool_name: ask.toolName,
     preview: ask.fullText.slice(0, MAX_PREVIEW_CHARS),
     full_text: ask.fullText,
@@ -202,12 +260,15 @@ export function decisionFromAnswer(payload: unknown, waitMs: number): string {
         `Permission denied: ${typeof p.reason === 'string' && p.reason.length > 0 ? p.reason.slice(0, 300) : 'denied via Telegram'}. ` +
           `${NOT_PERFORMED} Do not retry the same call; continue without it or ask the owner what to do instead.`,
       )
-    case 'timeout':
+    case 'timeout': {
+      // The plugin may wait less than this hook asked for; it says how long.
+      const waited = typeof p.timeout_ms === 'number' && p.timeout_ms > 0 && p.timeout_ms <= waitMs ? p.timeout_ms : waitMs
       return renderDeny(
-        `Permission request timed out: the owner did not answer in Telegram within ${Math.round(waitMs / 1000)} s. ` +
+        `Permission request timed out: the owner did not answer in Telegram within ${Math.max(1, Math.round(waited / 1000))} s. ` +
           `${NOT_PERFORMED} The request is closed and a late press will not reach this session. ` +
           'Do not repeat the call in a loop: continue with the rest of the work and tell the owner what is waiting for their decision.',
       )
+    }
     default:
       return renderDeny(
         `Permission relay returned an unexpected answer. ${NOT_PERFORMED} Treated as denied.`,
@@ -229,6 +290,19 @@ export interface RunArgs {
 }
 
 const CANCEL_LIMIT_MS = 2_000
+// The plugin's answer is a few short fields.
+const MAX_ANSWER_BYTES = 64 * 1024
+
+async function readBounded(response: Response): Promise<string> {
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength
+    if (size > MAX_ANSWER_BYTES) throw new Error('relay answer too long')
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
 
 // Best effort: tell the plugin this request is no longer wanted.
 async function withdraw(built: PermissionHookRequest, fetchImpl: HookFetch): Promise<void> {
@@ -241,11 +315,13 @@ async function withdraw(built: PermissionHookRequest, fetchImpl: HookFetch): Pro
       body: JSON.stringify({ tool_use_id: built.toolUseId }),
       signal: controller.signal,
       timeout: false,
+      redirect: 'manual',
     })
   } catch {
     // The plugin is gone or slow; the card then closes on its own timeout.
   } finally {
     clearTimeout(timer)
+    controller.abort()
   }
 }
 
@@ -293,6 +369,12 @@ export async function runPermissionRequestHook(args: RunArgs): Promise<string> {
 
   const fetchImpl: HookFetch = args.fetchImpl ?? fetch
   const controller = new AbortController()
+  // The limit and the stop signal hold until the whole answer is read. The
+  // race makes sure of it even when reading does not react to the abort.
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+  })
+  aborted.catch(() => {})
   let limitHit = false
   let stopped = false
   const timer = setTimeout(() => {
@@ -305,15 +387,22 @@ export async function runPermissionRequestHook(args: RunArgs): Promise<string> {
   }
   if (args.stopSignal?.aborted) onStop()
   else args.stopSignal?.addEventListener('abort', onStop, { once: true })
-  let response: Response
-  try {
-    response = await fetchImpl(built.url, {
+  const fetchAnswer = async (): Promise<{ readonly httpStatus: number; readonly text: string | null }> => {
+    const response = await fetchImpl(built.url, {
       method: 'POST',
       headers: { ...built.headers },
       body: built.body,
       signal: controller.signal,
       timeout: false,
+      // A redirect is an HTTP error here: the request goes to the relay or nowhere.
+      redirect: 'manual',
     })
+    return { httpStatus: response.status, text: response.ok ? await readBounded(response) : null }
+  }
+  let answer: { readonly httpStatus: number; readonly text: string | null }
+  try {
+    answer = await Promise.race([fetchAnswer(), aborted])
+    if (controller.signal.aborted) throw new Error('aborted')
   } catch (err) {
     if (stopped) {
       await withdraw(built, fetchImpl)
@@ -337,20 +426,26 @@ export async function runPermissionRequestHook(args: RunArgs): Promise<string> {
   } finally {
     clearTimeout(timer)
     args.stopSignal?.removeEventListener('abort', onStop)
+    // Drops a connection that is still open, so it cannot keep the process alive.
+    controller.abort()
   }
 
-  if (!response.ok) {
-    warn(`relay responded ${response.status}`)
+  if (answer.text === null) {
+    warn(`relay responded ${answer.httpStatus}`)
     return renderDeny(
-      `Permission could not be requested: the Telegram relay returned HTTP ${response.status}. ${NOT_PERFORMED}`,
+      `Permission could not be requested: the Telegram relay returned HTTP ${answer.httpStatus}. ${NOT_PERFORMED}`,
     )
   }
   let payload: unknown
   try {
-    payload = await response.json()
+    payload = JSON.parse(answer.text)
   } catch {
     warn('relay response is not valid JSON')
     return renderDeny(`Permission relay returned a malformed answer. ${NOT_PERFORMED} Treated as denied.`)
+  }
+  if (asRecord(payload).tool_use_id !== built.toolUseId) {
+    warn('relay answer does not carry the id of this request')
+    return renderDeny(`Permission relay answered a different request. ${NOT_PERFORMED} Treated as denied.`)
   }
   return decisionFromAnswer(payload, built.waitMs)
 }

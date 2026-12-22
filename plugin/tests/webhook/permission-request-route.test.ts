@@ -118,7 +118,7 @@ describe('POST /hooks/permission/request', () => {
     })
     const res = await fetch(url(h, '/hooks/permission/request'), { method: 'POST', headers: AUTH, body: body() })
     expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ status: 'allow' })
+    expect(await res.json()).toEqual({ status: 'allow', tool_use_id: 'tu-1' })
   })
 
   test('deny round-trip: tap deny → {status:deny}', async () => {

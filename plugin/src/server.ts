@@ -98,7 +98,7 @@ import {
   type AskUserQuestionUi,
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
-import { createPermissionGateUi } from './telegram/permission-gate-ui.js'
+import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
 import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { BOT_COMMANDS } from './commands/oob.js'
@@ -866,6 +866,7 @@ const permissionGateUi = createPermissionGateUi({
   log,
   telegramApi,
   relay: permissionGateRelay,
+  secrets: apiSecrets,
 })
 // Adapt grammY's Context to our structural CallbackQueryLike. grammY's
 // answerCallbackQuery returns Promise<true>; the structural type expects
@@ -884,22 +885,7 @@ bot.on('callback_query:data', async ctx => {
   // its prefix never collides with `ask:` or the headless `perm:*` flow.
   if (data.startsWith('pgate:')) {
     try {
-      const pgateMessageId = ctx.callbackQuery.message?.message_id
-      // The chat of the pressed card: the UI accepts a press only from the
-      // chat the card was sent to (the owner's private chat).
-      const pgateChatId = ctx.callbackQuery.message?.chat.id
-      await permissionGateUi.handlePgateCallback({
-        callbackQuery: {
-          data,
-          ...(pgateMessageId !== undefined ? { messageId: pgateMessageId } : {}),
-          ...(pgateChatId !== undefined ? { chatId: pgateChatId } : {}),
-        },
-        from: { id: ctx.from.id },
-        answerCallbackQuery: async arg => {
-          if (arg) await ctx.answerCallbackQuery(arg)
-          else await ctx.answerCallbackQuery()
-        },
-      })
+      await permissionGateUi.handlePgateCallback(pgateContextOf(ctx))
     } catch (err) {
       log.error('pgate callback_query handler threw', {
         error: err instanceof Error ? err.message : String(err),

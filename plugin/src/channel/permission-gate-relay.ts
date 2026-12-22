@@ -25,12 +25,19 @@
 // (the hook maps `timeout` → deny too, but we keep the status distinct for
 // audit). One Promise per submit(); first transition wins.
 
+import { createHash } from 'crypto'
+
 import { generateUniqueShortId } from './short-id.js'
 import type { Logger } from '../log.js'
 
 export type PermissionGateStatus = 'allow' | 'deny' | 'timeout' | 'pass_through' | 'idempotent' | 'cancelled'
 
 export type PermissionGateSource = 'pre_tool_use' | 'permission_request'
+
+export interface PermissionGateFlag {
+  name: string
+  value: string
+}
 
 export interface PermissionGateResult {
   status: PermissionGateStatus
@@ -57,6 +64,10 @@ export interface PermissionGateSubmitInput {
   fullText?: string
   /** Which hook asked. */
   source?: PermissionGateSource
+  /** Working directory of the session that asks. */
+  cwd?: string
+  /** Simple arguments that fullText does not show. */
+  flags?: ReadonlyArray<PermissionGateFlag>
 }
 
 export interface PendingPermissionGate {
@@ -73,6 +84,10 @@ export interface PendingPermissionGate {
   description?: string
   fullText?: string
   source?: PermissionGateSource
+  cwd?: string
+  flags?: ReadonlyArray<PermissionGateFlag>
+  /** What was asked; a replay of the id must ask exactly the same. */
+  _fingerprint: string
   _settled: boolean
   _timer: ReturnType<typeof setTimeout> | null
   _resolve: (result: PermissionGateResult) => void
@@ -109,6 +124,15 @@ export interface PermissionGateRelay {
   listPendingIds(): string[]
 }
 
+// Everything the owner decides on. An id that comes back with anything else in
+// it is a different question.
+function fingerprintOf(input: PermissionGateSubmitInput): string {
+  const { sessionId, toolName, preview, reason, chatId, description, fullText, source, cwd, flags } = input
+  return createHash('sha256')
+    .update(JSON.stringify([sessionId, toolName, preview, reason, chatId, description, fullText, source, cwd, flags]))
+    .digest('hex')
+}
+
 const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_COMPLETED_TTL_MS = 60_000
 
@@ -121,7 +145,7 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
   const pending = new Map<string, PendingPermissionGate>()
   const toolUseIndex = new Map<string, string>()
   const completedIds = new Map<string, { result: PermissionGateResult; expiresAt: number }>()
-  const completedByToolUseId = new Map<string, { result: PermissionGateResult; expiresAt: number }>()
+  const completedByToolUseId = new Map<string, { result: PermissionGateResult; expiresAt: number; fingerprint: string }>()
   const liveResultPromise = new Map<string, Promise<PermissionGateResult>>()
 
   function pruneCompleted(): void {
@@ -142,7 +166,7 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     liveResultPromise.delete(req.requestId)
     const expiresAt = now() + completedTtlMs
     completedIds.set(req.requestId, { result, expiresAt })
-    completedByToolUseId.set(req.toolUseId, { result, expiresAt })
+    completedByToolUseId.set(req.toolUseId, { result, expiresAt, fingerprint: req._fingerprint })
     try {
       req._resolve(result)
     } catch (err) {
@@ -171,7 +195,23 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
 
     // toolUseId replay: attach to the live request, or return the cached
     // verdict if it already settled (hook wrapper retried after a hiccup).
+    // The same id with other input is neither: it is refused.
+    const fingerprint = fingerprintOf(input)
     const existingReqId = toolUseIndex.get(input.toolUseId)
+    const known =
+      (existingReqId !== undefined ? pending.get(existingReqId)?._fingerprint : undefined) ??
+      completedByToolUseId.get(input.toolUseId)?.fingerprint
+    if (known !== undefined && known !== fingerprint) {
+      log.warn('permission_gate id reused with other input, refused', { tool_use_id: input.toolUseId })
+      return {
+        requestId: undefined,
+        result: Promise.resolve({
+          status: 'deny',
+          toolUseId: input.toolUseId,
+          reason: 'this request id was already used for another call; fail-closed',
+        }),
+      }
+    }
     if (existingReqId !== undefined) {
       const live = liveResultPromise.get(existingReqId)
       if (live) {
@@ -213,6 +253,9 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.fullText !== undefined ? { fullText: input.fullText } : {}),
       ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      ...(input.flags !== undefined ? { flags: input.flags } : {}),
+      _fingerprint: fingerprint,
       _settled: false,
       _timer: null,
       _resolve: resolver,

@@ -10,6 +10,7 @@ import type { StatePaths } from '../../config.js'
 import { resolvePermissionGateAllowedUserIds } from '../../config.js'
 import type { Logger } from '../../log.js'
 import { PermissionCancelRouteSchema, PermissionRequestRouteSchema, type PermissionRequestRoute } from '../../schemas.js'
+import { maskSecrets } from '../../safety/redact.js'
 import type { WebhookDeps } from '../server.js'
 import type { PermissionGateCardSource } from '../../telegram/permission-gate-ui.js'
 import { authGate, readJsonBody, reply } from './shared.js'
@@ -116,6 +117,14 @@ export async function handlePermissionRequest(
     /* old runtime — best effort */
   }
 
+  // The audit file gets the caller's labels, not a secret that got into them.
+  const label = (v: string): string =>
+    maskSecrets(v.replace(/\u0000/g, ''), webhookToken ? [webhookToken] : [], { identifier: true }).text
+  // Every answer names the request it belongs to; the PermissionRequest hook
+  // accepts nothing else.
+  const answer = (body: Record<string, unknown>): void =>
+    reply(res, 200, { ...body, tool_use_id: payload.tool_use_id })
+
   const { requestId, result } = permissionRelay.submit({
     toolUseId: payload.tool_use_id,
     sessionId: payload.session_id,
@@ -127,6 +136,8 @@ export async function handlePermissionRequest(
     ...(payload.description !== undefined ? { description: payload.description } : {}),
     ...(payload.full_text !== undefined ? { fullText: payload.full_text } : {}),
     ...(payload.source !== undefined ? { source: payload.source } : {}),
+    ...(payload.cwd !== undefined ? { cwd: payload.cwd } : {}),
+    ...(payload.flags !== undefined ? { flags: payload.flags } : {}),
   })
 
   // Fresh request → send the keyboard. Replay / sync-resolution → skip
@@ -139,9 +150,10 @@ export async function handlePermissionRequest(
     writePermissionAuditEvent(statePaths, log, {
       event: 'request_created',
       request_id: requestId,
-      tool_use_id: payload.tool_use_id,
-      session_id: payload.session_id,
-      tool_name: payload.tool_name,
+      tool_use_id: label(payload.tool_use_id),
+      ...(payload.origin_tool_use_id !== undefined ? { origin_tool_use_id: label(payload.origin_tool_use_id) } : {}),
+      session_id: label(payload.session_id),
+      tool_name: label(payload.tool_name),
       chat_id: chatId,
       timeout_ms: effectiveTimeoutMs,
     })
@@ -168,7 +180,7 @@ export async function handlePermissionRequest(
   writePermissionAuditEvent(statePaths, log, {
     event: 'request_resolved',
     request_id: verdict.requestId ?? requestId,
-    tool_use_id: payload.tool_use_id,
+    tool_use_id: label(payload.tool_use_id),
     status: verdict.status,
   })
 
@@ -187,7 +199,7 @@ export async function handlePermissionRequest(
         )
         .catch(() => {})
     }
-    reply(res, 200, { status: 'deny', reason: verdict.reason ?? 'cancelled' })
+    answer({ status: 'deny', reason: verdict.reason ?? 'cancelled' })
     return
   }
 
@@ -196,7 +208,7 @@ export async function handlePermissionRequest(
   // surface the precise status for the hook's reason string + audit.
   switch (verdict.status) {
     case 'allow':
-      reply(res, 200, { status: 'allow' })
+      answer({ status: 'allow' })
       return
     case 'timeout':
       // Strip the stale keyboard so a late tap can't resolve a future request.
@@ -205,13 +217,17 @@ export async function handlePermissionRequest(
           .clearKeyboard(chatId, sentMessageId, 'Истёк: ответа не было, действие отклонено', card)
           .catch(() => {})
       }
-      reply(res, 200, { status: 'timeout', reason: verdict.reason ?? `no tap in ${effectiveTimeoutMs}ms` })
+      answer({
+        status: 'timeout',
+        reason: verdict.reason ?? `no tap in ${effectiveTimeoutMs}ms`,
+        timeout_ms: effectiveTimeoutMs,
+      })
       return
     case 'deny':
     case 'pass_through':
     case 'idempotent':
     default:
-      reply(res, 200, { status: 'deny', reason: verdict.reason ?? 'denied' })
+      answer({ status: 'deny', reason: verdict.reason ?? 'denied' })
       return
   }
 }

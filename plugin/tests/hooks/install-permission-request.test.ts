@@ -2,7 +2,7 @@
 // by install-hooks.sh / patch-claude-settings.ts.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -103,6 +103,54 @@ describe('applyPatch — PermissionRequest hook', () => {
   })
 })
 
+describe('applyPatch — the two hooks do not touch each other (B07, R5)', () => {
+  const GATE = 'dashi-permission-gate-hook'
+  const pr = { ...base, permissionRequestHelperPath: '/p/permission-request-hook.ts' }
+  const gate = { ...base, permissionGateHelperPath: '/p/permission-gate-hook.ts', policyPath: '/p/policy.yaml' }
+
+  test('B07: enabling, re-running and removing PermissionRequest keep the PreToolUse gate as it is', () => {
+    let s = applyPatch({}, gate) as Hooks
+    const entry = s.hooks.PreToolUse
+    expect(entry?.[0]?.marker).toBe(GATE)
+    for (const opts of [pr, pr, base, { ...base, removePermissionRequest: true }]) {
+      s = applyPatch(s as never, opts) as Hooks
+      expect(s.hooks.PreToolUse).toEqual(entry)
+    }
+  })
+
+  test('B07: enabling and re-running the gate keep PermissionRequest as it is', () => {
+    const start = applyPatch({}, pr) as Hooks
+    const s = applyPatch(applyPatch(start as never, gate), gate) as Hooks
+    expect(s.hooks.PermissionRequest).toEqual(start.hooks.PermissionRequest)
+    expect(s.hooks.PreToolUse).toHaveLength(1)
+  })
+
+  test('R5: our entries are recognised without the marker', () => {
+    const both = applyPatch(applyPatch({}, gate), pr) as Hooks
+    const bare = JSON.parse(JSON.stringify(both, (k, v: unknown) => (k === 'marker' ? undefined : v))) as Hooks
+    const again = applyPatch(applyPatch(bare as never, gate), pr) as Hooks
+    expect(again.hooks.PermissionRequest).toHaveLength(1)
+    expect(again.hooks.PreToolUse).toHaveLength(1)
+    const off = applyPatch(bare as never, { ...base, removePermissionRequest: true }) as Hooks
+    expect(off.hooks.PermissionRequest).toBeUndefined()
+  })
+
+  test('R5: a foreign command next to ours in one unmarked entry survives', () => {
+    const mixed: Entry = {
+      hooks: [
+        { type: 'command', command: 'other-tool' },
+        { type: 'command', command: "bun '/p/permission-request-hook.ts'" },
+      ],
+    }
+    const similar: Entry = { hooks: [{ type: 'command', command: 'bun /x/my-permission-request-hook.ts' }] }
+    const off = applyPatch(
+      { hooks: { PermissionRequest: [mixed, similar] } } as never,
+      { ...base, removePermissionRequest: true },
+    ) as Hooks
+    expect(off.hooks.PermissionRequest).toEqual([{ hooks: [{ type: 'command', command: 'other-tool' }] }, similar])
+  })
+})
+
 describe('install-hooks.sh --permission-request', () => {
   let tmp: string
   let settings: string
@@ -139,6 +187,17 @@ describe('install-hooks.sh --permission-request', () => {
 
     expect(run(['--no-permission-request'])).toBe(0)
     expect(read().hooks.PermissionRequest).toBeUndefined()
+  })
+
+  test('R8: a wait that is not plain digits, or the flag without --permission-request, is refused', () => {
+    for (const bad of ['300s', '0', '-5', '1e3', '', '99999999999999']) {
+      expect(run(['--permission-request', '--permission-request-timeout-ms', bad])).not.toBe(0)
+    }
+    expect(run(['--permission-request-timeout-ms', '300000'])).not.toBe(0)
+    expect(run(['--no-permission-request', '--permission-request-timeout-ms', '300000'])).not.toBe(0)
+    expect(existsSync(settings)).toBe(false)
+    expect(run(['--permission-request', '--permission-request-timeout-ms', '60000'])).toBe(0)
+    expect(read().hooks.PermissionRequest?.[0]?.hooks?.[0]?.command).toContain("PERMISSION_REQUEST_TIMEOUT_MS='60000'")
   })
 
   test('a missing helper is refused', () => {

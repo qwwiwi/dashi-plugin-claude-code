@@ -56,6 +56,11 @@ const PERMISSION_REQUEST_SETTINGS_MARGIN_S = 15
 // the legacy entry in place + append the marked one, firing the hook
 // twice (review §6).
 const HELPER_PATH_FINGERPRINT = 'post-hook.ts'
+// The same for the two permission hooks: whole file name, any directory.
+const GATE_SCRIPT_RE = /(^|[/'"\s])permission-gate-hook\.[tj]s\b/
+const PERMISSION_REQUEST_SCRIPT_RE = /(^|[/'"\s])permission-request-hook\.[tj]s\b/
+// Nine digits: the hook reads no more, and setTimeout ends at 2^31-1 ms.
+const MAX_PERMISSION_REQUEST_TIMEOUT_MS = 999_999_999
 
 // All hook events we TOUCH — we filter our own (marker / legacy / gate) entries
 // out of each and rebuild. PreToolUse is iterated so the permission-gate hook
@@ -260,6 +265,19 @@ function isLegacyDashiEntry(entry: HookEntry | undefined): boolean {
   return false
 }
 
+// Entries without ours: one with our marker goes as a whole; from an unmarked
+// one only the command that runs our script goes, foreign commands next to it
+// stay.
+function withoutHook(entries: ReadonlyArray<HookEntry>, marker: string, script: RegExp): HookEntry[] {
+  return entries.flatMap((e) => {
+    if (!e || (e.marker !== marker && !Array.isArray(e.hooks))) return [e]
+    if (e.marker === marker) return []
+    const foreign = e.hooks.filter((h) => !(typeof h?.command === 'string' && script.test(h.command)))
+    if (foreign.length === e.hooks.length) return [e]
+    return foreign.length > 0 ? [{ ...e, hooks: foreign }] : []
+  })
+}
+
 /** Pure patcher — exposed for unit tests. */
 export function applyPatch(settings: SettingsShape, opts: PatchOptions): SettingsShape {
   const hooks: NonNullable<SettingsShape['hooks']> = { ...(settings.hooks ?? {}) }
@@ -267,15 +285,16 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   for (const event of HOOK_EVENTS) {
     const existing = hooks[event] ?? []
     // Drop anything that's clearly ours: notification marker, legacy
-    // markerless notification entry, OR the gate marker (re-added below for
-    // PreToolUse). Unrelated entries survive untouched. This also STRIPS a
+    // markerless notification entry, and the gate entry when this run
+    // registers it anew (below, PreToolUse). A run that does not mention the
+    // gate leaves its entry as it is. Unrelated entries survive untouched.
+    // This also STRIPS a
     // previously-installed `.*` PreToolUse/PostToolUse feeder (same MARKER), so
     // re-running the patch migrates an old wide install to the narrow set.
-    const filtered = existing.filter(
+    const filtered = (withGate ? withoutHook(existing, GATE_MARKER, GATE_SCRIPT_RE) : existing).filter(
       (e) =>
         !e ||
         (e.marker !== MARKER &&
-          e.marker !== GATE_MARKER &&
           e.marker !== REMINDER_MARKER &&
           !isLegacyDashiEntry(e)),
     )
@@ -307,8 +326,10 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   // PermissionRequest: replace our entry when a helper is given, drop it on
   // an explicit remove, otherwise leave whatever is there untouched.
   if (opts.permissionRequestHelperPath !== undefined || opts.removePermissionRequest === true) {
-    const kept = (hooks[PERMISSION_REQUEST_EVENT] ?? []).filter(
-      (e) => !e || e.marker !== PERMISSION_REQUEST_MARKER,
+    const kept = withoutHook(
+      hooks[PERMISSION_REQUEST_EVENT] ?? [],
+      PERMISSION_REQUEST_MARKER,
+      PERMISSION_REQUEST_SCRIPT_RE,
     )
     if (opts.permissionRequestHelperPath !== undefined && opts.removePermissionRequest !== true) {
       kept.push(buildPermissionRequestEntry(opts))
@@ -348,10 +369,14 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     if (a === '--reminder-helper' && next) { reminderHelperPath = next; i++; continue }
     if (a === '--no-reminder') { noReminder = true; continue }
     if (a === '--permission-request-helper' && next) { permissionRequestHelperPath = next; i++; continue }
-    if (a === '--permission-request-timeout-ms' && next) {
-      const n = Number.parseInt(next, 10)
-      if (!Number.isFinite(n) || n <= 0) {
-        process.stderr.write('patch-claude-settings.ts: --permission-request-timeout-ms must be a positive integer\n')
+    if (a === '--permission-request-timeout-ms') {
+      // Digits only: parseInt would store `300s` as 300 ms.
+      const n = /^[1-9]\d*$/.test(next ?? '') ? Number(next) : Number.NaN
+      if (!(n <= MAX_PERMISSION_REQUEST_TIMEOUT_MS)) {
+        process.stderr.write(
+          'patch-claude-settings.ts: --permission-request-timeout-ms must be a whole number of milliseconds, ' +
+            `1 to ${MAX_PERMISSION_REQUEST_TIMEOUT_MS}, digits only\n`,
+        )
         process.exit(2)
       }
       permissionRequestTimeoutMs = n
@@ -363,6 +388,12 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   if (!settingsPath || !chatId || !webhookUrl) {
     process.stderr.write(
       'Usage: patch-claude-settings.ts --settings PATH --chat-id ID --webhook-url URL [--agent-id ID] [--helper PATH]\n',
+    )
+    process.exit(2)
+  }
+  if (permissionRequestTimeoutMs !== undefined && (!permissionRequestHelperPath || removePermissionRequest)) {
+    process.stderr.write(
+      'patch-claude-settings.ts: --permission-request-timeout-ms works only when the PermissionRequest hook is registered in the same run\n',
     )
     process.exit(2)
   }

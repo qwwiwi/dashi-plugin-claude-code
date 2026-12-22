@@ -28,6 +28,14 @@ retroactively marks the state of `main` on 2026-06-14.
   because the dialog was answered in the terminal) marks its card closed.
   Needs `permission_gate.enabled=true`; README "Claude Code's own dialogs in
   Telegram" has the settings fragment, the switch-off and the limits.
+  The card shows the working directory, every argument (the new content for
+  Write, the change for Edit, the whole input for other tools) and invisible
+  characters as `[U+202E]`; a hidden secret reads «[скрыто: 40 знаков]», in the
+  attached file too. When the program name or more than half of the call is
+  hidden, the call is denied without a card.
+- `install-hooks.sh`: registering, re-running or removing one permission hook no
+  longer drops the entry of the other. A plain re-run therefore keeps an
+  installed `--permission-gate` entry; remove it from `settings.json` by hand.
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
   `channel-mcp-log`) for a channel session that looks alive but loses inbound:

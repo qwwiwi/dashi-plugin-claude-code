@@ -23,7 +23,8 @@ import type { TelegramApi, InlineKeyboardLike } from '../channel/tools.js'
 import type { PendingPermissionGate, PermissionGateRelay } from '../channel/permission-gate-relay.js'
 import { resolvePermissionGateAllowedUserIds } from '../config.js'
 import { isShortId } from '../channel/short-id.js'
-import { redactSecrets } from '../safety/redact.js'
+import { programSpans } from '../safety/program-words.js'
+import { maskSecrets, type MaskedText } from '../safety/redact.js'
 
 const CALLBACK_RE = /^pgate:(allow|deny):([a-km-z]{5})$/
 
@@ -48,21 +49,26 @@ export interface PgateCallbackContext {
   callbackQuery: { data: string; messageId?: number; chatId?: number }
   from: { id: number }
   answerCallbackQuery(arg?: { text?: string }): Promise<void>
+  // Take the buttons off the pressed message, its text stays.
+  removeKeyboard?(): Promise<void>
 }
 
 // What the card needs from a request (pending or already settled).
 export type PermissionGateCardSource = Pick<
   PendingPermissionGate,
-  'toolName' | 'reason' | 'preview' | 'description' | 'fullText' | 'source'
+  'toolName' | 'reason' | 'preview' | 'description' | 'fullText' | 'source' | 'cwd' | 'flags'
 >
 
 export interface PermissionGateCard {
   // HTML body of the Telegram message.
   html: string
-  // The whole redacted command / path.
+  // The whole redacted text for the attached file.
   fullText: string
-  // True when the card shows only the beginning of fullText.
+  // True when the card shows only a part of fullText.
   cut: boolean
+  // True when too much is hidden to judge the call: nothing may be offered
+  // for approval.
+  unreviewable: boolean
 }
 
 export interface PermissionGateUi {
@@ -82,6 +88,8 @@ export interface PermissionGateUiDeps {
   log: Logger
   telegramApi: TelegramApi
   relay: PermissionGateRelay
+  // Exact values to hide, the same list the safe Telegram wrapper has.
+  secrets: ReadonlyArray<string>
 }
 
 // How much of the command / path the card itself shows. Anything longer is
@@ -90,6 +98,15 @@ export interface PermissionGateUiDeps {
 const MAX_PREVIEW = 2500
 const MAX_DESCRIPTION = 300
 const MAX_REASON = 500
+const MAX_CWD = 200
+// One Telegram message holds 4096 characters after the markup is parsed.
+const MAX_CARD = 4096
+// Room for the notes under the command and the closing line of a decided card.
+const NOTES_RESERVE = 450
+
+const UNREVIEWABLE_REASON =
+  'the program name or more than half of the call looks like a secret and is hidden, so the owner cannot review it. ' +
+  'Keep the secret out of the call (read it from a file or an environment variable) and ask again'
 
 const DEFAULT_PERMISSION_REQUEST_REASON =
   'Claude Code сам запросил подтверждение (встроенная проверка безопасности)'
@@ -141,52 +158,151 @@ function toolPhrase(toolName: string): string {
   }
 }
 
-// Build the card: what the agent wants in plain words, the exact command or
-// path in a code block, then the reason. Everything is redacted HERE, before
-// it reaches any send call: the attached file does not go through the text
-// redaction of the safe Telegram wrapper.
-export function buildPermissionGateCard(req: PermissionGateCardSource): PermissionGateCard {
-  const rawFull = req.fullText ?? req.preview
-  const fullText = redactSecrets(rawFull)
-  const shown = clip(fullText, MAX_PREVIEW)
-  const cut = shown.length < fullText.length
-  const description = clip(redactSecrets((req.description ?? '').trim()), MAX_DESCRIPTION)
-  const reasonRaw = req.reason.trim().length > 0
-    ? req.reason.trim()
-    : req.source === 'permission_request'
-      ? DEFAULT_PERMISSION_REQUEST_REASON
-      : ''
-  const reason = clip(redactSecrets(reasonRaw), MAX_REASON)
+// Characters a reader cannot see or that reorder the text around them: control,
+// format (bidi, zero-width), line/paragraph separators, other invisible ones,
+// lone surrogates. Newline and tab stay as they are in a multi-line text.
+const INVISIBLE_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu
+
+function showInvisible(s: string, multiline = false): string {
+  return s.replace(INVISIBLE_RE, (ch) =>
+    multiline && (ch === '\n' || ch === '\t')
+      ? ch
+      : `[U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}]`,
+  )
+}
+
+// A tool or argument name. The redaction on the wire masks any run of 24+
+// letters, digits and underscores, which would garble names such as
+// dangerouslyDisableSandbox; one character written as an entity breaks the run
+// and reads the same in Telegram.
+function identifierHtml(name: string, secrets: ReadonlyArray<string>): string {
+  const safe = showInvisible(maskSecrets(name.replace(/\u0000/g, ''), secrets, { identifier: true }).text)
+  return escapeHtml(safe).replace(
+    /[A-Za-z0-9_]{20}(?=[A-Za-z0-9_])/g,
+    (run) => `${run.slice(0, 19)}&#${run.charCodeAt(19)};`,
+  )
+}
+
+// True when so much is hidden that nobody can judge the call: the name of a
+// program, or more than half of the text.
+function hidesTooMuch(toolName: string, text: string, hidden: MaskedText['hidden']): boolean {
+  const total = hidden.reduce((n, h) => n + h.end - h.start, 0)
+  if (total * 2 > text.trim().length) return true
+  return (
+    toolName === 'Bash' &&
+    hidden.length > 0 &&
+    programSpans(text).some((p) => hidden.some((h) => h.start < p.end && p.start < h.end))
+  )
+}
+
+// Build the card: what the agent says it wants, the tool, where it runs, the
+// exact command or arguments in a code block, then the reason. Everything is
+// redacted HERE, before it reaches any send call, with the same configured
+// secrets the safe Telegram wrapper uses: the attached file does not go
+// through the text redaction of that wrapper.
+//
+// User text never touches a closing tag (a newline or a space sits between):
+// the redaction on the wire takes a secret path up to the next blank and would
+// swallow the tag.
+export function buildPermissionGateCard(
+  req: PermissionGateCardSource,
+  secrets: ReadonlyArray<string>,
+): PermissionGateCard {
+  let hidden = false
+  const mask = (raw: string): MaskedText => {
+    const m = maskSecrets(raw, secrets)
+    if (m.hidden.length > 0) hidden = true
+    return m
+  }
+  // NUL is spelled out first: maskSecrets uses it for its own marks.
+  const raw = (req.fullText ?? req.preview).replace(/\u0000/g, '[U+0000]')
+  const maskedText = mask(raw)
+  const text = showInvisible(maskedText.text, true)
+  const cwd = showInvisible(mask((req.cwd ?? '').replace(/\u0000/g, '[U+0000]')).text)
+  const cwdShown = clip(cwd, MAX_CWD)
+  const cwdCut = cwdShown.length < cwd.length
+  const flags = (req.flags ?? []).map(
+    (f) => `${identifierHtml(f.name, secrets)}=${escapeHtml(showInvisible(mask(f.value.replace(/\u0000/g, '[U+0000]')).text))}`,
+  )
+
+  const oneLine = (s: string, max: number): string => {
+    const line = showInvisible(maskSecrets(s.replace(/\u0000/g, '').trim().replace(/\s+/g, ' '), secrets).text)
+    return line.length > max ? `${clip(line, max - 1)}…` : line
+  }
+  const description = oneLine(req.description ?? '', MAX_DESCRIPTION)
+  const reason = oneLine(
+    req.reason.trim().length > 0
+      ? req.reason
+      : req.source === 'permission_request'
+        ? DEFAULT_PERMISSION_REQUEST_REASON
+        : '',
+    MAX_REASON,
+  )
 
   const lines = [
     `🔐 <b>Запрос подтверждения</b>`,
     ``,
-    escapeHtml(description.length > 0 ? description : toolPhrase(req.toolName)),
+    description.length > 0 ? `Со слов агента: ${escapeHtml(description)}` : escapeHtml(toolPhrase(req.toolName)),
     ``,
-    `Инструмент: <code>${escapeHtml(req.toolName)}</code>`,
+    `Инструмент: <code>${identifierHtml(req.toolName, secrets)}</code>`,
   ]
+  if (cwdShown.length > 0) lines.push(`Папка: <code>${escapeHtml(cwdShown)} </code>`)
+  if (flags.length > 0) lines.push(`Параметры: <code>${flags.join(', ')} </code>`)
+
+  // The other lines first, the command gets what is left of one message.
+  const others = lines.join('\n').replace(/<[^>]+>/g, '').replace(/&[^;\s]+;/g, '_').length + reason.length
+  const shown = clip(text, Math.min(MAX_PREVIEW, MAX_CARD - NOTES_RESERVE - others))
+  const textCut = shown.length < text.length
   if (shown.length > 0) {
-    lines.push(`<pre>${escapeHtml(shown)}</pre>`)
+    lines.push(`<pre>${escapeHtml(shown)}\n</pre>`)
   }
-  if (cut) {
+  if (textCut) {
     const what = req.toolName === 'Bash' ? 'Команда показана' : 'Текст показан'
     lines.push(
-      `<i>${what} не полностью: первые ${formatCount(shown.length)} из ${formatCount(fullText.length)} символов. ` +
+      `<i>${what} не полностью: первые ${formatCount(shown.length)} из ${formatCount(text.length)} символов. ` +
         `Полный текст – в файле выше.</i>`,
     )
   }
-  // redactSecrets also strips NUL bytes; that alone is not a hidden secret.
-  if (fullText !== rawFull.replace(/\u0000/g, '')) {
+  if (cwdCut) lines.push(`<i>Путь к папке показан не полностью, целиком – в файле выше.</i>`)
+  if (hidden) {
     lines.push(`<i>Часть текста скрыта: она похожа на секрет.</i>`)
   }
   if (reason.length > 0) {
     lines.push(`Причина: ${escapeHtml(reason)}`)
   }
-  return { html: lines.join('\n'), fullText, cut }
+  return {
+    html: lines.join('\n'),
+    fullText: cwdCut ? `Папка: ${cwd}\n\n${text}` : text,
+    cut: textCut || cwdCut,
+    unreviewable: hidesTooMuch(req.toolName, raw, maskedText.hidden),
+  }
+}
+
+// grammY's callback context as the handler needs it. Kept next to the handler,
+// apart from server.ts, so a test can feed it a real update.
+export function pgateContextOf(ctx: {
+  callbackQuery: {
+    data: string
+    message?: { message_id: number; chat: { id: number } } | undefined
+  }
+  from: { id: number }
+  answerCallbackQuery(arg?: { text?: string }): Promise<unknown>
+  editMessageReplyMarkup(): Promise<unknown>
+}): PgateCallbackContext {
+  const message = ctx.callbackQuery.message
+  return {
+    callbackQuery: {
+      data: ctx.callbackQuery.data,
+      ...(message !== undefined ? { messageId: message.message_id, chatId: message.chat.id } : {}),
+    },
+    from: { id: ctx.from.id },
+    answerCallbackQuery: async (arg) => { await ctx.answerCallbackQuery(arg) },
+    removeKeyboard: async () => { await ctx.editMessageReplyMarkup() },
+  }
 }
 
 export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGateUi {
-  const { config, log, telegramApi, relay } = deps
+  const { config, log, telegramApi, relay, secrets } = deps
 
   // Ship the whole redacted text as a .txt document; returns its message id.
   async function sendFullText(chatId: string, requestId: string, fullText: string): Promise<number> {
@@ -221,20 +337,44 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
     }
     // The card is redacted in buildPermissionGateCard; the safe-telegram-api
     // wrapper around telegramApi redacts the message text once more on the wire.
-    const card = buildPermissionGateCard(req)
+    const card = buildPermissionGateCard(req, secrets)
+    if (card.unreviewable) {
+      log.info('permission_gate call hides too much to be reviewed, denied', { request_id: requestId })
+      relay.expire(requestId, UNREVIEWABLE_REASON)
+      return
+    }
     // A cut command goes out in full as a file FIRST. If the file cannot be
     // delivered this throws before any button exists and the route denies:
     // nobody is asked to approve what they cannot read.
     let fileMessageId: number | undefined
     if (card.cut) {
       fileMessageId = await sendFullText(req.chatId, requestId, card.fullText)
+      // Expired or withdrawn while the file was on its way: nothing to ask.
+      if (!relay.isPending(requestId)) return
     }
     const sent = await telegramApi.sendMessage(req.chatId, card.html, {
       parse_mode: 'HTML',
       reply_markup: buildKeyboard(requestId),
       ...(fileMessageId !== undefined ? { reply_to_message_id: fileMessageId } : {}),
     })
+    if (!relay.isPending(requestId)) {
+      // Closed while the card was on its way. The route saw no message id, so
+      // the buttons are taken off here.
+      await clearKeyboard(req.chatId, sent.message_id, 'Закрыт: запрос закрылся раньше, чем пришло это сообщение', req)
+      return
+    }
     relay.setTelegramMessageId(requestId, sent.message_id)
+  }
+
+  // The pressed card belongs to no open request (decided, expired, or sent by an
+  // earlier run of the plugin): say so and take its buttons off.
+  async function rejectClosed(ctx: PgateCallbackContext): Promise<void> {
+    await ctx.answerCallbackQuery({ text: 'Запрос уже закрыт' }).catch(() => {})
+    await ctx.removeKeyboard?.().catch((err: unknown) => {
+      log.debug('permission_gate could not take the buttons off a closed card', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    })
   }
 
   async function handlePgateCallback(ctx: PgateCallbackContext): Promise<boolean> {
@@ -264,24 +404,29 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
       return true
     }
 
-    // Message-id binding (Codex high + round-2): once a request has a keyboard
-    // message id, a tap MUST carry the SAME message id. A 5-char short id can
+    // The card is on its way but its message id is not known yet: the press
+    // cannot be bound to it, so it decides nothing.
+    if (pendingBefore && pendingBefore.telegramMessageId === undefined) {
+      await ctx.answerCallbackQuery({ text: 'Подожди секунду' }).catch(() => {})
+      return true
+    }
+
+    // Message-id binding (Codex high + round-2): a tap MUST carry the message
+    // id of the card. A 5-char short id can
     // be reused after its 60s tombstone expires; a stale Allow button left on
     // an old card must not resolve a later id-reusing request. We REQUIRE the
     // id (Telegram always sends message.message_id on inline-keyboard taps) —
     // a tap with a missing or mismatched id is rejected, never falls through.
-    if (pendingBefore && pendingBefore.telegramMessageId !== undefined) {
-      if (ctx.callbackQuery.messageId !== pendingBefore.telegramMessageId) {
-        log.warn('permission_gate tap message-id mismatch/absent (stale keyboard)', { request_id: parsed.requestId })
-        await ctx.answerCallbackQuery({ text: 'Запрос уже закрыт' }).catch(() => {})
-        return true
-      }
+    if (pendingBefore && ctx.callbackQuery.messageId !== pendingBefore.telegramMessageId) {
+      log.warn('permission_gate tap message-id mismatch/absent (stale keyboard)', { request_id: parsed.requestId })
+      await rejectClosed(ctx)
+      return true
     }
 
     const status = relay.answer(parsed.requestId, parsed.behavior)
 
     if (status === 'idempotent') {
-      await ctx.answerCallbackQuery({ text: 'Запрос уже закрыт' }).catch(() => {})
+      await rejectClosed(ctx)
       return true
     }
 
@@ -289,7 +434,7 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
     // buttons can't be tapped again.
     if (pendingBefore?.chatId && pendingBefore.telegramMessageId !== undefined) {
       const verdict = parsed.behavior === 'allow' ? '✅ Разрешено' : '❌ Запрещено'
-      const body = `${buildPermissionGateCard(pendingBefore).html}\n\n<b>${verdict}</b>`
+      const body = `${buildPermissionGateCard(pendingBefore, secrets).html}\n\n<b>${verdict}</b>`
       await telegramApi
         .editMessageText(pendingBefore.chatId, pendingBefore.telegramMessageId, body, {
           parse_mode: 'HTML',
@@ -316,7 +461,7 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
   ): Promise<void> {
     // With the request at hand the card keeps its content, so the owner can
     // still see WHAT expired or was closed.
-    const head = request !== undefined ? buildPermissionGateCard(request).html : `🔐 <b>Запрос подтверждения</b>`
+    const head = request !== undefined ? buildPermissionGateCard(request, secrets).html : `🔐 <b>Запрос подтверждения</b>`
     await telegramApi
       .editMessageText(chatId, messageId, `${head}\n\n<b>${escapeHtml(note)}</b>`, {
         parse_mode: 'HTML',

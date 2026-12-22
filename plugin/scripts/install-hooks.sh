@@ -44,6 +44,7 @@ POLICY_PATH=""
 PERMISSION_REQUEST=""
 PERMISSION_REQUEST_HELPER=""
 PERMISSION_REQUEST_TIMEOUT_MS=""
+PERMISSION_REQUEST_TIMEOUT_SET=""
 NO_PERMISSION_REQUEST=""
 
 while [ $# -gt 0 ]; do
@@ -71,7 +72,7 @@ while [ $# -gt 0 ]; do
     --permission-request-helper)
       PERMISSION_REQUEST_HELPER="$2"; shift 2;;
     --permission-request-timeout-ms)
-      PERMISSION_REQUEST_TIMEOUT_MS="$2"; shift 2;;
+      PERMISSION_REQUEST_TIMEOUT_MS="$2"; PERMISSION_REQUEST_TIMEOUT_SET="1"; shift 2;;
     --no-permission-request)
       NO_PERMISSION_REQUEST="1"; shift 1;;
     -h|--help)
@@ -135,6 +136,12 @@ if [ -n "$PERMISSION_GATE" ] || [ -n "$GATE_HELPER" ]; then
   fi
 fi
 
+if [ -n "$PERMISSION_REQUEST_TIMEOUT_SET" ] && { [ -n "$NO_PERMISSION_REQUEST" ] \
+  || [ -z "$PERMISSION_REQUEST$PERMISSION_REQUEST_HELPER" ]; }; then
+  echo "install-hooks.sh: --permission-request-timeout-ms needs --permission-request" >&2
+  exit 2
+fi
+
 if [ -n "$NO_PERMISSION_REQUEST" ]; then
   if [ -n "$PERMISSION_REQUEST" ] || [ -n "$PERMISSION_REQUEST_HELPER" ]; then
     echo "install-hooks.sh: --no-permission-request cannot be combined with --permission-request" >&2
@@ -150,7 +157,7 @@ elif [ -n "$PERMISSION_REQUEST" ] || [ -n "$PERMISSION_REQUEST_HELPER" ]; then
     exit 3
   fi
   ARGS+=(--permission-request-helper "$PERMISSION_REQUEST_HELPER")
-  if [ -n "$PERMISSION_REQUEST_TIMEOUT_MS" ]; then
+  if [ -n "$PERMISSION_REQUEST_TIMEOUT_SET" ]; then
     ARGS+=(--permission-request-timeout-ms "$PERMISSION_REQUEST_TIMEOUT_MS")
   fi
 fi

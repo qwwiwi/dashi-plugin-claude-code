@@ -331,20 +331,23 @@ bash plugin/scripts/install-hooks.sh \
 }
 ```
 
-`timeout` (seconds) is deliberately above the wait: the hook answers with a deny before Claude Code would stop it. Another wait – the flag `--permission-request-timeout-ms`; the plugin never waits longer than `permission_gate.timeout_ms`. A later run of `install-hooks.sh` without flags (`update.sh` does one) keeps the entry.
+`timeout` (seconds) is deliberately above the wait: the hook answers with a deny before Claude Code would stop it. Another wait – the flag `--permission-request-timeout-ms` together with `--permission-request` (milliseconds, digits only); the plugin never waits longer than `permission_gate.timeout_ms`. A later run of `install-hooks.sh` without flags (`update.sh` does one) keeps the entry.
 
 **Switch off:** `install-hooks.sh` with the same arguments and `--no-permission-request` (or delete the entry with marker `dashi-permission-request-hook` by hand). If you only switch off `permission_gate.enabled` and leave the entry, the hook answers every dialog with a deny.
 
 **Restart.** Yes, once: the new plugin code and the new `settings.json` entry are picked up when the channel session starts.
 
-**The message:** what the agent wants to do (the description from the call), the exact command or path in a code block, the reason. Secrets are hidden. A long command is cut in the message, the message says so, and the full text arrives as a file. If the file cannot be delivered or the command is longer than 100,000 characters, the agent gets a deny and no buttons are shown.
+**The message:** what the agent wants to do ("Со слов агента" – the agent's own words, nobody checked them), the tool, the working directory, a separate line with the remaining arguments (for example `dangerouslyDisableSandbox=true`), then in a code block the exact command, the file with its new content (Write) or the change (Edit), or the whole input of any other tool, and the reason. Invisible characters show as `[U+202E]`. A long text is cut in the message, the message says so, and the full text arrives as a file. If the file cannot be delivered or the text is longer than 100,000 characters, the agent gets a deny and no buttons are shown.
+
+**Secrets** are replaced with their kind and length, for example `[скрыто: 40 знаков]`, in the message and in the file; the message says that a part is hidden. Commit hashes and other long strings look like secrets too. If the name of the program or more than half of the call is hidden, there is nothing to judge: no message is sent, the agent gets a deny with an explanation.
 
 **Safety:**
 
 - Only an Allow press by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows.
 - Plugin not running, an error, an unreadable answer, the wait is over – always a deny. The agent gets the deny text and carries on; the Telegram message is marked «Истёк».
-- A second press or a button on an old message changes nothing. Two requests at once are two messages, each decided on its own.
+- A second press or a button on an old message changes nothing; the press takes the buttons off a closed message, also after a plugin restart. While the message is still being sent, a press answers «Подожди секунду». Two requests at once are two messages, each decided on its own.
 - There is no "always allow": the hook writes no rules.
+- Residual risk: the hook does not verify who answers on the local port. A program of the same user on the same host could answer instead of the plugin; it could read the token and edit the settings anyway.
 
 **Limits:**
 

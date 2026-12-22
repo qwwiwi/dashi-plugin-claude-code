@@ -22,6 +22,13 @@
 interface RedactionRule {
   pattern: RegExp
   replacement: string | ((match: string, ...groups: string[]) => string)
+  // For maskSecrets only: what the hidden part is, in the owner's language,
+  // and the ends of the match that stay readable. Without `keep` they are the
+  // ends `replacement` leaves as they were. A rule whose replacement matches
+  // its own pattern again (a named parameter, a secrets/ path) needs `keep`:
+  // the marker must survive a second redaction on the wire.
+  kind: string
+  keep?: (match: string, firstGroup: string) => readonly [head: string, tail: string]
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -51,6 +58,8 @@ const FIREBASE_FIELDS = ['private_key', 'private_key_id', 'client_email']
 const FIREBASE_REs: RedactionRule[] = FIREBASE_FIELDS.map((field) => ({
   pattern: new RegExp(`("${field}"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"`, 'g'),
   replacement: '$1"[REDACTED]"',
+  kind: `поле ${field}`,
+  keep: () => ['', ''],
 }))
 
 // Authorization: Bearer <opaque> — preserve the "Bearer " prefix so the
@@ -198,7 +207,10 @@ const URL_TRAILING_PUNCT_RE = /[.:!?]+$/
 // URLs. Ranges are recomputed per call from the current text (earlier
 // rules may have shifted offsets). Idempotent: skipped matches are left
 // byte-identical, masked ones no longer match the pattern.
-function maskLongTokensOutsideUrls(text: string): string {
+function maskLongTokensOutsideUrls(
+  text: string,
+  mask: (match: string, head: string, tail: string) => string = (_m, head, tail) => `${head}***${tail}`,
+): string {
   const urlRanges: Array<[number, number]> = []
   for (const m of text.matchAll(URL_RE)) {
     if (m.index !== undefined) {
@@ -212,7 +224,7 @@ function maskLongTokensOutsideUrls(text: string): string {
       const inUrl = urlRanges.some(
         ([start, end]) => offset >= start && offset < end,
       )
-      return inUrl ? match : `${head}***${tail}`
+      return inUrl ? match : mask(match, head, tail)
     },
   )
 }
@@ -223,33 +235,33 @@ function maskLongTokensOutsideUrls(text: string): string {
 
 const RULES: ReadonlyArray<RedactionRule> = [
   // 1. Provider tokens with anchored prefixes — most specific first.
-  { pattern: TELEGRAM_TOKEN_RE, replacement: '[REDACTED]' },
-  { pattern: GROQ_KEY_RE, replacement: '[REDACTED]' },
-  { pattern: OPENAI_PROJ_RE, replacement: '[REDACTED]' },
-  { pattern: OPENAI_RE, replacement: '[REDACTED]' },
-  { pattern: GITHUB_PAT_RE, replacement: '[REDACTED]' },
-  { pattern: RESEND_RE, replacement: '[REDACTED]' },
-  { pattern: SLACK_BOT_RE, replacement: '[REDACTED]' },
+  { pattern: TELEGRAM_TOKEN_RE, replacement: '[REDACTED]', kind: 'токен бота' },
+  { pattern: GROQ_KEY_RE, replacement: '[REDACTED]', kind: 'ключ API' },
+  { pattern: OPENAI_PROJ_RE, replacement: '[REDACTED]', kind: 'ключ API' },
+  { pattern: OPENAI_RE, replacement: '[REDACTED]', kind: 'ключ API' },
+  { pattern: GITHUB_PAT_RE, replacement: '[REDACTED]', kind: 'токен GitHub' },
+  { pattern: RESEND_RE, replacement: '[REDACTED]', kind: 'ключ API' },
+  { pattern: SLACK_BOT_RE, replacement: '[REDACTED]', kind: 'токен Slack' },
   // 2. Firebase JSON fields — value replaced, key preserved.
   ...FIREBASE_REs,
   // 3. Auth header + query/fragment params + URL-borne secrets. These
   //    MUST stay ahead of the generic rule's URL exemption: they are what
   //    keeps a secret from riding inside an exempt URL.
-  { pattern: BEARER_RE, replacement: '$1[REDACTED]' },
-  { pattern: QUERY_TOKEN_RE, replacement: '$1[REDACTED]' },
-  { pattern: URL_USERINFO_RE, replacement: '$1[REDACTED]$2' },
-  { pattern: JWT_RE, replacement: '[REDACTED]' },
-  { pattern: DISCORD_WEBHOOK_RE, replacement: '$1[REDACTED]' },
-  { pattern: SLACK_WEBHOOK_RE, replacement: '$1[REDACTED]' },
+  { pattern: BEARER_RE, replacement: '$1[REDACTED]', kind: 'токен' },
+  { pattern: QUERY_TOKEN_RE, replacement: '$1[REDACTED]', kind: 'секретный параметр', keep: (m) => [m.slice(0, 1), ''] },
+  { pattern: URL_USERINFO_RE, replacement: '$1[REDACTED]$2', kind: 'пароль' },
+  { pattern: JWT_RE, replacement: '[REDACTED]', kind: 'токен' },
+  { pattern: DISCORD_WEBHOOK_RE, replacement: '$1[REDACTED]', kind: 'адрес вебхука' },
+  { pattern: SLACK_WEBHOOK_RE, replacement: '$1[REDACTED]', kind: 'адрес вебхука' },
   // 4. IPv4 — middle-octet mask.
-  { pattern: IPV4_RE, replacement: ipv4Replacer },
+  { pattern: IPV4_RE, replacement: ipv4Replacer, kind: 'IP-адрес' },
   // 5. Secret paths.
-  { pattern: SECRET_PATH_TILDE_RE, replacement: '$1secrets/***' },
-  { pattern: SECRET_PATH_ANCHORED_RE, replacement: '$1secrets/***' },
+  { pattern: SECRET_PATH_TILDE_RE, replacement: '$1secrets/***', kind: 'путь в папке секретов', keep: (_m, head) => [head, ''] },
+  { pattern: SECRET_PATH_ANCHORED_RE, replacement: '$1secrets/***', kind: 'путь в папке секретов', keep: (_m, head) => [head, ''] },
   // 6. Supabase host.
-  { pattern: SUPABASE_HOST_RE, replacement: supabaseReplacer },
+  { pattern: SUPABASE_HOST_RE, replacement: supabaseReplacer, kind: 'проект Supabase', keep: () => ['', '.supabase.co'] },
   // 7. Telegram partial-mask shape (renderer-style).
-  { pattern: TELEGRAM_TOKEN_PARTIAL_RE, replacement: '$1***:$2***' },
+  { pattern: TELEGRAM_TOKEN_PARTIAL_RE, replacement: '$1***:$2***', kind: 'токен бота' },
   // 8. Generic long-token rule — LAST, applied via the URL-aware wrapper
   //    in redactSecrets() (NOT listed here; see maskLongTokensOutsideUrls).
 ]
@@ -320,6 +332,98 @@ export function redactSecrets(
     )
   }
   return out
+}
+
+/** `40 знаков`, `1 знак`, `3 знака`. */
+function countedChars(n: number): string {
+  const tens = n % 100
+  const ones = n % 10
+  if (tens >= 11 && tens <= 14) return `${n} знаков`
+  if (ones === 1) return `${n} знак`
+  return ones >= 2 && ones <= 4 ? `${n} знака` : `${n} знаков`
+}
+
+export interface MaskedText {
+  text: string
+  /** Hidden parts as positions in the input. */
+  hidden: ReadonlyArray<{ readonly start: number; readonly end: number }>
+}
+
+/**
+ * Same rules as redactSecrets, but each hidden part says what it is and how
+ * long it is («[скрыто: 40 знаков]»), and its position in the input is
+ * returned, for a text a person has to approve. The result passes
+ * redactSecrets unchanged, so the redaction on the wire does not garble it.
+ *
+ * `identifier: true` skips the generic long-token rule: a tool or argument
+ * name is an identifier, however long. `text` must not contain NUL bytes.
+ */
+export function maskSecrets(
+  text: string,
+  extras?: ReadonlyArray<string>,
+  opts: { readonly identifier?: boolean } = {},
+): MaskedText {
+  // Every hidden (or, for a public Zoom link, protected) part is swapped for a
+  // NUL-delimited placeholder; a later rule may swallow an earlier one whole.
+  const parts: Array<{ raw: string; label: string | null }> = []
+  const placeholder = (raw: string, label: string | null): string => {
+    parts.push({ raw, label })
+    return `\u0000M${parts.length - 1}\u0000`
+  }
+  const PLACEHOLDER_RE = /\u0000M(\d+)\u0000/g
+  const expand = (s: string): string =>
+    s.replace(PLACEHOLDER_RE, (_whole, idx: string) => expand(parts[Number(idx)]!.raw))
+
+  let out = text.replace(ZOOM_JOIN_URL_RE, (m) => (isCleanZoomJoinUrl(m) ? placeholder(m, null) : m))
+  for (const secret of extras ?? []) {
+    if (!secret || secret.length < 4) continue
+    out = out.split(secret).join(placeholder(secret, 'секрет из настроек'))
+  }
+  for (const rule of RULES) {
+    out = out.replace(rule.pattern, (match: string, ...rest: unknown[]) => {
+      let ends: readonly [string, string]
+      if (rule.keep) {
+        ends = rule.keep(match, typeof rest[0] === 'string' ? rest[0] : '')
+      } else {
+        const groups = rest.filter((g): g is string => typeof g === 'string')
+        const { replacement } = rule
+        const replaced =
+          typeof replacement === 'string'
+            ? replacement.replace(/\$(\d)/g, (_r, n: string) => groups[Number(n) - 1] ?? '')
+            : replacement(match, ...groups)
+        if (replaced === match) return match
+        let head = 0
+        while (match[head] === replaced[head]) head++
+        let tail = 0
+        while (tail < match.length - head && match.at(-1 - tail) === replaced.at(-1 - tail)) tail++
+        ends = [match.slice(0, head), match.slice(match.length - tail)]
+      }
+      const [head, tail] = ends
+      return `${head}${placeholder(match.slice(head.length, match.length - tail.length), rule.kind)}${tail}`
+    })
+  }
+  if (opts.identifier !== true) out = maskLongTokensOutsideUrls(out, (match) => placeholder(match, ''))
+
+  const hidden: Array<{ start: number; end: number }> = []
+  let shown = ''
+  let at = 0 // position in `out`
+  let source = 0 // position in `text`
+  for (const m of out.matchAll(PLACEHOLDER_RE)) {
+    const plain = out.slice(at, m.index)
+    const part = parts[Number(m[1])]!
+    const raw = expand(part.raw)
+    shown += plain
+    source += plain.length
+    at = m.index + m[0].length
+    if (part.label === null) {
+      shown += raw
+    } else {
+      hidden.push({ start: source, end: source + raw.length })
+      shown += `[скрыто: ${part.label === '' ? '' : `${part.label}, `}${countedChars(raw.length)}]`
+    }
+    source += raw.length
+  }
+  return { text: shown + out.slice(at), hidden }
 }
 
 /**
