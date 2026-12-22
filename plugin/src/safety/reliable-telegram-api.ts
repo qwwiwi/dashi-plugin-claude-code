@@ -67,6 +67,7 @@ import { createHash } from 'node:crypto'
 import type { Logger } from '../log.js'
 import type {
   AnswerGuestQueryOpts,
+  BackgroundCallOpts,
   ChatAction,
   DownloadResult,
   EditOpts,
@@ -438,8 +439,9 @@ export function createReliableTelegramApi(
       chatId: string,
       messageId: number,
       rawMarkdown: string,
+      richEditOpts?: BackgroundCallOpts,
     ) {
-      return raw.editRichMessage(chatId, messageId, rawMarkdown)
+      return raw.editRichMessage(chatId, messageId, rawMarkdown, richEditOpts)
     },
 
     async sendRichMessage(
@@ -537,8 +539,8 @@ export function createReliableTelegramApi(
     async downloadFile(fileId, destDir): Promise<DownloadResult> {
       return raw.downloadFile(fileId, destDir)
     },
-    async deleteMessage(chatId, messageId): Promise<void> {
-      return raw.deleteMessage(chatId, messageId)
+    async deleteMessage(chatId, messageId, deleteOpts?: BackgroundCallOpts): Promise<void> {
+      return raw.deleteMessage(chatId, messageId, deleteOpts)
     },
     async answerGuestQuery(guestQueryId, text, guestOpts: AnswerGuestQueryOpts): Promise<void> {
       return raw.answerGuestQuery(guestQueryId, text, guestOpts)

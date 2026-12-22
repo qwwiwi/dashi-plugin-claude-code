@@ -31,6 +31,7 @@ import {
   resolveGuestModeAllowedUserIds,
   resolveGuestModeEnabled,
   resolveHudEnabled,
+  resolveLiveProgressConfig,
   resolveOwnerChatIds,
   type AppConfig,
   type StatePaths,
@@ -61,6 +62,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
+import { LiveProgress } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
 import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidgetService } from './status/status-widget.js'
@@ -96,13 +98,15 @@ import {
   createAskUserQuestionUi,
   type AskCallbackContext,
   type AskUserQuestionUi,
+  type OtherPromptControl,
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
-import { createPermissionGateUi } from './telegram/permission-gate-ui.js'
+import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
 import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
-import { BOT_COMMANDS } from './commands/oob.js'
+import { botCommands } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
+import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
 import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
 import { handleNewqCallback } from './telegram/newq-confirm-ui.js'
 import { registerOwnerScopedCommands } from './telegram/command-scope.js'
@@ -581,7 +585,29 @@ log.info('context hud configured', {
 // per-tool activity in real time. StatusManager owns the transient
 // bubble (cancelled by reply()); ProgressReporter owns a thread that
 // survives. Both fire in parallel from the webhook handler.
-const progressReporter = new ProgressReporter({ telegramApi, config, log })
+//
+// Live message (live-progress.ts): when it is on for a chat it takes the hook
+// events instead of the classic card. Off by default; private owner chat
+// only. A message the previous process left open is folded as interrupted.
+const liveProgress = new LiveProgress({
+  telegramApi,
+  config,
+  log,
+  policy: multichatPolicy ?? null,
+  stateFile: join(statePaths.root, 'live-progress.json'),
+  // The masking of ordinary replies: patterns plus the exact values of our secrets.
+  redact: (text) => redactSecrets(text, apiSecrets),
+})
+// With the feature off the plugin starts exactly as it did without it: no
+// recovery run (recoverOrphans also refuses on its own).
+if (resolveLiveProgressConfig(config).enabled) {
+  void liveProgress.recoverOrphans().catch((err: unknown) => {
+    log.warn('live progress orphan recovery failed (ignored)', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+  })
+}
+const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress })
 
 // TaskMirror (PR-A2, 2026-05-20) — third rolling Telegram message per chat
 // showing Claude's TodoWrite milestones. Independent of the two surfaces
@@ -632,11 +658,20 @@ if (config.tmux_mirror.enabled) {
       redact: (text) => redactSecrets(text, apiSecrets),
       policy: multichatPolicy ?? null,
     })
-    void tmuxMirror.start().catch((err: unknown) => {
-      log.warn('tmux mirror start failed', {
-        error: err instanceof Error ? err.message : String(err),
+    // The live message and the mirror never run together in one chat: with
+    // the live message on, the mirror is built (so `/live off` can start it)
+    // but stays stopped.
+    if (liveProgress.enabledFor(mirrorChatId)) {
+      log.info('tmux mirror not started: the live message is on for this chat', {
+        chat_id: mirrorChatId,
       })
-    })
+    } else {
+      void tmuxMirror.start().catch((err: unknown) => {
+        log.warn('tmux mirror start failed', {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+    }
     // Best-effort cleanup on process exit: delete the rolling message so
     // a stale «terminal mirror» card doesn't sit in the chat forever.
     const shutdownMirror = (): void => {
@@ -665,6 +700,8 @@ function resolveTaskReconcilerEnabled(): boolean {
 // list renders in that same pane) and captures a wider window (200 lines) so a
 // long list is always in view. Owner-DM-gated; each sink also gates internally.
 let taskRealityMirror: TaskRealityMirror | undefined
+// Set further down, once the pane and the card relays exist.
+let dialogWatch: DialogWatch | undefined
 if (resolveTaskReconcilerEnabled()) {
   const paneTarget = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
   const ownerSet = new Set(hudOwnerChatIds.map(String))
@@ -676,20 +713,18 @@ if (resolveTaskReconcilerEnabled()) {
     return Number.isInteger(n) && n > 0
   }
   // M4 mechanical liveness. Runs inside the reality-mirror loop (fed pane
-  // captures for the dead-man, evaluated each ~20s tick for heartbeat +
-  // open-question reminders). Reads the outbound clock + the autonomy registry
-  // (open questions ONLY, read-only — never lease TTLs); sends via the reliable
-  // api and edits the context pin via the HUD's heartbeat suffix.
+  // captures for the dead-man, evaluated each ~20s tick for the heartbeat).
+  // Reads the outbound clock; sends via the reliable api and edits the context
+  // pin via the HUD's heartbeat suffix.
   const heartbeatMonitor = new HeartbeatMonitor({
     log,
-    // skipOutboundStamp (fix-loop-1 #6): a heartbeat nudge / dead-man alert /
-    // question reminder is not a real report — it must not reset the very
-    // silence window it measures (the monitor rate-limits itself instead).
+    // skipOutboundStamp (fix-loop-1 #6): a heartbeat nudge / dead-man alert
+    // is not a real report — it must not reset the very silence window it
+    // measures (the monitor rate-limits itself instead).
     send: (chatId: string, text: string): Promise<void> =>
       telegramApi.sendMessage(chatId, text, { skipOutboundStamp: true }).then(() => undefined),
     pinHeartbeat: (chatId: string, suffix: string | null): Promise<void> =>
       contextHud.setHeartbeatSuffix(chatId, suffix),
-    autonomyPaths: { root: statePaths.root },
     lastOutboundAt: (chatId: string): number | undefined =>
       outboundTracker.lastOutboundAt(chatId),
     isOwnerChat: isReconcilerOwnerChat,
@@ -707,7 +742,16 @@ if (resolveTaskReconcilerEnabled()) {
     // late lifecycle stragglers can't roll the epoch back (review r3 #1).
     stateDir: statePaths.root,
     isOwnerChat: isReconcilerOwnerChat,
-    liveness: heartbeatMonitor,
+    // While the dialog watchdog has told the owner about a dialog that blocks
+    // the session, the frozen screen is explained: the pane is fed to the
+    // dead-man as idle, so «сессия молчит» does not come on top of it.
+    liveness: {
+      observePane: (chatId, paneText, nowMs, turnActive) =>
+        heartbeatMonitor.observePane(chatId, paneText, nowMs, deadManTurnActive(turnActive, dialogWatch)),
+      evaluate: (chatId, ctx) => heartbeatMonitor.evaluate(chatId, ctx),
+      onTurnEnd: (chatId) => heartbeatMonitor.onTurnEnd(chatId),
+      onChatGone: (chatId) => heartbeatMonitor.onChatGone(chatId),
+    },
   })
   log.info('task reality mirror configured', { pane_target: paneTarget })
   const shutdownReality = (): void => taskRealityMirror?.stop()
@@ -831,7 +875,7 @@ const callbackDeps = {
 // fires on a terminal settle — long after both are assigned — so capturing the
 // `let` is safe. This is the seam through which the UI learns about the relay's
 // internal timeout (no callback path runs there) and closes the open keyboard.
-let askUserQuestionUiRef: AskUserQuestionUi | undefined
+let askUserQuestionUiRef: (AskUserQuestionUi & OtherPromptControl) | undefined
 const askUserQuestionRelay = createAskUserQuestionRelay({
   log,
   defaultTimeoutMs: config.ask_user_question.timeout_ms,
@@ -839,8 +883,10 @@ const askUserQuestionRelay = createAskUserQuestionRelay({
     // Fire-and-forget: handleSettle is best-effort and never throws.
     void askUserQuestionUiRef?.handleSettle(event)
   },
+  // An answer over HTTP moves to the next question without touching the UI.
+  onAdvance: () => askUserQuestionUiRef?.releaseStalePrompts(),
 })
-const askUserQuestionUi: AskUserQuestionUi = createAskUserQuestionUi({
+const askUserQuestionUi = createAskUserQuestionUi({
   config,
   log,
   telegramApi,
@@ -850,6 +896,8 @@ const askUserQuestionUi: AskUserQuestionUi = createAskUserQuestionUi({
   // a timed-out question is auto-registered. StatePaths is structurally an
   // AutonomyPaths (both expose `root`).
   autonomyPaths: statePaths,
+  // Ids of open «Другое» prompts, deleted at the next start after a crash.
+  promptStatePaths: statePaths,
 })
 askUserQuestionUiRef = askUserQuestionUi
 // Permission gate (2026-06-09): interactive Allow/Deny confirm relay for the
@@ -866,6 +914,7 @@ const permissionGateUi = createPermissionGateUi({
   log,
   telegramApi,
   relay: permissionGateRelay,
+  secrets: apiSecrets,
 })
 // Adapt grammY's Context to our structural CallbackQueryLike. grammY's
 // answerCallbackQuery returns Promise<true>; the structural type expects
@@ -884,18 +933,7 @@ bot.on('callback_query:data', async ctx => {
   // its prefix never collides with `ask:` or the headless `perm:*` flow.
   if (data.startsWith('pgate:')) {
     try {
-      const pgateMessageId = ctx.callbackQuery.message?.message_id
-      await permissionGateUi.handlePgateCallback({
-        callbackQuery: {
-          data,
-          ...(pgateMessageId !== undefined ? { messageId: pgateMessageId } : {}),
-        },
-        from: { id: ctx.from.id },
-        answerCallbackQuery: async arg => {
-          if (arg) await ctx.answerCallbackQuery(arg)
-          else await ctx.answerCallbackQuery()
-        },
-      })
+      await permissionGateUi.handlePgateCallback(pgateContextOf(ctx))
     } catch (err) {
       log.error('pgate callback_query handler threw', {
         error: err instanceof Error ? err.message : String(err),
@@ -1089,6 +1127,19 @@ bot.on('callback_query:data', async ctx => {
     }
     return
   }
+  // Dialog cards (dlg:*): a press on a menu from the session's screen. All
+  // checks (owner, private chat, the same dialog still open) are in the relay.
+  if (data.startsWith('dlg:')) {
+    try {
+      const handled = (await dialogWatch?.relay?.handleCallback(dlgContextOf(ctx))) ?? false
+      if (!handled) await ctx.answerCallbackQuery({ text: 'Уже неактуально' })
+    } catch (err) {
+      log.error('dlg callback_query handler threw', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    return
+  }
   if (data.startsWith('ask:')) {
     const askCtx: AskCallbackContext = {
       callbackQuery: { data },
@@ -1255,6 +1306,7 @@ if (
           telegramApi.sendPhoto(chatId, filePath, opts),
       },
       logger: log,
+      redact: (text) => redactSecrets(text, apiSecrets),
     })
     // start() rehydrates sessions.json, prunes dead tmux sessions, and
     // arms the per-chat outbox pollers. Failures are surfaced but do
@@ -1310,6 +1362,26 @@ if (tmuxKeysTarget === undefined) {
   })
 }
 
+// Dialogs on the session's screen (default OFF, config `dialogs`): the
+// watchdog reads the pane and tells the owner when the session waits on a
+// dialog no card covers; known menus arrive as option buttons (`dlg:*`). A
+// pending card of the ask hook or of the permission gate IS the question, so
+// the watchdog stays silent while one waits.
+dialogWatch = createDialogWatch({
+  config,
+  log,
+  telegramApi,
+  ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
+  secrets: apiSecrets,
+  pendingCards: () => permissionGateRelay.pendingCount() > 0 || askUserQuestionRelay.pendingCount() > 0,
+})
+if (dialogWatch !== undefined) {
+  const watch = dialogWatch
+  watch.start()
+  process.once('SIGINT', () => watch.stop())
+  process.once('SIGTERM', () => watch.stop())
+}
+
 // Model-free status card (default OFF): the plugin runs the configured command
 // itself and keeps one private-chat widget up to date. Nothing from it is ever
 // injected into the model session. The /card command talks to the same service.
@@ -1361,6 +1433,8 @@ const handlerDeps: HandlerDeps = {
   watcher: inboundWatcher,
   // Optional /mirror control surface — undefined when tmux_mirror.enabled=false.
   ...(tmuxMirror !== null ? { tmuxMirror } : {}),
+  // Live message: owner-message signal and the /live switch.
+  liveProgress,
   ...(statusWidget !== undefined ? { statusWidget } : {}),
   // Status pin (2026-07-04): re-anchor the pinned card on every inbound owner
   // message, sequenced before the tmux-mirror bump inside handlers.ts.
@@ -1495,8 +1569,10 @@ function shutdown(): void {
   setTimeout(() => process.exit(0), 2000)
   const stopPoller = poller ? poller.stop() : Promise.resolve()
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
+  // Pending questions die with the process; take their reply prompts along.
+  const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget],
+    steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
     stopBot: () => bot.stop(),
     exit: () => process.exit(0),
   })
@@ -1546,6 +1622,9 @@ try {
   throw err
 }
 
+// Prompts an earlier run could not delete. Never rejects.
+void askUserQuestionUi.releaseEarlierPrompts()
+
 // ─────────────────────────────────────────────────────────────────────
 // Optional inbound webhook (/hooks/agent). Disabled by default. When
 // enabled it lets other agents push notifications into this MCP channel
@@ -1562,8 +1641,16 @@ try {
     sessionInfo: sessionInfoStore,
     contextHud,
     progressReporter,
+    liveHooks: liveProgress,
     taskMirror,
     ...(taskRealityMirror !== undefined ? { taskRealityMirror } : {}),
+    ...(dialogWatch !== undefined
+      ? {
+          onHookEvent: (chatId: string) => {
+            if (chatId === dialogWatch?.chatId) dialogWatch.watchdog.noteHookEvent()
+          },
+        }
+      : {}),
     watcher: inboundWatcher,
     ...(memoryWriter !== undefined ? { memoryWriter } : {}),
     // PRX-1 TASK-3 (2026-05-27): AskUserQuestion HTTP relay routes.
@@ -1579,12 +1666,12 @@ try {
     reactToMessage: (chatId, messageId, emoji) =>
       telegramApi.setMessageReaction(chatId, messageId, emoji),
     // 2026-06-03 (feature/dm-fallback-reply-hook): DM fallback-reply route
-    // capability. Fire-and-forget plain-text send through the same
-    // safe-wrapped, rate-limited telegramApi so the fallback shares the
-    // per-chat rate budget. Drops the returned message_id (the route only
-    // needs Promise<void>).
-    sendMessage: (chatId, text) =>
-      telegramApi.sendMessage(chatId, text, {}).then(() => undefined),
+    // capability. Sends through the same safe-wrapped, rate-limited
+    // telegramApi so the fallback shares the per-chat rate budget. Drops the
+    // returned message_id (the route only needs Promise<void>).
+    sendMessage: (chatId, text, opts) =>
+      telegramApi.sendMessage(chatId, text, opts ?? {}).then(() => undefined),
+    redact: (text) => redactSecrets(text, apiSecrets),
     // Permission gate (2026-06-09): interactive confirm relay + Allow/Deny UI.
     // The route gates on config.permission_gate.enabled internally.
     permissionRelay: permissionGateRelay,
@@ -1621,7 +1708,7 @@ poller = new TelegramPoller({
 // then register per owner chat. Best-effort: any failure here (no internet,
 // token revoked) must not block the poller from starting.
 void (async () => {
-  const cmds = BOT_COMMANDS.map((c) => ({ command: c.command, description: c.description }))
+  const cmds = botCommands(config).map((c) => ({ command: c.command, description: c.description }))
   // FIX-8: the owner command menu is DM-only. Owner chats come from
   // resolveOwnerChatIds (owner_chat_ids / allowed_user_ids = positive DM ids),
   // NEVER allowed_chat_ids — pinning the menu scope in a group would expose it
@@ -1704,6 +1791,10 @@ void (async () => {
       error: err instanceof Error ? err.message : String(err),
     })
   }
+
+  // Redraw the card pinned by the previous process (silent edit, never a new
+  // message). Not awaited: the poller must not wait on Telegram for it.
+  void contextHud.refreshPersistedPins()
 
   // Poller starts ONLY after recovery has resolved. The await chain
   // above is what closes the race in M1.

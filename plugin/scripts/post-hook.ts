@@ -19,6 +19,7 @@
 //   TELEGRAM_WEBHOOK_TOKEN   bearer token configured on the plugin
 //   TELEGRAM_HOOK_CHAT_ID    target Telegram chat id (string or numeric)
 //   TELEGRAM_HOOK_AGENT_ID   optional agent id (defaults to no agentId)
+//   TELEGRAM_HOOK_SOURCE     optional; `live` marks a live-message feeder
 //   TELEGRAM_HOOK_TIMEOUT_MS optional positive HTTP deadline (default 3000 ms)
 
 export interface HookRequest {
@@ -61,10 +62,17 @@ export function buildHookRequest(input: BuildHookRequestInput): BuildHookRequest
     return { kind: 'error', reason: 'hook payload missing hook_event_name' }
   }
 
+  // `hook_source` belongs to the feeder, never to the payload: a live-message
+  // feeder sets TELEGRAM_HOOK_SOURCE=live in its own command line and the
+  // plugin then keeps the event away from every other consumer. Whatever the
+  // payload carried under that name is dropped.
+  const { hook_source: _ignored, ...hook } = input.hook
+  const source = input.env.TELEGRAM_HOOK_SOURCE
   const merged: Record<string, unknown> = {
     chatId,
     ...(agentId ? { agentId } : {}),
-    ...input.hook,
+    ...hook,
+    ...(source ? { hook_source: source } : {}),
   }
 
   return {

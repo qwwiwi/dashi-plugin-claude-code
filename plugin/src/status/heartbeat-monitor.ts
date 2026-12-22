@@ -1,5 +1,5 @@
 // HeartbeatMonitor — mechanical liveness for the owner channel (M4, 2026-07-10
-// communication audit). Three failure modes the audit surfaced become
+// communication audit). Two failure modes the audit surfaced become
 // automatic, so the owner stops having to ask «Статус?»:
 //
 //   1. HEARTBEAT — during an active turn, when the owner has heard nothing for
@@ -14,37 +14,26 @@
 //   2. DEAD-MAN — during an active turn, when the tmux pane hash has not
 //      changed for >10 min and no Stop arrived, send ONE alert (possible
 //      OOM/hang — or an unanswered confirmation card; the text says both).
-//   3. OPEN-QUESTION REMINDER — when a question to the owner crosses 2h unanswered
-//      send ONE reminder naming the default; a sticky (security) question is
-//      instead re-reminded at most every 6h. This only REMINDS — bypassing an
-//      open question is the agent's own protocol action, never taken here.
 //
 // Architectural invariants (binding, from the M4 brief):
-//   • This path NEVER reads or touches lease TTLs / scope — it only reads open
-//     QUESTIONS, read-only via loadAutonomyState (no writer lock taken).
+//   • This path has NO access to the autonomy registry: unanswered questions
+//     are never reported to the owner; the agent sees them in its own turn
+//     (scripts/channel-reminder.ts) and settles them itself.
 //   • Best-effort + isolated: every public method swallows its own errors and
 //     every send/pin callback is fire-and-forget with `.catch`, so a failure
 //     here can NEVER break normal reply delivery.
 //   • The pane hash + capture are supplied by the caller (TaskRealityMirror,
 //     the single pane-capture owner) — this module adds NO second capture path.
-//   • Heartbeat/reminder sends go out with `skipOutboundStamp` (wired in
+//   • Heartbeat/dead-man sends go out with `skipOutboundStamp` (wired in
 //     server.ts) so a nudge never counts as «the owner heard a real report».
 //
 // State is in-memory only; persistence is deliberately omitted. Restart
-// semantics (fix-loop-1 #8): on the FIRST evaluation of a chat, reminder
-// bookkeeping is SEEDED to «now» for every already-open question — a restart
-// therefore never fires a burst of immediate 2h/6h reminders; each pre-restart
-// question re-arms a FRESH full window and reminds only on its next threshold
-// crossing (a question that already reminded before the restart may remind at
-// most once more, one full window later). The heartbeat silence window resets
-// the same way (seeded from the first active evaluate) — a delayed nudge, never
-// a spurious immediate one.
+// semantics: the heartbeat silence window is seeded from the first active
+// evaluate — a delayed nudge, never a spurious immediate one.
 
 import { createHash } from 'node:crypto'
 
 import type { Logger } from '../log.js'
-import type { AutonomyPaths } from '../autonomy/store.js'
-import { loadAutonomyState, openQuestions, questionAgeMs } from '../autonomy/store.js'
 import { formatUtcHm } from './task-freshness.js'
 
 // The narrow surface TaskRealityMirror drives. Kept as an interface so the
@@ -52,7 +41,7 @@ import { formatUtcHm } from './task-freshness.js'
 export interface LivenessMonitor {
   /** Feed one pane capture (raw text) taken during an active/idle session. */
   observePane(chatId: string, paneText: string, nowMs: number, turnActive: boolean): void
-  /** Per-tick evaluation of the heartbeat + open-question reminders. */
+  /** Per-tick evaluation of the heartbeat. */
   evaluate(
     chatId: string,
     ctx: { turnActive: boolean; inProgressTask: string | null; nowMs: number },
@@ -70,8 +59,6 @@ const DEFAULTS = {
   messageAfterMs: 60 * 60 * 1000,
   messageMinIntervalMs: 60 * 60 * 1000,
   deadmanMs: 10 * 60 * 1000,
-  questionReminderMs: 2 * 60 * 60 * 1000,
-  stickyReminderMs: 6 * 60 * 60 * 1000,
 } as const
 
 const TASK_LABEL_MAX = 80
@@ -82,8 +69,6 @@ export interface HeartbeatMonitorOptions {
   send: (chatId: string, text: string) => Promise<void>
   /** Set/clear the no-ping pin suffix — server wires ContextHud.setHeartbeatSuffix. */
   pinHeartbeat?: (chatId: string, suffix: string | null) => void | Promise<void>
-  /** Read-only autonomy state root (for open questions). */
-  autonomyPaths: AutonomyPaths
   /** How long since the owner last heard from us (OutboundActivityTracker). */
   lastOutboundAt: (chatId: string) => number | undefined
   /** Owner-chat gate. Defaults to always-true (the mirror already gates). */
@@ -94,15 +79,6 @@ export interface HeartbeatMonitorOptions {
   messageAfterMs?: number
   messageMinIntervalMs?: number
   deadmanMs?: number
-  questionReminderMs?: number
-  stickyReminderMs?: number
-}
-
-// Per-question reminder bookkeeping: `at` = the window anchor (seed time or
-// last reminder time), `fired` = the one-shot 2h reminder already went out.
-interface ReminderEntry {
-  at: number
-  fired: boolean
 }
 
 interface ChatHb {
@@ -119,11 +95,6 @@ interface ChatHb {
   // #4): set on the first evaluate of an active turn, so the 25/60-min
   // thresholds still fire after a restart / before the first real report.
   silenceBaselineMs?: number
-  // ── question reminders ── key `${questionId}:2h` | `${questionId}:sticky`
-  questionReminders: Map<string, ReminderEntry>
-  // First remindQuestions run for this chat seeds entries for every
-  // already-open question (fix-loop-1 #8) — restart burst protection.
-  remindersSeeded: boolean
 }
 
 function truncate(s: string, maxCps: number): string {
@@ -141,7 +112,6 @@ export class HeartbeatMonitor implements LivenessMonitor {
   private readonly log: Logger
   private readonly send: (chatId: string, text: string) => Promise<void>
   private readonly pinHeartbeat?: (chatId: string, suffix: string | null) => void | Promise<void>
-  private readonly autonomyPaths: AutonomyPaths
   private readonly lastOutboundAt: (chatId: string) => number | undefined
   private readonly isOwnerChat: (chatId: string) => boolean
   private readonly now: () => number
@@ -149,15 +119,12 @@ export class HeartbeatMonitor implements LivenessMonitor {
   private readonly messageAfterMs: number
   private readonly messageMinIntervalMs: number
   private readonly deadmanMs: number
-  private readonly questionReminderMs: number
-  private readonly stickyReminderMs: number
   private readonly recs = new Map<string, ChatHb>()
 
   constructor(opts: HeartbeatMonitorOptions) {
     this.log = opts.log
     this.send = opts.send
     if (opts.pinHeartbeat !== undefined) this.pinHeartbeat = opts.pinHeartbeat
-    this.autonomyPaths = opts.autonomyPaths
     this.lastOutboundAt = opts.lastOutboundAt
     this.isOwnerChat = opts.isOwnerChat ?? ((): boolean => true)
     this.now = opts.now ?? ((): number => Date.now())
@@ -165,8 +132,6 @@ export class HeartbeatMonitor implements LivenessMonitor {
     this.messageAfterMs = opts.messageAfterMs ?? DEFAULTS.messageAfterMs
     this.messageMinIntervalMs = opts.messageMinIntervalMs ?? DEFAULTS.messageMinIntervalMs
     this.deadmanMs = opts.deadmanMs ?? DEFAULTS.deadmanMs
-    this.questionReminderMs = opts.questionReminderMs ?? DEFAULTS.questionReminderMs
-    this.stickyReminderMs = opts.stickyReminderMs ?? DEFAULTS.stickyReminderMs
   }
 
   // `nowMs` is the CALLER's clock reading (fix-loop-1 #9) — every entry point
@@ -180,8 +145,6 @@ export class HeartbeatMonitor implements LivenessMonitor {
         deadmanAlerted: false,
         pinSuffixActive: false,
         lastHeartbeatMsgAtMs: Number.NEGATIVE_INFINITY,
-        questionReminders: new Map(),
-        remindersSeeded: false,
       }
       this.recs.set(chatId, r)
     }
@@ -234,9 +197,6 @@ export class HeartbeatMonitor implements LivenessMonitor {
       } else {
         this.clearPin(chatId, rec)
       }
-      // Reminders are independent of turnActive — an unanswered question must
-      // be chased even between turns.
-      this.remindQuestions(chatId, rec, ctx.nowMs)
     } catch (err) {
       this.warn('evaluate', chatId, err)
     }
@@ -306,70 +266,6 @@ export class HeartbeatMonitor implements LivenessMonitor {
     // Silence back under 25 min (owner replied / heartbeat fired) — drop any
     // stale pin suffix.
     this.clearPin(chatId, rec)
-  }
-
-  private remindQuestions(chatId: string, rec: ChatHb, nowMs: number): void {
-    let state
-    try {
-      // READ-ONLY — no writer lock (the heartbeat path must never mutate the
-      // registry). Best-effort: a broken registry degrades to no reminders.
-      state = loadAutonomyState(this.autonomyPaths, chatId, this.log)
-    } catch (err) {
-      this.warn('remindQuestions.load', chatId, err)
-      return
-    }
-    const questions = openQuestions(state)
-    // Restart-burst protection (fix-loop-1 #8): the FIRST reminder pass for a
-    // chat only SEEDS bookkeeping for every already-open question — each
-    // re-arms a fresh full window anchored at «now» and reminds on its NEXT
-    // threshold crossing, never immediately. Questions opened after this pass
-    // get no entry and fire on their normal age-based threshold.
-    if (!rec.remindersSeeded) {
-      rec.remindersSeeded = true
-      for (const q of questions) {
-        const key = q.sticky === true ? `${q.id}:sticky` : `${q.id}:2h`
-        rec.questionReminders.set(key, { at: nowMs, fired: false })
-      }
-    }
-    const liveKeys = new Set<string>()
-    for (const q of questions) {
-      const age = questionAgeMs(q, nowMs)
-      if (q.sticky === true) {
-        const key = `${q.id}:sticky`
-        liveKeys.add(key)
-        const entry = rec.questionReminders.get(key)
-        // Cadence anchor: the seed / last reminder when present, else the
-        // question's own age. At most one reminder per stickyReminderMs.
-        const due =
-          entry !== undefined
-            ? nowMs - entry.at >= this.stickyReminderMs
-            : age >= this.stickyReminderMs
-        if (!due) continue
-        rec.questionReminders.set(key, { at: nowMs, fired: true })
-        this.fireSend(chatId, `Security-вопрос всё ещё без ответа: "${q.summary}"`)
-      } else {
-        const key = `${q.id}:2h`
-        liveKeys.add(key)
-        const entry = rec.questionReminders.get(key)
-        if (entry?.fired === true) continue // ONE 2h reminder per question
-        const due =
-          entry !== undefined
-            ? nowMs - entry.at >= this.questionReminderMs // seeded: fresh window
-            : age >= this.questionReminderMs
-        if (!due) continue
-        rec.questionReminders.set(key, { at: nowMs, fired: true })
-        const tail =
-          q.defaultAction !== undefined
-            ? `Беру дефолт: ${q.defaultAction}. Скажи стоп, если против.`
-            : 'Жду или беру безопасный дефолт по ситуации.'
-        this.fireSend(chatId, `Вопрос без ответа 2ч: "${q.summary}". ${tail}`)
-      }
-    }
-    // Forget reminder bookkeeping for questions that are no longer open, so the
-    // map cannot grow without bound across a long-lived session.
-    for (const key of [...rec.questionReminders.keys()]) {
-      if (!liveKeys.has(key)) rec.questionReminders.delete(key)
-    }
   }
 
   private clearPin(chatId: string, rec: ChatHb): void {

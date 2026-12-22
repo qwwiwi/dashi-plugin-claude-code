@@ -459,11 +459,23 @@ describe('status chat_data shape (compact, short keys)', () => {
 // html of the form <div>NOISE</div> whose zlib level-9 size is exactly `target`.
 // noise() is a deterministic prefix-stable stream, so the size grows with n.
 function htmlWithZlib(target: number): string {
-  for (let n = 1; n < 12000; n++) {
+  const sized = (n: number): { html: string; z: number } => {
     const html = `<div>${noise(n)}</div>`
-    const z = zlibBytes(html)
-    if (z === target) return html
-    if (z > target) break
+    return { html, z: zlibBytes(html) }
+  }
+  // The size grows with n almost steadily, so bisection lands next to the
+  // first n that reaches the target; the exact size is then looked for around
+  // that point instead of from n = 1.
+  let lo = 1
+  let hi = 12000
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (sized(mid).z < target) lo = mid + 1
+    else hi = mid
+  }
+  for (let n = Math.max(1, lo - 64); n < Math.min(12000, lo + 64); n++) {
+    const s = sized(n)
+    if (s.z === target) return s.html
   }
   throw new Error(`no noise html with zlib size ${target}`)
 }

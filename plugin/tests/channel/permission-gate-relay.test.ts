@@ -91,6 +91,27 @@ describe('permission-gate relay', () => {
     expect((await b.result).status).toBe('deny')
   })
 
+  test('B02: the same toolUseId with other input is refused, live and after a verdict', async () => {
+    const r = makeRelay()
+    const a = r.submit({ ...base, chatId: '164795011', fullText: 'echo one', cwd: '/a' })
+    const other = [
+      { fullText: 'echo two', cwd: '/a' },
+      { fullText: 'echo one', cwd: '/b' },
+      { fullText: 'echo one', cwd: '/a', flags: [{ name: 'dangerouslyDisableSandbox', value: 'true' }] },
+      { fullText: 'echo one', cwd: '/a', sessionId: 's-2' },
+    ]
+    for (const o of other) {
+      const b = r.submit({ ...base, chatId: '164795011', ...o })
+      expect(b.requestId).toBeUndefined()
+      expect((await b.result).status).toBe('deny')
+    }
+    expect(r.answer(a.requestId!, 'allow')).toBe('allow')
+    expect((await a.result).status).toBe('allow')
+    for (const o of other) {
+      expect((await r.submit({ ...base, chatId: '164795011', ...o }).result).status).toBe('deny')
+    }
+  })
+
   test('answer on an unknown id is idempotent (no throw)', () => {
     const r = makeRelay()
     expect(r.answer('abcde', 'allow')).toBe('idempotent')

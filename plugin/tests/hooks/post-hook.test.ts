@@ -37,6 +37,30 @@ describe('buildHookRequest', () => {
     expect(result.body).toContain('"hook_event_name":"Stop"')
   })
 
+  test('a live-message feeder marks the payload; an ordinary feeder does not', () => {
+    const env = {
+      TELEGRAM_HOOK_CHAT_ID: '164795011',
+      TELEGRAM_WEBHOOK_URL: 'http://127.0.0.1:8089/hooks/agent',
+      TELEGRAM_WEBHOOK_TOKEN: TOKEN,
+    }
+    const plain = buildHookRequest({ env, hook: baseHook() })
+    if ('kind' in plain) throw new Error('unreachable')
+    expect(JSON.parse(plain.body)).not.toHaveProperty('hook_source')
+
+    // The mark comes from the feeder's own env and wins over the payload.
+    const live = buildHookRequest({
+      env: { ...env, TELEGRAM_HOOK_SOURCE: 'live' },
+      hook: { ...baseHook(), hook_source: 'spoofed' },
+    })
+    if ('kind' in live) throw new Error('unreachable')
+    expect(JSON.parse(live.body)).toMatchObject({ hook_source: 'live', hook_event_name: 'Stop' })
+
+    // A payload cannot mark itself.
+    const spoofed = buildHookRequest({ env, hook: { ...baseHook(), hook_source: 'live' } })
+    if ('kind' in spoofed) throw new Error('unreachable')
+    expect(JSON.parse(spoofed.body)).not.toHaveProperty('hook_source')
+  })
+
   test('attaches optional agentId when provided', () => {
     const result = buildHookRequest({
       env: {

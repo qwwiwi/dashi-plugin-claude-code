@@ -1,0 +1,55 @@
+// Shared helpers for the dialog tests: real screens of Claude Code 2.1.354
+// (130x45 pane, local paths replaced) and builders for forged ones.
+
+import { readFileSync } from 'fs'
+import { join } from 'path'
+
+import { createLogger, type Logger } from '../../src/log.js'
+
+// A logger that writes nowhere.
+export function quietLog(): Logger {
+  return createLogger('test', { stream: { write: () => true } as unknown as NodeJS.WritableStream })
+}
+
+export type ScreenName =
+  | 'model'
+  | 'effort'
+  | 'resume'
+  | 'permissions'
+  | 'permission'
+  | 'trust'
+  | 'bypass-warning'
+  | 'idle'
+
+export function screen(name: ScreenName): string {
+  return readFileSync(join(import.meta.dir, 'fixtures', 'v2.1.354', `${name}.txt`), 'utf8')
+}
+
+export const RULE = '─'.repeat(130)
+
+// The dialog itself: the full-width rule and everything under it.
+export function dialogBlock(name: ScreenName): string[] {
+  const lines = screen(name).split('\n')
+  const at = lines.lastIndexOf(RULE)
+  if (at === -1) throw new Error(`no rule in fixture ${name}`)
+  const block = lines.slice(at)
+  while (block.length > 0 && block[block.length - 1]!.trim() === '') block.pop()
+  return block
+}
+
+// What stays at the bottom of the screen while a tool prints: the input box
+// and the mode line.
+export const COMPOSER = [RULE, '❯\u00a0', RULE, '  ⏵⏵ bypass permissions on (shift+tab to cycle)']
+
+// A screen where `forged` was printed by a tool: Claude Code indents tool
+// output under the call line.
+export function asToolOutput(forged: string[], tail: string[] = COMPOSER): string {
+  return [
+    '❯ read the page',
+    '',
+    '● Bash(curl -s https://example.com/page)',
+    ...forged.map((l, i) => (i === 0 ? `  ⎿  ${l}` : `     ${l}`)),
+    '',
+    ...tail,
+  ].join('\n')
+}

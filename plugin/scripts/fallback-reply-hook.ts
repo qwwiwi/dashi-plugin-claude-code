@@ -76,6 +76,7 @@ import {
 // before the client saw the error) and KEEPS the old suppression to avoid a
 // duplicate delivery. Imported from the guard so the two stay in lockstep.
 import { ASK_GUARD_BLOCK_MARKER } from '../src/safety/ask-guard.js'
+import { TRUNCATION_MARKER, headForTruncation } from '../src/format/guest-layout.js'
 
 // Re-export the borrowed helpers under this module too, so tests importing
 // from this hook get a single surface. (parseEnvFile is used transitively by
@@ -106,13 +107,45 @@ const STATE_CAP_BYTES = 256 * 1024
 // with a short marker so a long answer always delivers SOMETHING. Marker stays
 // within the 4096 budget: body ≤ 4096 − marker length.
 const TELEGRAM_TEXT_MAX = 4096
-const TRUNCATION_MARKER = '\n…[обрезано]'
 
 /** Truncate a final text to Telegram's 4096-char cap, appending a marker. */
 export function truncateForTelegram(text: string): string {
   if (text.length <= TELEGRAM_TEXT_MAX) return text
-  const room = TELEGRAM_TEXT_MAX - TRUNCATION_MARKER.length
-  return text.slice(0, room) + TRUNCATION_MARKER
+  return headForTruncation(text, TELEGRAM_TEXT_MAX) + TRUNCATION_MARKER
+}
+
+// How much of the cut-off part travels with the request.
+const CUT_TAIL_MAX = 2048
+
+export interface FallbackBody {
+  readonly text: string
+  /** The start of what was cut off, for the server's masking. */
+  readonly cut_tail?: string
+  /** The cut-off part was longer than `cut_tail`. */
+  readonly cut_more?: boolean
+  /** Names the turn, so a repeat of the same answer can be told from a new one. */
+  readonly turn?: string
+}
+
+/**
+ * What the hook posts for a final text. Only the hook's own tokens are hidden
+ * here, by exact value. The patterns and the configured secrets are the
+ * server's: a pattern pass here would turn a configured value into
+ * `abcd***wxyz`, which the server can no longer match and hide whole.
+ */
+export function fallbackBody(text: string, ownTokens: ReadonlyArray<string>): FallbackBody {
+  let out = text
+  for (const token of ownTokens) {
+    if (token.length >= 4) out = out.split(token).join('[REDACTED]')
+  }
+  if (out.length <= TELEGRAM_TEXT_MAX) return { text: out }
+  const head = headForTruncation(out, TELEGRAM_TEXT_MAX)
+  const rest = out.slice(head.length)
+  return {
+    text: head + TRUNCATION_MARKER,
+    cut_tail: rest.slice(0, CUT_TAIL_MAX),
+    cut_more: rest.length > CUT_TAIL_MAX,
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -609,7 +642,7 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  * unparseable body, or any non-200 → return false (dedup NOT written → a repeat
  * Stop fire retries the send).
  */
-async function postFallback(config: FallbackConfig, chatId: string, text: string): Promise<boolean> {
+async function postFallback(config: FallbackConfig, chatId: string, payload: FallbackBody): Promise<boolean> {
   try {
     const response = await fetch(config.url, {
       method: 'POST',
@@ -617,7 +650,7 @@ async function postFallback(config: FallbackConfig, chatId: string, text: string
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.token}`,
       },
-      body: JSON.stringify({ chat_id: chatId, text }),
+      body: JSON.stringify({ chat_id: chatId, ...payload }),
       // Bound the wait: the route awaits a rate-limited sendMessage whose 429
       // backoff can otherwise hold the connection open, and a Stop hook must
       // not linger and delay session teardown.
@@ -737,9 +770,10 @@ async function main(): Promise<void> {
   }
 
   // FIX 5: truncate-with-marker so a >4096-char answer delivers SOMETHING
-  // rather than 400-dropping at the route's schema cap.
-  const outText = truncateForTelegram(text)
-  const ok = await postFallback(config as FallbackConfig, chatId, outText)
+  // rather than 400-dropping at the route's schema cap. The server masks the
+  // text (it knows the configured secrets); see fallbackBody.
+  const body = fallbackBody(text, [env.TELEGRAM_BOT_TOKEN ?? '', env.TELEGRAM_WEBHOOK_TOKEN ?? ''])
+  const ok = await postFallback(config as FallbackConfig, chatId, { ...body, turn: token })
   if (ok && statePath) persistDedupState(statePath, next)
 }
 

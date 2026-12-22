@@ -8,6 +8,7 @@ import {
   redactToken,
   resolveAskGuardMode,
   resolveAskUserQuestionAllowedUserIds,
+  resolveLiveProgressConfig,
   RuntimeEnvSchema,
 } from '../src/config.js'
 
@@ -484,6 +485,44 @@ describe('loadConfig', () => {
     })
     const paths = getStatePaths(cfg, parsedEnv)
     expect(paths.logs.ask_user_question).toBe(join(stateDir, 'logs', 'ask-user-question.jsonl'))
+  })
+})
+
+describe('live_progress config', () => {
+  test('absent block: off, with the documented defaults', () => {
+    const cfg = loadConfig(env())
+    expect(cfg.live_progress).toBeUndefined()
+    expect(resolveLiveProgressConfig(cfg)).toEqual({
+      enabled: false,
+      min_edit_interval_ms: 6000,
+      max_edits_per_min: 6,
+      max_edits_per_hour: 90,
+      fold_min_steps: 3,
+      fold_min_sec: 30,
+    })
+  })
+
+  test('the kill switch does not make up a block that config.json does not have', () => {
+    expect(loadConfig(env({ TELEGRAM_LIVE_PROGRESS: '0' })).live_progress).toBeUndefined()
+  })
+
+  test('config.json switches it on and keeps the other defaults', () => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true, fold_min_steps: 5 } }))
+    const live = resolveLiveProgressConfig(loadConfig(env()))
+    expect(live.enabled).toBe(true)
+    expect(live.fold_min_steps).toBe(5)
+    expect(live.min_edit_interval_ms).toBe(6000)
+  })
+
+  test('TELEGRAM_LIVE_PROGRESS=0 is a kill switch; a truthy value never switches it on', () => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true, fold_min_sec: 45 } }))
+    const killed = resolveLiveProgressConfig(loadConfig(env({ TELEGRAM_LIVE_PROGRESS: '0' })))
+    expect(killed.enabled).toBe(false)
+    expect(killed.fold_min_sec).toBe(45)
+    expect(resolveLiveProgressConfig(loadConfig(env({ TELEGRAM_LIVE_PROGRESS: '1' }))).enabled).toBe(true)
+
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({}))
+    expect(resolveLiveProgressConfig(loadConfig(env({ TELEGRAM_LIVE_PROGRESS: '1' }))).enabled).toBe(false)
   })
 })
 

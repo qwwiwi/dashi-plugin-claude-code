@@ -243,6 +243,27 @@ describe('createSafeTelegramApi — pass-through methods', () => {
     expect(opts.reply_markup.inline_keyboard[0]![0]!.text).toBe('Открыть')
   })
 
+  test('sendMessage: the colour of a button survives the redaction of its keyboard', async () => {
+    const { api, calls } = makeStubApi()
+    const { log } = makeLog()
+    const safe = createSafeTelegramApi(api, log, ['MY_EXTRA_SECRET'])
+    await safe.sendMessage('1', 'текст', {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: 'Разрешить', callback_data: 'pgate:allow:abcde', style: 'success' },
+            { text: 'Отклонить MY_EXTRA_SECRET', callback_data: 'pgate:deny:abcde', style: 'danger' },
+          ],
+        ],
+      },
+    })
+    const row = (calls[0]!.opts as { reply_markup: { inline_keyboard: Record<string, string>[][] } }).reply_markup
+      .inline_keyboard[0]!
+    expect(row[0]).toEqual({ text: 'Разрешить', callback_data: 'pgate:allow:abcde', style: 'success' })
+    expect(row[1]!.style).toBe('danger')
+    expect(row[1]!.text).not.toContain('MY_EXTRA_SECRET')
+  })
+
   test('answerGuestQuery: valid HTML keeps parse_mode', async () => {
     const { api, calls } = makeStubApi()
     const { log } = makeLog()

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  BOT_COMMANDS,
   handleOobCommand,
   parseOobCommand,
   type OobContext,
@@ -585,6 +586,166 @@ describe('/mirror command', () => {
     const result = await handleOobCommand(parsed, makeCtx({ tmuxMirror: failingMirror }))
     expect(result.command).toBe('mirror')
     expect(result.replyToTelegram!.text).toContain('on')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────
+// /live — the runtime switch of the live message. The live message and the
+// terminal mirror never run together in one chat.
+// ─────────────────────────────────────────────────────────────────────
+
+function makeFakeLive(opts: { configured?: boolean; eligible?: boolean; on?: boolean } = {}): {
+  control: NonNullable<OobContext['liveProgress']>
+  log: { set: boolean[] }
+} {
+  const configured = opts.configured ?? true
+  const eligible = opts.eligible ?? true
+  let on = opts.on ?? true
+  const log = { set: [] as boolean[] }
+  const control: NonNullable<OobContext['liveProgress']> = {
+    onOwnerMessage() {
+      /* not used by the command */
+    },
+    eligibleChat: () => eligible,
+    status: () => ({ configured, switchedOn: on, active: configured && on && eligible }),
+    setRuntimeEnabled(next: boolean) {
+      log.set.push(next)
+      on = next
+    },
+  }
+  return { control, log }
+}
+
+describe('/live command', () => {
+  const withBlock = (enabled: boolean): AppConfig =>
+    makeConfig({
+      live_progress: {
+        enabled,
+        min_edit_interval_ms: 6000,
+        max_edits_per_min: 6,
+        max_edits_per_hour: 90,
+        fold_min_steps: 3,
+        fold_min_sec: 30,
+      },
+    })
+
+  test('/live parses and is offered in the command menu', async () => {
+    expect(parseOobCommand('/live off')!.name).toBe('live')
+    expect(parseOobCommand('/live off')!.args).toBe('off')
+    expect(BOT_COMMANDS.some((c) => c.command === 'live')).toBe(true)
+    const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx({ config: withBlock(true) }))
+    expect(help.replyToTelegram!.text).toContain('/live on|off')
+  })
+
+  test('without the live_progress block /live is not a command, not in the menu and not in the help', async () => {
+    const oob = await import('../../src/commands/oob.js')
+    expect(parseOobCommand('/live off', undefined, { live: false })).toBeNull()
+    expect(parseOobCommand('/help', undefined, { live: false })!.name).toBe('help')
+    const names = oob.botCommands(makeConfig()).map((c) => c.command)
+    expect(names).not.toContain('live')
+    expect(names).toEqual(BOT_COMMANDS.map((c) => c.command).filter((c) => c !== 'live'))
+    const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx())
+    expect(help.replyToTelegram!.text).not.toContain('/live')
+  })
+
+  test('with the block, even switched off, /live stays in the menu and the help', async () => {
+    const oob = await import('../../src/commands/oob.js')
+    expect(oob.botCommands(withBlock(false)).map((c) => c.command)).toContain('live')
+    const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx({ config: withBlock(false) }))
+    expect(help.replyToTelegram!.text).toContain('/live on|off')
+  })
+
+  test('/live off switches the live message off and brings the mirror back', async () => {
+    const live = makeFakeLive()
+    const mirror = makeFakeMirror()
+    const result = await handleOobCommand(
+      parseOobCommand('/live off')!,
+      makeCtx({ liveProgress: live.control, tmuxMirror: mirror.control }),
+    )
+    expect(live.log.set).toEqual([false])
+    expect(mirror.log.start).toBe(1)
+    expect(result.command).toBe('live')
+    expect(result.replyToTelegram!.text).toBe(
+      '<b>Ход работы</b> — выключен. Зеркало терминала снова включено.',
+    )
+  })
+
+  test('/live off without a mirror only switches off', async () => {
+    const live = makeFakeLive()
+    const result = await handleOobCommand(parseOobCommand('/live off')!, makeCtx({ liveProgress: live.control }))
+    expect(live.log.set).toEqual([false])
+    expect(result.replyToTelegram!.text).toBe('<b>Ход работы</b> — выключен.')
+  })
+
+  test('/live on stops the mirror first, then switches on', async () => {
+    const live = makeFakeLive({ on: false })
+    const mirror = makeFakeMirror()
+    await mirror.control.start()
+    const result = await handleOobCommand(
+      parseOobCommand('/live on')!,
+      makeCtx({ liveProgress: live.control, tmuxMirror: mirror.control }),
+    )
+    expect(mirror.log.stop).toBe(1)
+    expect(live.log.set).toEqual([true])
+    expect(result.replyToTelegram!.text).toBe(
+      '<b>Ход работы</b> — включён. Зеркало терминала остановлено.',
+    )
+  })
+
+  test('/live on when the feature is off in the config explains and changes nothing', async () => {
+    const live = makeFakeLive({ configured: false })
+    const mirror = makeFakeMirror()
+    await mirror.control.start()
+    const result = await handleOobCommand(
+      parseOobCommand('/live on')!,
+      makeCtx({ liveProgress: live.control, tmuxMirror: mirror.control }),
+    )
+    expect(live.log.set).toEqual([])
+    expect(mirror.log.stop).toBe(0)
+    expect(result.replyToTelegram!.text).toContain('выключен в настройках')
+  })
+
+  test('/live without the feature wired replies the same way', async () => {
+    const result = await handleOobCommand(parseOobCommand('/live on')!, makeCtx())
+    expect(result.replyToTelegram!.text).toContain('выключен в настройках')
+  })
+
+  test('/live on outside the owner private chat changes nothing', async () => {
+    const live = makeFakeLive({ eligible: false })
+    const result = await handleOobCommand(parseOobCommand('/live on')!, makeCtx({ liveProgress: live.control }))
+    expect(live.log.set).toEqual([])
+    expect(result.replyToTelegram!.text).toContain('только в личном чате владельца')
+  })
+
+  test('/live and /live status report the state', async () => {
+    const on = await handleOobCommand(parseOobCommand('/live')!, makeCtx({ liveProgress: makeFakeLive().control }))
+    expect(on.replyToTelegram!.text).toBe('<b>Ход работы</b> — включён\n\n<i>/live on | off</i>')
+    const off = await handleOobCommand(
+      parseOobCommand('/live status')!,
+      makeCtx({ liveProgress: makeFakeLive({ on: false }).control }),
+    )
+    expect(off.replyToTelegram!.text).toBe('<b>Ход работы</b> — выключен\n\n<i>/live on | off</i>')
+  })
+
+  test('/mirror on is refused while the live message is on in this chat', async () => {
+    const live = makeFakeLive()
+    const mirror = makeFakeMirror()
+    const result = await handleOobCommand(
+      parseOobCommand('/mirror on')!,
+      makeCtx({ liveProgress: live.control, tmuxMirror: mirror.control }),
+    )
+    expect(mirror.log.start).toBe(0)
+    expect(result.replyToTelegram!.text).toContain('/live off')
+  })
+
+  test('/mirror on works when the live message is switched off', async () => {
+    const live = makeFakeLive({ on: false })
+    const mirror = makeFakeMirror()
+    await handleOobCommand(
+      parseOobCommand('/mirror on')!,
+      makeCtx({ liveProgress: live.control, tmuxMirror: mirror.control }),
+    )
+    expect(mirror.log.start).toBe(1)
   })
 })
 

@@ -208,6 +208,7 @@ interface MakeDepsOpts {
   watcher?: InboundWatcher
   tmuxMirror?: TmuxMirrorControl
   telegramApi?: TelegramApi
+  liveProgress?: HandlerDeps['liveProgress']
 }
 function makeDeps(opts: MakeDepsOpts = {}): {
   deps: HandlerDeps
@@ -233,6 +234,7 @@ function makeDeps(opts: MakeDepsOpts = {}): {
     ...(opts.policy !== undefined ? { policy: opts.policy } : {}),
     ...(opts.watcher !== undefined ? { watcher: opts.watcher } : {}),
     ...(opts.tmuxMirror !== undefined ? { tmuxMirror: opts.tmuxMirror } : {}),
+    ...(opts.liveProgress !== undefined ? { liveProgress: opts.liveProgress } : {}),
   }
   return { deps, statePaths }
 }
@@ -691,6 +693,127 @@ describe('hybrid routing — DM to master, groups to per-chat (router wired)', (
     expect(calls.length).toBe(1)
     expect(calls[0]?.chat_id).toBe(String(ALLOWED_GROUP_CHAT_ID))
     expect(notifyCalls.length).toBe(0)
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────
+// Live message: an owner message closes the current segment and arms the next
+// ─────────────────────────────────────────────────────────────────────
+
+describe('handleInboundText — live message owner-message signal', () => {
+  function makeLive(): { control: NonNullable<HandlerDeps['liveProgress']>; seen: string[] } {
+    const seen: string[] = []
+    return {
+      seen,
+      control: {
+        onOwnerMessage: (chatId: string) => {
+          seen.push(chatId)
+        },
+        eligibleChat: () => true,
+        status: () => ({ configured: true, switchedOn: true, active: true }),
+        setRuntimeEnabled: () => undefined,
+      },
+    }
+  }
+
+  test('a DM text from the owner signals the live message once', async () => {
+    const live = makeLive()
+    const { deps, statePaths } = makeDeps({ liveProgress: live.control })
+    await handleInboundText(
+      makeDmCtx({ text: 'привет', chatId: WARCHIEF_USER_ID, fromId: WARCHIEF_USER_ID }),
+      deps,
+    )
+    expect(live.seen).toEqual([String(WARCHIEF_USER_ID)])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
+  test('a command from the owner signals it too (a /stop must close the segment)', async () => {
+    const live = makeLive()
+    const { deps, statePaths } = makeDeps({ liveProgress: live.control })
+    await handleInboundText(
+      makeDmCtx({ text: '/help', chatId: WARCHIEF_USER_ID, fromId: WARCHIEF_USER_ID }),
+      deps,
+    )
+    expect(live.seen).toEqual([String(WARCHIEF_USER_ID)])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
+  async function sendLive(config: ReturnType<typeof makeConfig>): Promise<{ session: unknown[]; replies: number }> {
+    const session: unknown[] = []
+    const tg = makeTelegramApi()
+    let replies = 0
+    const api = {
+      ...tg.api,
+      sendMessage: async (...args: Parameters<TelegramApi['sendMessage']>) => {
+        replies++
+        return tg.api.sendMessage(...args)
+      },
+    }
+    const { deps, statePaths } = makeDeps({ config, telegramApi: api, liveProgress: makeLive().control })
+    deps.server = {
+      notification: async (msg: { params: { content: unknown } }) => {
+        session.push(msg.params.content)
+      },
+    } as unknown as HandlerDeps['server']
+    await handleInboundText(
+      makeDmCtx({ text: '/live on', chatId: WARCHIEF_USER_ID, fromId: WARCHIEF_USER_ID }),
+      deps,
+    )
+    rmSync(statePaths.root, { recursive: true, force: true })
+    return { session, replies }
+  }
+
+  test('/live without the live_progress block goes to the session like any text', async () => {
+    const { session, replies } = await sendLive(makeConfig())
+    expect(session).toHaveLength(1)
+    expect(String(session[0])).toContain('/live on')
+    expect(replies).toBe(0)
+  })
+
+  test('/live with the live_progress block is answered by the plugin', async () => {
+    const config = {
+      ...makeConfig(),
+      live_progress: {
+        enabled: true,
+        min_edit_interval_ms: 6000,
+        max_edits_per_min: 6,
+        max_edits_per_hour: 90,
+        fold_min_steps: 3,
+        fold_min_sec: 30,
+      },
+    }
+    const { session, replies } = await sendLive(config)
+    expect(session).toHaveLength(0)
+    expect(replies).toBe(1)
+  })
+
+  test('a group message that does not address the bot signals nothing', async () => {
+    const live = makeLive()
+    const { deps, statePaths } = makeDeps({ policy: makePolicy(), liveProgress: live.control })
+    await handleInboundText(
+      makeGroupCtx({
+        text: 'plain group chat',
+        chatId: ALLOWED_GROUP_CHAT_ID,
+        fromId: WARCHIEF_USER_ID,
+        mentionBot: false,
+      }),
+      deps,
+    )
+    expect(live.seen).toEqual([])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
+  test('a throwing live message never breaks the inbound path', async () => {
+    const live = makeLive()
+    live.control.onOwnerMessage = () => {
+      throw new Error('boom')
+    }
+    const { deps, statePaths } = makeDeps({ liveProgress: live.control })
+    await handleInboundText(
+      makeDmCtx({ text: 'привет', chatId: WARCHIEF_USER_ID, fromId: WARCHIEF_USER_ID }),
+      deps,
+    )
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 })

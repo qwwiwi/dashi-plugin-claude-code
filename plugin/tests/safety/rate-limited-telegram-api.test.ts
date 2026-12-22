@@ -547,6 +547,42 @@ describe('createRateLimitedTelegramApi — bot-wide flood gate', () => {
     expect(stub.calls.map((c) => c.method)).toEqual(['editMessageText'])
   })
 
+  test('background rich edit and delete (the live message) obey the gate and are never retried', async () => {
+    const clock = new FakeClock()
+    const stub = makeStubApi(clock)
+    let richAttempts = 0
+    const withRich: TelegramApi = {
+      ...stub.api,
+      async editRichMessage() {
+        richAttempts += 1
+        if (richAttempts === 1) throw make429Error(120)
+        return { ok: true } as const
+      },
+    }
+    const api = createRateLimitedTelegramApi(withRich, stubLog, defaultOpts(clock))
+
+    // Its own 429: one attempt, no sleep, and the gate closes.
+    await expect(
+      api.editRichMessage('100', 1, 'fold', { background: true }),
+    ).rejects.toMatchObject({ error_code: 429, parameters: { retry_after: 120 } })
+    expect(clock.now()).toBe(0)
+    expect(richAttempts).toBe(1)
+
+    // Gate closed: both background calls are skipped without touching the API.
+    await expect(
+      api.editRichMessage('100', 1, 'fold', { background: true }),
+    ).rejects.toMatchObject({ flood_gate: true })
+    await expect(
+      api.deleteMessage('100', 1, { background: true }),
+    ).rejects.toMatchObject({ flood_gate: true })
+    expect(richAttempts).toBe(1)
+    expect(stub.calls.length).toBe(0)
+
+    // A user-facing delete is not a background call and still goes out.
+    await api.deleteMessage('100', 2)
+    expect(stub.calls.map((c) => c.method)).toEqual(['deleteMessage'])
+  })
+
   test('user-facing sends still go out while the gate is closed, with a single attempt', async () => {
     const clock = new FakeClock()
     const stub = makeStubApi(clock)

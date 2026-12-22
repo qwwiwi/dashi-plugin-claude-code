@@ -37,9 +37,15 @@ import {
   hasDetailsMathCrashShape,
   hasCjkGarbleShape,
 } from '../format/rich.js'
-import { markdownToTelegramHtml } from '../format/html.js'
+import {
+  isTelegramHtmlParseRefusal,
+  isTelegramTooLongError,
+  markdownToTelegramHtml,
+} from '../format/html.js'
+import { htmlChunkToPlain } from '../format/guest-layout.js'
 import { isPhotoExtension, MAX_ATTACHMENT_BYTES } from '../security/paths.js'
 import type { Logger } from '../log.js'
+import { redactSecrets } from '../safety/redact.js'
 import {
   assertValidChatId,
   getChatPolicyOrDeny,
@@ -90,6 +96,9 @@ export interface RouterDeps {
   workspaceDir: string
   telegramApi: MultichatTelegramApi
   logger: Logger
+  // Secret masking with the server's extra secrets, applied to a 'auto' body
+  // BEFORE it is converted and split. Default: the built-in patterns only.
+  redact?: (text: string) => string
 }
 
 // Default polling cadence. 200ms gives sub-second perceived latency
@@ -167,6 +176,7 @@ export class MultichatRouter {
   private readonly workspaceDir: string
   private readonly telegramApi: MultichatTelegramApi
   private readonly logger: Logger
+  private readonly redact: (text: string) => string
   // chatId -> outbox loop handle. Presence in the map means polling is
   // active; absence means we are not draining this chat's outbox yet.
   private readonly outboxLoops = new Map<string, OutboxLoopHandle>()
@@ -223,6 +233,7 @@ export class MultichatRouter {
     this.workspaceDir = deps.workspaceDir
     this.telegramApi = deps.telegramApi
     this.logger = deps.logger
+    this.redact = deps.redact ?? ((text: string): string => redactSecrets(text))
   }
 
   /**
@@ -854,7 +865,10 @@ export class MultichatRouter {
     // each chunk on the way out.
     // text is optional (a file-only reply has none — schema requires text OR
     // files). format === 'text' → omit parse_mode entirely.
-    const body = message.text ?? ''
+    // 'auto' is converted and split here, so it is masked first, on the whole
+    // source; the safe wrapper masks each chunk once more.
+    const source = message.text ?? ''
+    const body = message.format === 'auto' ? this.redact(source) : source
     if (body.length > 0) {
       let text = body
       if (message.format === 'auto') {
@@ -961,7 +975,26 @@ export class MultichatRouter {
           // tool's chunking contract (no quote-spam on long answers).
           const chunkOpts = i === 0 ? opts : { ...opts }
           if (i > 0) delete chunkOpts.reply_to_message_id
-          await this.telegramApi.sendMessage(chatId, chunks[i] as string, chunkOpts)
+          const chunk = chunks[i] as string
+          try {
+            await this.telegramApi.sendMessage(chatId, chunk, chunkOpts)
+          } catch (err) {
+            // Only for the HTML this router rendered itself. A 400 delivers
+            // nothing, so sending the same chunk as plain text cannot duplicate.
+            if (
+              message.format !== 'auto' ||
+              !(isTelegramHtmlParseRefusal(err) || isTelegramTooLongError(err))
+            ) {
+              throw err
+            }
+            this.logger.warn('router.outbox.plain_retry', {
+              chat_id: chatId,
+              original: claim.originalName,
+              error: err instanceof Error ? err.message : String(err),
+            })
+            const { parse_mode: _refused, ...plainOpts } = chunkOpts
+            await this.telegramApi.sendMessage(chatId, htmlChunkToPlain(chunk), plainOpts)
+          }
           sentChunks++
         }
       } catch (err) {

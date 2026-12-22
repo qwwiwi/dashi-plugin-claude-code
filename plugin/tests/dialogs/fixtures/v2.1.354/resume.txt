@@ -1,0 +1,45 @@
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /home/user/project
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /effort
+  ⎿  Cancelled
+
+❯ /resume
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Resume session
+
+  ⌕ type to search
+    project
+
+  ❯ Touch a.txt file
+    22 minutes ago · main · 330.3KB
+
+    Delete git hooks and reset local settings
+    24 minutes ago · main · 308.9KB
+
+  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch · ctrl+r to rename ·
+  ctrl+e to archive · esc to close
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

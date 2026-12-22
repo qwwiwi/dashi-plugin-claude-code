@@ -48,10 +48,18 @@ import {
 export type { TelegramApiForProgress } from './telegram-api.js'
 import type { TelegramApiForProgress } from './telegram-api.js'
 
+// The live message (live-progress.ts) seen from here: when it is on for a
+// chat it replaces the classic card there, so one chat never shows both.
+export interface LiveProgressSink {
+  enabledFor(chatId: string): boolean
+  handleEvent(chatId: string, event: ActivityStatusEvent): void
+}
+
 export interface ProgressReporterDeps {
   telegramApi: TelegramApiForProgress
   config: AppConfig
   log: Logger
+  live?: LiveProgressSink
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -125,8 +133,10 @@ export class ProgressReporter {
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout
   private readonly clearTimer: (handle: NodeJS.Timeout) => void
   private readonly chats: Map<string, ChatProgressEntry>
+  private readonly live: LiveProgressSink | undefined
 
   constructor(deps: ProgressReporterDeps) {
+    this.live = deps.live
     this.telegramApi = deps.telegramApi
     this.config = deps.config
     this.log = deps.log
@@ -142,6 +152,22 @@ export class ProgressReporter {
    * any failure so the webhook 200 path is never blocked.
    */
   async recordEvent(chatId: string, event: ActivityStatusEvent): Promise<void> {
+    // Live mode for this chat: the live message takes the event (synchronous,
+    // never throws, never waits for Telegram) and the classic card stays out.
+    if (this.live !== undefined) {
+      try {
+        if (this.live.enabledFor(chatId)) {
+          this.live.handleEvent(chatId, event)
+          return
+        }
+      } catch (err) {
+        this.log.warn('live progress dispatch failed (ignored)', {
+          chat_id: chatId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+    }
     if (!this.config.progress.enabled) return
     try {
       if (event.kind === 'session_stop') {

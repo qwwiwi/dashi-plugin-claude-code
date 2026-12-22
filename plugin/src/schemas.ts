@@ -114,6 +114,14 @@ export type ReactRouteRequest = z.infer<typeof ReactRouteRequestSchema>
 export const FallbackReplyRouteRequestSchema = z.object({
   chat_id: z.string().regex(/^-?\d+$/),
   text: z.string().min(1).max(4096),
+  // Set by the hook when it had to cut the text: the first characters of what
+  // it cut off, unmasked, so that the server can see a secret the cut went
+  // through. `cut_more`: the cut part was longer than `cut_tail`.
+  cut_tail: z.string().max(4096).optional(),
+  cut_more: z.boolean().optional(),
+  // The hook's name for the turn (its dedup token). A repeat with the same
+  // name is the same answer asked for again after a failed send.
+  turn: z.string().min(1).max(256).optional(),
 })
 export type FallbackReplyRouteRequest = z.infer<typeof FallbackReplyRouteRequestSchema>
 
@@ -130,8 +138,32 @@ export const PermissionRequestRouteSchema = z.object({
   preview: z.string().max(4096).default(''),
   reason: z.string().max(1024).default(''),
   timeout_ms: z.number().int().positive().optional(),
+  // PermissionRequest hook (scripts/permission-request-hook.ts) only. All
+  // are optional so the PreToolUse gate hook keeps posting its old body.
+  //   description: the tool call's own plain-words description;
+  //   full_text:   the WHOLE command / path (the card shows a cut of it and
+  //                attaches the rest as a file); the hook refuses to ask about
+  //                anything longer than this cap;
+  //   source:      which hook asked (selects the default reason line);
+  //   cwd:         working directory of the session;
+  //   flags:       simple arguments full_text does not show;
+  //   origin_tool_use_id: the event's own id, for the audit only. The
+  //                request is keyed by tool_use_id, fresh for every dialog.
+  description: z.string().max(2000).optional(),
+  full_text: z.string().max(100_000).optional(),
+  source: z.enum(['pre_tool_use', 'permission_request']).optional(),
+  cwd: z.string().max(4096).optional(),
+  flags: z.array(z.object({ name: z.string().max(200), value: z.string().max(200) })).max(20).optional(),
+  origin_tool_use_id: z.string().max(256).optional(),
 })
 export type PermissionRequestRoute = z.infer<typeof PermissionRequestRouteSchema>
+
+// Webhook route body — POST /hooks/permission/cancel. The PermissionRequest
+// hook withdraws its own pending request (by the tool_use_id it posted) when
+// its process is stopped before a verdict.
+export const PermissionCancelRouteSchema = z.object({
+  tool_use_id: z.string().min(1).max(256),
+})
 
 // Tool args - download_attachment. chat_id is required so the tool can
 // gate the download through the chat allowlist — without it, Claude could
@@ -330,6 +362,9 @@ const ClaudeHookCommonShape = {
   permission_mode: z.string().optional(),
   agent_id: z.string().optional(),
   agent_type: z.string().optional(),
+  // Set by the feeder itself, never by Claude Code: `live` marks an event of
+  // a live-message feeder, which only the live message may consume.
+  hook_source: z.string().optional(),
 } as const
 
 // Tool input is an opaque record per Claude hook spec; renderer reads explicit
@@ -461,6 +496,35 @@ export const ClaudeSessionEndSchema = z
     reason: z.string().optional(),
   })
   .passthrough()
+
+// Hook events only the live message consumes. They are kept OUT of
+// ClaudeHookPayloadSchema on purpose: every other consumer (status, HUD,
+// memory, task mirror) switches over the six events above and must not see
+// these. The text fields are loose because the harness contract for
+// MessageDisplay is young: a chunk may come as `delta` or `text`, with or
+// without a message id.
+export const ClaudeMessageDisplaySchema = z
+  .object({
+    ...ClaudeHookCommonShape,
+    hook_event_name: z.literal('MessageDisplay'),
+    message_id: z.string().min(1).optional(),
+    delta: z.string().optional(),
+    text: z.string().optional(),
+  })
+  .passthrough()
+
+export const ClaudePreCompactSchema = z
+  .object({
+    ...ClaudeHookCommonShape,
+    hook_event_name: z.literal('PreCompact'),
+  })
+  .passthrough()
+
+export const ClaudeLiveHookPayloadSchema = z.discriminatedUnion('hook_event_name', [
+  ClaudeMessageDisplaySchema,
+  ClaudePreCompactSchema,
+])
+export type ClaudeLiveHookPayload = z.infer<typeof ClaudeLiveHookPayloadSchema>
 
 export const ClaudeHookPayloadSchema = z.discriminatedUnion('hook_event_name', [
   ClaudePreToolUseSchema,

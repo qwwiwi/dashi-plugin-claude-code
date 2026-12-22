@@ -1286,3 +1286,88 @@ describe('taskRealityMirror dispatch', () => {
     expect(tm.recorded).toContain('session_end')
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────
+
+describe('POST /hooks/agent — hook events feed the dialog watchdog', () => {
+  test('a Claude hook event is reported with its chat; a plain message is not', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const config = enabledConfig()
+    const seen: string[] = []
+    const h = await startWebhookServer(config, {
+      mcpServer: makeMcpStub().server,
+      config,
+      statePaths: paths,
+      log: createLogger('test'),
+      onHookEvent: (chatId) => seen.push(chatId),
+    })
+    if (!h) throw new Error('expected handle')
+    handle = h
+    const post = (body: unknown): Promise<Response> =>
+      fetch(url(h, '/hooks/agent'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${WEBHOOK_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const hook = await post({
+      chatId: 164795011,
+      hook_event_name: 'PreToolUse',
+      session_id: 's1',
+      transcript_path: '/tmp/t.jsonl',
+      cwd: '/tmp',
+      tool_name: 'Read',
+      tool_use_id: 'u1',
+      tool_input: { file_path: '/x/y.ts' },
+    })
+    expect(hook.status).toBe(200)
+    await post({ message: 'hi', chatId: 164795011 })
+    expect(seen).toEqual(['164795011'])
+  })
+
+  test('an event of a live-message feeder also proves the session is alive', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const config = enabledConfig()
+    const seen: string[] = []
+    const h = await startWebhookServer(config, {
+      mcpServer: makeMcpStub().server,
+      config,
+      statePaths: paths,
+      log: createLogger('test'),
+      onHookEvent: (chatId) => seen.push(chatId),
+    })
+    if (!h) throw new Error('expected handle')
+    handle = h
+    const resp = await fetch(url(h, '/hooks/agent'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WEBHOOK_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId: 164795011,
+        hook_source: 'live',
+        hook_event_name: 'PreToolUse',
+        session_id: 's1',
+        transcript_path: '/tmp/t.jsonl',
+        cwd: '/tmp',
+        tool_name: 'Bash',
+        tool_use_id: 'u2',
+        tool_input: { command: 'true' },
+      }),
+    })
+    expect(resp.status).toBe(200)
+    expect(seen).toEqual(['164795011'])
+
+    // The two events only the live message consumes count as well.
+    const compact = await fetch(url(h, '/hooks/agent'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WEBHOOK_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId: 164795011,
+        hook_event_name: 'PreCompact',
+        session_id: 's1',
+        transcript_path: '/tmp/t.jsonl',
+        cwd: '/tmp',
+      }),
+    })
+    expect(compact.status).toBe(200)
+    expect(seen).toEqual(['164795011', '164795011'])
+  })
+})

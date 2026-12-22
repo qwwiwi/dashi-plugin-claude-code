@@ -21,7 +21,7 @@
 
 import { readFileSync, writeFileSync, renameSync, existsSync, unlinkSync } from 'fs'
 import { homedir } from 'os'
-import { dirname, join, resolve as pathResolve } from 'path'
+import { basename, dirname, join, normalize, resolve as pathResolve } from 'path'
 import { fileURLToPath } from 'url'
 
 const MARKER = 'dashi-channel-hook'
@@ -36,12 +36,46 @@ const GATE_MARKER = 'dashi-permission-gate-hook'
 // default: parseArgs defaults --reminder-helper to the sibling script, so a
 // plain install wires it without an opt-in flag.
 const REMINDER_MARKER = 'dashi-channel-reminder-hook'
-// Substring of the dashi helper script path used to identify *markerless*
-// legacy entries — re-running install over a settings file that was
-// hand-edited (no marker but pointing at our post-hook.ts) used to leave
-// the legacy entry in place + append the marked one, firing the hook
-// twice (review §6).
-const HELPER_PATH_FINGERPRINT = 'post-hook.ts'
+// PermissionRequest hook: sends the dialogs Claude Code itself raises to the
+// owner's Telegram chat through the permission-gate relay. Distinct marker;
+// lives on its own event, so it is handled apart from HOOK_EVENTS below.
+// Unlike the PreToolUse gate it asks nothing of its own. Once registered it
+// survives a plain re-run (update.sh re-registers the standard hooks without
+// flags); only --no-permission-request removes it.
+const PERMISSION_REQUEST_MARKER = 'dashi-permission-request-hook'
+const PERMISSION_REQUEST_EVENT = 'PermissionRequest'
+const DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS = 300_000
+// The hook script aborts its own wait 5 s after the requested wait; Claude
+// Code's `timeout` (seconds) sits another 15 s above that, so the script
+// always answers (deny) before it would be killed without an answer.
+const PERMISSION_REQUEST_SCRIPT_MARGIN_MS = 5_000
+const PERMISSION_REQUEST_SETTINGS_MARGIN_S = 15
+// The directory of this patcher and of the hook scripts it registers. An entry
+// without our marker is ours only when it runs a script by its exact path:
+// here, or the one this run registers. A file name alone says nothing, other
+// people's hooks may well be called the same.
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
+const POST_HOOK = 'post-hook.ts'
+const REMINDER_HOOK = 'channel-reminder.ts'
+const GATE_HOOK = 'permission-gate-hook.ts'
+const PERMISSION_REQUEST_HOOK = 'permission-request-hook.ts'
+// Nine digits: the hook reads no more, and setTimeout ends at 2^31-1 ms.
+const MAX_PERMISSION_REQUEST_TIMEOUT_MS = 999_999_999
+// Live-message feeders (the "work progress" message). Distinct marker so the
+// narrow notification feeders above stay exactly as they were and the wide-
+// feeder warning can tell a scoped live feeder from an old `.*` install.
+// Only added with --live-progress (or live_progress.enabled in the plugin
+// config); every entry is `async` so a tool call never waits for the feeder.
+const LIVE_MARKER = 'dashi-live-progress-hook'
+
+// The script an entry with each of our markers runs.
+const SCRIPT_BY_MARKER: ReadonlyMap<string, string> = new Map([
+  [MARKER, POST_HOOK],
+  [REMINDER_MARKER, REMINDER_HOOK],
+  [GATE_MARKER, GATE_HOOK],
+  [PERMISSION_REQUEST_MARKER, PERMISSION_REQUEST_HOOK],
+  [LIVE_MARKER, POST_HOOK],
+])
 
 // All hook events we TOUCH — we filter our own (marker / legacy / gate) entries
 // out of each and rebuild. PreToolUse is iterated so the permission-gate hook
@@ -55,7 +89,38 @@ const HOOK_EVENTS = [
   'Stop',
 ] as const
 
-type HookEvent = (typeof HOOK_EVENTS)[number]
+// Events that carry only live-message feeders. We strip our own entries (the
+// live marker, nothing else) from them on every run, so a run without the
+// flag removes a previous registration.
+const LIVE_ONLY_EVENTS = ['PreCompact', 'MessageDisplay'] as const
+
+type HookEvent = (typeof HOOK_EVENTS)[number] | (typeof LIVE_ONLY_EVENTS)[number]
+
+// Tools that become a step of the live message, plus every MCP tool (the
+// channel's own reply tools close a segment). Reads and lookups (Read / Grep /
+// Glob / ToolSearch) are left out on purpose: they are the bulk of tool calls
+// and never make a step, so they must not spawn a feeder process.
+const TASK_TOOLS = ['TaskCreate', 'TaskUpdate', 'TodoWrite'] as const
+const LIVE_STEP_TOOLS = [
+  'Bash',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'Agent',
+  'Task',
+  ...TASK_TOOLS,
+  'Skill',
+  'mcp__.*',
+] as const
+const LIVE_PRE_MATCHER = LIVE_STEP_TOOLS.join('|')
+// PostToolUse already has the synchronous task feeder for the three task
+// tools; the live feeder covers the rest so no tool fires two feeders.
+const LIVE_POST_MATCHER = LIVE_STEP_TOOLS.filter(
+  (t) => !(TASK_TOOLS as ReadonlyArray<string>).includes(t),
+).join('|')
 
 // NARROW canonical notification-feeder set (2026-07-09). The feeder spawns a
 // `bun` process + HTTP POST for every event it fires on; a `.*` PreToolUse /
@@ -101,17 +166,34 @@ export interface PatchOptions {
    *  the autonomy registry the MCP tool writes. Defaulted by the CLI from
    *  env.TELEGRAM_STATE_DIR ?? ~/.claude/channels/dashi-telegram-canary. */
   readonly reminderStateDir?: string
+  /** When set, register the PermissionRequest hook pointing at this helper
+   *  (scripts/permission-request-hook.ts). */
+  readonly permissionRequestHelperPath?: string
+  /** How long the hook waits for the owner's press; default 300000. The
+   *  plugin clamps it to permission_gate.timeout_ms. */
+  readonly permissionRequestTimeoutMs?: number
+  /** Remove a previously registered PermissionRequest hook. */
+  readonly removePermissionRequest?: boolean
+  /** Register the live-message step feeders: scoped async PreToolUse and
+   *  PostToolUse entries plus PreCompact. Off unless asked for. */
+  readonly liveProgress?: boolean
+  /** EXPERIMENTAL. The MessageDisplay feeder (sentences between the steps):
+   *  `true` registers it, `false` removes it, absent keeps an earlier explicit
+   *  opt-in (our own MessageDisplay entry already in the settings) and never
+   *  adds one. Only with liveProgress. Not part of the release: a sentence may
+   *  reach the plugin after the step it precedes. */
+  readonly liveSentences?: boolean
 }
 
 interface HookEntry {
   marker?: string
   matcher?: string
-  hooks: Array<{ type: 'command'; command: string }>
+  hooks: Array<{ type: 'command'; command: string; timeout?: number; async?: boolean }>
   [k: string]: unknown
 }
 
 interface SettingsShape {
-  hooks?: Partial<Record<HookEvent, HookEntry[] | undefined>>
+  hooks?: Partial<Record<HookEvent | typeof PERMISSION_REQUEST_EVENT, HookEntry[] | undefined>>
   [k: string]: unknown
 }
 
@@ -138,6 +220,18 @@ function buildEntryFor(event: HookEvent, opts: PatchOptions): HookEntry {
     hooks: [{ type: 'command', command: buildCommand(opts) }],
   }
   const matcher = MATCHER_BY_EVENT[event]
+  if (matcher !== undefined) entry.matcher = matcher
+  return entry
+}
+
+function buildLiveEntry(opts: PatchOptions, matcher?: string): HookEntry {
+  // The source mark makes the plugin hand these events to the live message
+  // only: they never reach the classic status bubble or progress card.
+  const command = `TELEGRAM_HOOK_SOURCE='live' ${buildCommand(opts)}`
+  const entry: HookEntry = {
+    marker: LIVE_MARKER,
+    hooks: [{ type: 'command', command, async: true }],
+  }
   if (matcher !== undefined) entry.matcher = matcher
   return entry
 }
@@ -178,6 +272,29 @@ function buildGateEntry(opts: PatchOptions): HookEntry {
   }
 }
 
+// PermissionRequest entry. No matcher: the hook must see every dialog Claude
+// Code raises, whatever the tool. The bearer token is NOT written here — the
+// hook reads TELEGRAM_WEBHOOK_TOKEN from the session's runtime env.
+function buildPermissionRequestEntry(opts: PatchOptions): HookEntry {
+  const waitMs = opts.permissionRequestTimeoutMs ?? DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS
+  const envParts: string[] = [
+    `TELEGRAM_WEBHOOK_URL=${sq(webhookOrigin(opts.webhookUrl))}`,
+    `PERMISSION_REQUEST_TIMEOUT_MS=${sq(String(waitMs))}`,
+  ]
+  const timeout =
+    Math.ceil((waitMs + PERMISSION_REQUEST_SCRIPT_MARGIN_MS) / 1000) + PERMISSION_REQUEST_SETTINGS_MARGIN_S
+  return {
+    marker: PERMISSION_REQUEST_MARKER,
+    hooks: [
+      {
+        type: 'command',
+        command: `${envParts.join(' ')} bun ${sq(opts.permissionRequestHelperPath!)}`,
+        timeout,
+      },
+    ],
+  }
+}
+
 // UserPromptSubmit command for the channel-reminder hook. The hook reads
 // CHAT_ID from env to pick the DM vs group reminder, and TELEGRAM_STATE_DIR
 // to locate the autonomy registry (autonomy-<chat>.json) for the per-turn
@@ -201,44 +318,116 @@ function buildReminderEntry(opts: PatchOptions): HookEntry {
   }
 }
 
-// True if an entry's command string points at our helper script, even if
-// the marker was hand-stripped or never present. Survives different
-// absolute prefixes (e.g. user moved the plugin between dirs) by matching
-// the trailing `post-hook.ts` filename inside the command string.
-function isLegacyDashiEntry(entry: HookEntry | undefined): boolean {
-  if (!entry || !Array.isArray(entry.hooks)) return false
-  for (const h of entry.hooks) {
-    if (h && typeof h.command === 'string' && h.command.includes(HELPER_PATH_FINGERPRINT)) {
-      return true
-    }
-  }
-  return false
+// Words of a hook command with quotes and backslashes removed: enough to read a
+// script path out of it. Nothing is expanded.
+function commandWords(command: string): string[] {
+  const words = command.match(/(?:[^\s'"\\;&|<>]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+/g) ?? []
+  return words.map((w) =>
+    w.replace(
+      /'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
+      (_m, single?: string, double?: string, escaped?: string) =>
+        single ?? double?.replace(/\\(["\\$`])/g, '$1') ?? escaped ?? '',
+    ),
+  )
+}
+
+// The paths under which one of our scripts counts as ours.
+function ourPaths(script: string, registered?: string): string[] {
+  return [join(SCRIPT_DIR, script), ...(registered !== undefined ? [registered] : [])].map((p) => normalize(p))
+}
+
+function runsOneOf(command: unknown, paths: ReadonlyArray<string>): boolean {
+  return typeof command === 'string' && commandWords(command).some((w) => paths.includes(normalize(w)))
+}
+
+// Which commands of a group that carries our marker are ours: those at our
+// paths; else (the plugin has moved) those that run the script of this marker;
+// else the first one, the place the installer writes.
+function commandsOfMarkedGroup(
+  hooks: HookEntry['hooks'],
+  script: string,
+  paths: ReadonlyArray<string>,
+): HookEntry['hooks'] {
+  const atPath = hooks.filter((h) => runsOneOf(h?.command, paths))
+  if (atPath.length > 0) return atPath
+  const byName = hooks.filter(
+    (h) => typeof h?.command === 'string' && commandWords(h.command).some((w) => basename(w) === script),
+  )
+  return byName.length > 0 ? byName : hooks.slice(0, 1)
+}
+
+// Entries without ours. Only our commands go: a foreign command next to one
+// stays, with the matcher and the other fields of its group. `markers` are the
+// groups this run replaces; `paths` find our commands where no marker is.
+function withoutOurs(
+  entries: ReadonlyArray<HookEntry>,
+  markers: ReadonlyArray<string>,
+  paths: ReadonlyArray<string>,
+): HookEntry[] {
+  return entries.flatMap((e) => {
+    if (!e) return [e]
+    const marked = e.marker !== undefined && markers.includes(e.marker)
+    if (!Array.isArray(e.hooks)) return marked ? [] : [e]
+    const script = marked ? SCRIPT_BY_MARKER.get(e.marker!) : undefined
+    const ours =
+      script !== undefined
+        ? commandsOfMarkedGroup(e.hooks, script, [...paths, ...ourPaths(script)])
+        : e.hooks.filter((h) => runsOneOf(h?.command, paths))
+    if (ours.length === 0) return marked ? [] : [e]
+    const foreign = e.hooks.filter((h) => !ours.includes(h))
+    if (foreign.length === 0) return []
+    const rest: HookEntry = { ...e, hooks: foreign }
+    // What is left is not ours: with our marker a later run would take it away.
+    if (marked) delete rest.marker
+    return [rest]
+  })
 }
 
 /** Pure patcher — exposed for unit tests. */
 export function applyPatch(settings: SettingsShape, opts: PatchOptions): SettingsShape {
   const hooks: NonNullable<SettingsShape['hooks']> = { ...(settings.hooks ?? {}) }
   const withGate = opts.permissionGateHelperPath !== undefined
-  for (const event of HOOK_EVENTS) {
+  const withLive = opts.liveProgress === true
+  // Sentences are an explicit, separate opt-in. A run that says nothing about
+  // them keeps what an earlier run was told: the hook stays when our own
+  // MessageDisplay entry is already there, and is never added otherwise.
+  const hadSentences = (settings.hooks?.MessageDisplay ?? []).some((e) => e?.marker === LIVE_MARKER)
+  const withSentences = withLive && (opts.liveSentences ?? hadSentences)
+  const liveOnly: ReadonlyArray<HookEvent> = LIVE_ONLY_EVENTS
+  // What this run replaces on the other events: the notification feeder, the
+  // reminder, the live feeders, and the gate when it is registered anew. A run
+  // that does not mention the gate leaves its entry as it is.
+  const markers = [MARKER, REMINDER_MARKER, LIVE_MARKER, ...(withGate ? [GATE_MARKER] : [])]
+  const paths = [
+    ...ourPaths(POST_HOOK, opts.helperPath),
+    ...(withGate ? ourPaths(GATE_HOOK, opts.permissionGateHelperPath) : []),
+  ]
+  for (const event of [...HOOK_EVENTS, ...LIVE_ONLY_EVENTS]) {
     const existing = hooks[event] ?? []
-    // Drop anything that's clearly ours: notification marker, legacy
-    // markerless notification entry, OR the gate marker (re-added below for
-    // PreToolUse). Unrelated entries survive untouched. This also STRIPS a
-    // previously-installed `.*` PreToolUse/PostToolUse feeder (same MARKER), so
-    // re-running the patch migrates an old wide install to the narrow set.
-    const filtered = existing.filter(
-      (e) =>
-        !e ||
-        (e.marker !== MARKER &&
-          e.marker !== GATE_MARKER &&
-          e.marker !== REMINDER_MARKER &&
-          !isLegacyDashiEntry(e)),
-    )
+    // Drop what is ours (see withoutOurs); unrelated entries survive untouched.
+    // This also STRIPS a previously-installed `.*` PreToolUse/PostToolUse
+    // feeder (same MARKER), so re-running the patch migrates an old wide
+    // install to the narrow set.
+    //
+    // The two live-only events never carried anything of ours before the live
+    // marker existed, so there only that marker counts.
+    const filtered = liveOnly.includes(event)
+      ? withoutOurs(existing, [LIVE_MARKER], [])
+      : withoutOurs(existing, markers, paths)
     const rebuilt = [...filtered]
     // The notification feeder is added ONLY for the narrow FEEDER_EVENTS set.
     // PreToolUse is iterated (for the gate below) but no longer gets a feeder.
     if (FEEDER_EVENTS.has(event)) {
       rebuilt.push(buildEntryFor(event, opts))
+    }
+    // Live-message feeders, after the notification feeder.
+    if (withLive) {
+      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_PRE_MATCHER))
+      if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_POST_MATCHER))
+      if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
+      if (event === 'MessageDisplay' && withSentences) {
+        rebuilt.push(buildLiveEntry(opts))
+      }
     }
     // The gate hook lives on PreToolUse only, and is registered FIRST so its
     // deny verdict is evaluated before any later hook runs.
@@ -259,6 +448,23 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
       delete hooks[event]
     }
   }
+  // PermissionRequest: replace our entry when a helper is given, drop it on
+  // an explicit remove, otherwise leave whatever is there untouched.
+  if (opts.permissionRequestHelperPath !== undefined || opts.removePermissionRequest === true) {
+    const kept = withoutOurs(
+      hooks[PERMISSION_REQUEST_EVENT] ?? [],
+      [PERMISSION_REQUEST_MARKER],
+      ourPaths(PERMISSION_REQUEST_HOOK, opts.permissionRequestHelperPath),
+    )
+    if (opts.permissionRequestHelperPath !== undefined && opts.removePermissionRequest !== true) {
+      kept.push(buildPermissionRequestEntry(opts))
+    }
+    if (kept.length > 0) {
+      hooks[PERMISSION_REQUEST_EVENT] = kept
+    } else {
+      delete hooks[PERMISSION_REQUEST_EVENT]
+    }
+  }
   return { ...settings, hooks }
 }
 
@@ -272,6 +478,11 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   let policyPath: string | undefined
   let reminderHelperPath: string | undefined
   let noReminder = false
+  let permissionRequestHelperPath: string | undefined
+  let permissionRequestTimeoutMs: number | undefined
+  let removePermissionRequest = false
+  let liveFlag: boolean | undefined
+  let liveSentences: boolean | undefined
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const next = argv[i + 1]
@@ -284,6 +495,26 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     if (a === '--policy-path' && next) { policyPath = next; i++; continue }
     if (a === '--reminder-helper' && next) { reminderHelperPath = next; i++; continue }
     if (a === '--no-reminder') { noReminder = true; continue }
+    if (a === '--permission-request-helper' && next) { permissionRequestHelperPath = next; i++; continue }
+    if (a === '--permission-request-timeout-ms') {
+      // Digits only: parseInt would store `300s` as 300 ms.
+      const n = /^[1-9]\d*$/.test(next ?? '') ? Number(next) : Number.NaN
+      if (!(n <= MAX_PERMISSION_REQUEST_TIMEOUT_MS)) {
+        process.stderr.write(
+          'patch-claude-settings.ts: --permission-request-timeout-ms must be a whole number of milliseconds, ' +
+            `1 to ${MAX_PERMISSION_REQUEST_TIMEOUT_MS}, digits only\n`,
+        )
+        process.exit(2)
+      }
+      permissionRequestTimeoutMs = n
+      i++
+      continue
+    }
+    if (a === '--no-permission-request') { removePermissionRequest = true; continue }
+    if (a === '--live-progress') { liveFlag = true; continue }
+    if (a === '--no-live-progress') { liveFlag = false; continue }
+    if (a === '--live-sentences') { liveSentences = true; continue }
+    if (a === '--no-live-sentences') { liveSentences = false; continue }
   }
   if (!settingsPath || !chatId || !webhookUrl) {
     process.stderr.write(
@@ -291,19 +522,24 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     )
     process.exit(2)
   }
-  const scriptDir = dirname(fileURLToPath(import.meta.url))
+  if (permissionRequestTimeoutMs !== undefined && (!permissionRequestHelperPath || removePermissionRequest)) {
+    process.stderr.write(
+      'patch-claude-settings.ts: --permission-request-timeout-ms works only when the PermissionRequest hook is registered in the same run\n',
+    )
+    process.exit(2)
+  }
   if (!helperPath) {
     // Default to sibling post-hook.ts. `import.meta.dir` is a Bun extension;
     // resolve via `fileURLToPath(import.meta.url)` so the script also works
     // when invoked under plain Node (review M5).
-    helperPath = pathResolve(scriptDir, 'post-hook.ts')
+    helperPath = pathResolve(SCRIPT_DIR, POST_HOOK)
   }
   // Channel reminder is on by default (sibling channel-reminder.ts) unless
   // explicitly disabled with --no-reminder. This keeps the durable invariant
   // in plugin/CLAUDE.md ("a hook re-states this every turn") true on every
   // agent without a manual settings.json edit.
   if (!noReminder && !reminderHelperPath) {
-    reminderHelperPath = pathResolve(scriptDir, 'channel-reminder.ts')
+    reminderHelperPath = pathResolve(SCRIPT_DIR, REMINDER_HOOK)
   }
   // Resolve the state root the same way loadConfig does (fix-loop #5) so the
   // reminder hook reads the SAME registry files the running server writes.
@@ -319,6 +555,14 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     ...(permissionGateHelperPath ? { permissionGateHelperPath } : {}),
     ...(policyPath ? { policyPath } : {}),
     ...(reminderHelperPath ? { reminderHelperPath, reminderStateDir } : {}),
+    ...(permissionRequestHelperPath ? { permissionRequestHelperPath } : {}),
+    ...(permissionRequestTimeoutMs !== undefined ? { permissionRequestTimeoutMs } : {}),
+    ...(removePermissionRequest ? { removePermissionRequest } : {}),
+    // Without a flag the plugin config decides, so re-running the installer on
+    // an agent that has the live message on does not silently drop its feeders.
+    ...((liveFlag ?? pluginLiveProgressEnabled(process.env)) ? { liveProgress: true } : {}),
+    // Absent = keep an earlier explicit opt-in (see PatchOptions.liveSentences).
+    ...(liveSentences !== undefined ? { liveSentences } : {}),
   }
   return opts
 }
@@ -366,10 +610,14 @@ function writeAtomic(path: string, contents: string): void {
 // event stream. Detect the narrowing + the enabled consumers and WARN loudly.
 
 /** True when the pre-patch settings carry one of OUR feeders on a wide surface. */
-export function hasWideDashiFeeder(settings: SettingsShape): boolean {
+export function hasWideDashiFeeder(settings: SettingsShape, helperPath?: string): boolean {
   const hooks = settings.hooks ?? {}
+  const paths = ourPaths(POST_HOOK, helperPath)
+  // A scoped live-message feeder is not an old wide install.
   const isOurs = (e: HookEntry | undefined): boolean =>
-    e !== undefined && (e.marker === MARKER || isLegacyDashiEntry(e))
+    e !== undefined
+    && e.marker !== LIVE_MARKER
+    && (e.marker === MARKER || (Array.isArray(e.hooks) && e.hooks.some((h) => runsOneOf(h?.command, paths))))
   for (const e of hooks.PreToolUse ?? []) {
     if (isOurs(e)) return true // PreToolUse feeder no longer installed at all
   }
@@ -403,8 +651,24 @@ function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv): void {
-  if (!hasWideDashiFeeder(settings)) return
+// Same best-effort read for the live message switch (default false).
+function pluginLiveProgressEnabled(env: NodeJS.ProcessEnv): boolean {
+  try {
+    const stateRoot =
+      env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
+    const configPath = env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
+    if (!existsSync(configPath)) return false
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      live_progress?: { enabled?: unknown }
+    }
+    return parsed.live_progress?.enabled === true
+  } catch {
+    return false
+  }
+}
+
+function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv, helperPath: string): void {
+  if (!hasWideDashiFeeder(settings, helperPath)) return
   if (!pluginConsumersEnabled(env)) return
   process.stderr.write(
     'WARNING: narrowing the dashi-channel hook feeders (dropping the wide ' +
@@ -417,7 +681,7 @@ function warnIfNarrowing(settings: SettingsShape, env: NodeJS.ProcessEnv): void 
 
 export function patchSettingsFile(opts: PatchOptions): void {
   const settings = readSettings(opts.settingsPath)
-  warnIfNarrowing(settings, process.env)
+  warnIfNarrowing(settings, process.env, opts.helperPath)
   const patched = applyPatch(settings, opts)
   const out = `${JSON.stringify(patched, null, 2)}\n`
   if (out.includes('TELEGRAM_WEBHOOK_TOKEN=')) {

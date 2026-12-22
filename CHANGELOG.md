@@ -15,7 +15,145 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Fixed
+- Joined release of the live message, the screen dialogs, quotes and the
+  permission card; the last review notes are closed. Install notes:
+  `plugin/docs/install-live-progress-and-dialogs.md`.
+  - Screen alert: a secret the terminal broke over several lines is hidden.
+    The rules also run over a copy of the screen without line breaks, and
+    the masking comes before the cut to 30 lines.
+  - Watchdog: a dialog inside a turn no longer leads to a false «события от
+    неё не приходят»; events of the live-message feeders count as hook events;
+    an open alert stops holding back the dead-man after 3 minutes without a
+    readable screen; alerts and cards of the watchdog are not counted as a
+    report of the agent. The fingerprint of the `/resume` list includes the
+    branch (and the size for rows with one title and branch).
+  - DM Stop answer: the hook sends the text unmasked and the server masks it,
+    so a configured secret is hidden whole (the hook used to turn it into
+    `Work***ABCD` first). When the hook cuts a long answer, the start of the
+    cut part comes along (`cut_tail`) so a secret across the cut is still seen.
+    An answer of several messages that stopped in the middle continues from
+    the message that failed on the next Stop.
+  - Quotes: a fence closer indented by 4+ spaces is code, not a closer. The
+    plain-text retry of the group outbox and of the Stop answer happens only
+    on a Telegram 400 parse refusal.
+  - Live message: a 429 on a live-message call silences the live message and
+    other background calls for `retry_after`; a reply made meanwhile goes out
+    at once and keeps all its attempts (it used to wait the same
+    `retry_after`). An event without a turn id later than 15 minutes
+    after the owner message opens nothing. The HTML form of a fold waits for
+    the gap and the caps like any other call.
+  - Permission card and redaction: configured secrets are masked before the
+    Zoom join link exemption (card, file and every outgoing text); a long value
+    after a hidden part of a URL gets a normal «[скрыто: N знаков]» label; a
+    hidden program name is also recognised after `sudo -u user`, `exec -a`,
+    `nice`, `xargs`, a leading redirect and in a function body (no card, deny).
+  - `install-hooks.sh`: one run may carry the permission flags and the live
+    flags together; a re-run keeps both kinds of entries, an earlier sentence
+    opt-in and foreign hooks.
+  - Installer ownership: an entry is ours only by our marker or by the exact
+    path of our script in this plugin directory, never by a file name. A
+    foreign command in the same matcher group stays. An entry without a marker
+    that points at another plugin directory is no longer removed.
+  - DM Stop answer: overlapping requests of one chat and turn deliver once; a
+    repeat after a full delivery is answered `sent` without sending (in memory,
+    256 turns, 6 hours).
+  - `/live` exists only with a `live_progress` block in the config; without it
+    the text goes to the session. `TELEGRAM_LIVE_PROGRESS=0` adds no block.
+  - Watchdog: the time an open dialog stands is not counted as busy time.
+  - Permission card: the wrapper itself (`nice`, `env`, `sudo`, `nohup`, …) is
+    a program word, so a card that hides it cannot be approved.
+- Live message, review fixes before the first release. Replies come first: a
+  live-message call stays out of the per-chat reply queue, takes no token a
+  reply needs and goes out only when no reply waits and the chat budget is
+  full; a 429 on it silences the live message for `retry_after`, and a reply
+  made meanwhile goes out at once and keeps all its attempts. Step
+  descriptions pass the masking of ordinary replies (patterns and the exact
+  values of our secrets), and a description with a path, a command, an address
+  or an id in any alphabet falls back to the fixed label. Events of the live
+  feeders are marked (`TELEGRAM_HOOK_SOURCE=live`) and never reach the classic
+  status bubble, the progress card or the memory writer. The installer touches
+  only entries with its own marker on `MessageDisplay` / `PreCompact`. Events
+  carry their turn (`prompt_id`): a repeated event counts once, a late Stop of
+  an older turn changes nothing, a step with no end folds after 15 minutes of
+  silence. A segment keeps its last 50 steps plus a counter; folds are paced
+  like edits; an open-message record is dropped only when Telegram confirmed
+  the fold or says the message is gone. `--live-sentences` is experimental and
+  off by default (a sentence may arrive after the step it precedes); a re-run
+  keeps an earlier explicit opt-in, `--no-live-sentences` removes it. With
+  `live_progress.enabled: false` nothing is recovered at start.
+### Removed
+- Messages to the owner about unanswered questions: the 2-hour reminder and the
+  6-hour sticky (security) reminder of the liveness monitor, with the
+  `questionReminderMs` / `stickyReminderMs` options. After a restart they could
+  all come due at once, long after the questions had stopped mattering.
+- The «Вопросы без ответа» part of the pinned context card. The card now shows
+  active mandates only. The records and the `autonomy` tool stay.
+
 ### Added
+- Dialogs on the session's screen (`dialogs` in the config, off by default).
+  The watchdog (`dialogs.watchdog`) reads the agent's pane every 5 s; a dialog
+  with no card in Telegram gives the owner ONE message within a minute: the
+  redacted text of the screen and the `/keys` keypad. With `dialogs.relay` a
+  menu from the table in `plugin/src/dialogs/detector.ts` (model, effort and
+  resume pickers, folder trust, the bypass-mode warning; screens of Claude Code
+  2.1.354) arrives as «Сессия ждёт выбора» with one button per option. A press
+  is applied only by the owner, in the private chat, once, and only while the
+  same dialog is still on the screen (fingerprint check, arrows, cursor check,
+  Enter); otherwise «Уже неактуально» and no key. Folder trust and bypass mode
+  need a second press and are never answered automatically; a picker nobody
+  answered is closed with Esc after `dialogs.picker_timeout_ms`. Text printed
+  by a tool never becomes buttons: a dialog must replace the input box and be
+  the last block of the screen. One message per dialog, a reminder only after
+  10 minutes and after 1 hour; silent while a card of the ask hook or of the
+  permission gate is pending. Also reports a session that works for 2 minutes
+  with no hook events. README "Dialogs on the session's screen".
+- `PermissionRequest` hook (`scripts/permission-request-hook.ts`, opt-in via
+  `install-hooks.sh --permission-request`): the permission dialogs Claude Code
+  itself raises (its built-in safety checks survive `bypassPermissions`) reach
+  the owner's private chat as the permission card with «Разрешить» /
+  «Отклонить», and the press decides the dialog. The hook has no rules of its
+  own: nothing that runs without a dialog starts asking. Plugin down, an error,
+  a malformed answer or a timeout always deny with a message for the agent, and
+  the card is marked expired; there is no "always allow". A request the hook
+  withdraws (`POST /hooks/permission/cancel`, sent when the hook is stopped
+  because the dialog was answered in the terminal) marks its card closed.
+  Needs `permission_gate.enabled=true`; README "Claude Code's own dialogs in
+  Telegram" has the settings fragment, the switch-off and the limits.
+  The card shows the working directory, every argument (the new content for
+  Write, the change for Edit, the whole input for other tools) and invisible
+  characters as `[U+202E]`; a hidden secret reads «[скрыто: 40 знаков]», in the
+  attached file too. When the program name or more than half of the call is
+  hidden, the call is denied without a card.
+- `install-hooks.sh`: registering, re-running or removing one permission hook no
+  longer drops the entry of the other. A plain re-run therefore keeps an
+  installed `--permission-gate` entry; remove it from `settings.json` by hand.
+- Live message hooks and sentences: `install-hooks.sh --live-progress` registers
+  the step feeders the live message needs (async `PreToolUse` / `PostToolUse`
+  scoped to the tools that make a step, plus `PreCompact`; picked up
+  automatically when the plugin config has `live_progress.enabled: true`,
+  removed by `--no-live-progress`). `--live-sentences` adds a `MessageDisplay`
+  feeder: text the model shows becomes a sentence of the live message only once
+  a tool call follows it, so the text before a reply and the final text are
+  never repeated; code, links and anything technical are stripped or dropped.
+  `MessageDisplay` is not yet proven on a live session, hence the separate flag.
+- Live message (`live_progress`, off by default; `plugin/docs/live-progress.md`):
+  instead of a raw piece of terminal the owner sees one silent Telegram message
+  per turn segment with short human-readable steps in Russian, edited in place
+  and folded into one line («Ход работы: 3 шага, 3 мин», opens on a tap) when
+  the agent replies, the owner writes again, or the turn ends; a short segment
+  is deleted. Steps come from `PreToolUse`: a Bash / Agent `description` is
+  shown only when it is a Russian human step with nothing technical in it,
+  every other call gets a fixed label, so a command, path, file name, id,
+  address or tool output never reaches the message. Private owner chat only
+  (multichat: policy flag `live_progress: true`). Flood rules: an edit only when
+  the content changed, at least 6 s apart, at most 6 a minute and 90 an hour;
+  every call is a background call, and a 429 pauses the message for the real
+  `retry_after` without a retry. Runtime switch `/live on|off`; the live message
+  and the terminal mirror never run together in one chat; kill switch
+  `TELEGRAM_LIVE_PROGRESS=0`. A message left open by a plugin restart is folded
+  as «Ход работы прерван перезапуском» at the next start. While it is on, the
+  channel reminder asks the agent for Russian step descriptions.
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
   `channel-mcp-log`) for a channel session that looks alive but loses inbound:
@@ -65,10 +203,73 @@ retroactively marks the state of `main` on 2026-06-14.
 - `docs/07-startup-screen-confirm.md`.
 
 ### Changed
+- Permission card look: bold «Нужно твоё разрешение», one sentence of what
+  will happen, the exact command in a code block, the line «Без ответа N минут
+  – не выполняю.» with the real timeout, and one row of two buttons,
+  «Разрешить» (green) and «Отклонить» (red). Folder, arguments, the notes on
+  hidden and cut text, the agent's words and a given reason stay on the card;
+  the filler reason line for `PermissionRequest` is gone. The press checks are
+  unchanged.
+- Permission card content: the plain-words description of the call, then the
+  exact command or path in a code block, then the reason. The card redacts
+  secrets itself. A command longer than the card shows is marked as cut and
+  its full redacted text is attached as a file; when the file cannot be
+  delivered the request is denied. An expired card keeps its content.
+- A press on a permission card is accepted only from the chat the card was
+  sent to (in addition to the allowed user id and the message id).
+- The open-question list injected into the agent's turn is short: a repeated
+  question replaces the earlier one in the list, a non-sticky question older than
+  24 h leaves it, and at most the newest three non-sticky ones are shown. Sticky
+  questions stay listed until resolved. The registry is not changed: a question
+  outside the list stays open, grants nothing, and is counted in one extra line.
+  The monitor and the card change after a channel restart; the injected list
+  changes on the next prompt.
+- A listed plain question older than 2 h now tells the agent to decide it itself,
+  close the record and mention the decision only in the next ordinary report
+  (it used to say «бери дефолт и сообщи»); a default is named only when one is
+  recorded. Sticky questions still wait for the owner, with no reminder message.
+  A step that needs the owner's explicit yes (money and prices, deletion without a
+  copy, access and keys, messages or posts in the owner's name) is excluded: it is
+  not done and not replaced by a default, the record stays open and is named in
+  the next ordinary report.
+- A resolved repeat keeps the earlier card of the same subject out of the list.
+  The subject of a new question is keyed by its full text, so long questions that
+  share the first 100 characters stay distinct. A record written before this key
+  existed is matched by its cut summary.
+- At startup the channel redraws the already pinned context card once, by a
+  silent edit; it never sends a new message for this. A pinned card that turns out
+  to be deleted is forgotten; the ids of ended sessions stay on disk.
+- Reading the autonomy registry (prompt, HUD, tools) no longer changes any file.
+  A damaged registry is copied aside by the locked writer, right before it
+  replaces the original atomically. If the copy or the save fails (a full disk
+  included), the original stays where it was and the update reports the failure.
 - The wrapper template (`examples/launchd-wrapper.sh.example`) starts a plain shell
   in tmux, types the start command into it and calls the confirm script. The blind
   timed double Enter is gone, so the "external CLAUDE.md imports" prompt is no
   longer answered automatically: an operator confirms it after reading the pane.
+
+### Fixed
+- Markdown quotes (`> …`) arrive as a Telegram quote instead of raw `>`
+  characters: consecutive lines form one `<blockquote>`, `>>` is flattened, code
+  keeps its `>`. Long quotes split into whole quotes; plain-text fallbacks drop
+  the markers.
+- The «Другое» reply prompt is deleted as soon as it can no longer be answered
+  (answered, advanced, timed out, expired, replaced, shutdown), so the reply panel
+  does not stay above the input field. A reply to the prompt of a closed question
+  is delivered as an ordinary message instead of being swallowed.
+- Secrets are masked in the source text before formatting and splitting (reply,
+  edit, guest, Stop hook, rich and plain retries), so a quote tag or a chunk
+  boundary no longer hides one from the check made at send time.
+- A hard split never cuts an emoji in half. An edit whose visible text does not
+  fit is retried as bounded plain text instead of being refused.
+- The Stop-hook answer is sent as formatted HTML with a plain-text retry, like an
+  ordinary reply.
+- A group answer whose HTML Telegram refuses is sent again as plain text instead
+  of being dead-lettered.
+- Quote detection is one linear pass: `>` inside an unclosed code fence stays,
+  and tens of thousands of lines no longer take seconds.
+- Shutdown waits for a reply prompt that is still being sent; prompts left by a
+  crashed run are deleted at the next start.
 
 ### Breaking
 - `install.sh` no longer accepts `--bot-token TOKEN`: a secret in argv is readable

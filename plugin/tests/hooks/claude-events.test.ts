@@ -216,6 +216,26 @@ describe('toActivityEvent mapping', () => {
     expect(event.toolInput.file_path).toBe('/repo/a.ts')
   })
 
+  test('a hook fired inside a subagent (agent_id present) is marked, the main session is not', () => {
+    const common = { chatId: '1', session_id: 's', transcript_path: '/t', cwd: '/' }
+    const tool = { tool_name: 'Bash', tool_use_id: 'u1', tool_input: { command: 'ls' } }
+    const inner = { agent_id: 'agent-7', agent_type: 'Explore' }
+    expect(toActivityEvent({ ...common, ...tool, ...inner, hook_event_name: 'PreToolUse' })).toMatchObject({
+      kind: 'tool_start',
+      subagent: true,
+    })
+    expect(toActivityEvent({ ...common, ...tool, ...inner, hook_event_name: 'PostToolUse' })).toMatchObject({
+      kind: 'tool_end',
+      subagent: true,
+    })
+    expect(toActivityEvent({ ...common, ...inner, hook_event_name: 'Stop' })).toMatchObject({
+      kind: 'session_stop',
+      subagent: true,
+    })
+    expect('subagent' in toActivityEvent({ ...common, ...tool, hook_event_name: 'PreToolUse' })).toBe(false)
+    expect('subagent' in toActivityEvent({ ...common, hook_event_name: 'Stop' })).toBe(false)
+  })
+
   test('PostToolUse without tool_result omits the field entirely', () => {
     const event = toActivityEvent({
       chatId: '1',

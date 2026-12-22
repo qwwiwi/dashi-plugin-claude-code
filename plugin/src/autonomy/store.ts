@@ -113,6 +113,9 @@ export interface OpenQuestion {
   status: QuestionStatus
   // What the agent should do if the owner never answers (the >2h default).
   defaultAction?: string
+  // Digest of the normalized FULL question text, so long questions sharing the
+  // stored summary stay distinct. Absent on older records.
+  subjectKey?: string
   // Security questions — NEVER auto-bypassed regardless of age.
   sticky?: boolean
   resolvedAtMs?: number
@@ -500,6 +503,8 @@ export function revokeLease(
 
 export interface NewQuestionInput {
   summary: string
+  // The untruncated question, when `summary` is a cut of it.
+  fullText?: string
   id?: string
   askedAtMs?: number
   messageId?: number
@@ -527,6 +532,7 @@ export function addQuestion(
     summary: input.summary,
     askedAtMs: input.askedAtMs ?? nowMs,
     status: input.status ?? 'open',
+    subjectKey: subjectKeyOf(input.fullText ?? input.summary),
     ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
     ...(input.defaultAction !== undefined ? { defaultAction: input.defaultAction } : {}),
     ...(input.sticky !== undefined ? { sticky: input.sticky } : {}),
@@ -669,6 +675,62 @@ const SUMMARY_MAX_CHARS = 100
 // Cap how many entries each read surface lists so the injected/pinned text
 // stays short even with a pile of leases/questions.
 const RENDER_MAX_ENTRIES = 3
+// A non-sticky question older than this leaves the per-turn injected list.
+const QUESTION_INJECT_MAX_AGE_MS = 24 * 3_600_000
+// A non-sticky question unanswered longer than this is the agent's to decide.
+const QUESTION_DECIDE_AFTER_MS = 2 * 3_600_000
+
+// Two cards are about the same subject when their full text matches up to case,
+// spacing and trailing punctuation.
+function subjectKeyOf(text: string): string {
+  return computeScopeDigest(text.toLowerCase().replace(/\s+/g, ' ').replace(/[\s?!.…]+$/, '').trim())
+}
+
+// Records written before `subjectKey` existed have only the summary, possibly a
+// cut one: such a record is matched by it against the other record's summary.
+function sameSubject(a: OpenQuestion, b: OpenQuestion): boolean {
+  if (a.subjectKey !== undefined && b.subjectKey !== undefined) return a.subjectKey === b.subjectKey
+  return subjectKeyOf(a.summary) === subjectKeyOf(b.summary)
+}
+
+// The short list injected into the agent's turn: every open sticky question,
+// plus the newest few non-sticky ones that are recent and not repeated. A VIEW
+// only — the registry is untouched, so a question left out stays open.
+function injectedQuestions(state: AutonomyState, nowMs: number): OpenQuestion[] {
+  const sticky = openQuestions(state).filter((q) => q.sticky === true)
+  // Seeded with sticky subjects: a plain repeat must not offer a default for a
+  // security question.
+  const seen = [...sticky]
+  const recent: OpenQuestion[] = []
+  // Resolved records take part: the newest record of a subject is picked first
+  // and its status checked after, so resolving a repeat does not bring the
+  // earlier card back.
+  for (const q of [...state.questions].sort((a, b) => a.askedAtMs - b.askedAtMs).reverse()) {
+    if (recent.length === RENDER_MAX_ENTRIES) break
+    if (seen.some((s) => sameSubject(s, q))) continue
+    seen.push(q)
+    if (q.status !== 'open' || q.sticky === true) continue
+    if (questionAgeMs(q, nowMs) > QUESTION_INJECT_MAX_AGE_MS) continue
+    recent.push(q)
+  }
+  return [...sticky, ...recent.reverse()]
+}
+
+// What the agent is told to do about one listed question. Neither kind is ever a
+// reason to message the owner on its own.
+function questionGuidance(q: OpenQuestion, nowMs: number): string {
+  if (q.sticky === true) {
+    return ' Это sticky-вопрос — НЕ обходить дефолтом, дождись ответа вождя. Отдельным сообщением о нём не напоминай.'
+  }
+  if (questionAgeMs(q, nowMs) <= QUESTION_DECIDE_AFTER_MS) return ''
+  return (
+    ' Больше 2ч без ответа. Реши сам и закрой запись (autonomy resolve_question, bypassed). ' +
+    'Кроме шага, которому нужно явное «да» вождя (деньги и цены, удаление без копии, доступы и ключи, ' +
+    'сообщения или посты от его имени): его не делай и решением по умолчанию не заменяй, ' +
+    'запись оставь открытой и назови в следующем обычном отчёте. ' +
+    'Отдельным сообщением не пиши: упомяни решение только в следующем обычном отчёте.'
+  )
+}
 
 /**
  * Compact human-readable status for the `autonomy` tool's `status` action:
@@ -712,15 +774,17 @@ export function renderAutonomyStatus(state: AutonomyState, nowMs: number): strin
 /**
  * The per-turn reminder block appended by channel-reminder.ts (plain text,
  * Russian). Returns undefined when there is nothing active — the caller then
- * emits only the bridge/TOV reminder. Lists at most RENDER_MAX_ENTRIES of each.
+ * emits only the bridge/TOV reminder. Lists at most RENDER_MAX_ENTRIES leases;
+ * for questions see injectedQuestions, plus a one-line count of the rest.
  */
 export function buildAutonomyReminderBlock(
   state: AutonomyState,
   nowMs: number,
 ): string | undefined {
   const leases = activeLeases(state, nowMs).slice(0, RENDER_MAX_ENTRIES)
-  const questions = openQuestions(state).slice(0, RENDER_MAX_ENTRIES)
-  if (leases.length === 0 && questions.length === 0) return undefined
+  const open = openQuestions(state)
+  if (leases.length === 0 && open.length === 0) return undefined
+  const questions = injectedQuestions(state, nowMs)
 
   const lines: string[] = []
   for (const l of leases) {
@@ -732,22 +796,28 @@ export function buildAutonomyReminderBlock(
   }
   for (const q of questions) {
     const age = humanizeDurationMs(questionAgeMs(q, nowMs))
-    const def = q.defaultAction !== undefined ? truncate(q.defaultAction, SUMMARY_MAX_CHARS) : '—'
-    const stickyNote = q.sticky === true
-      ? ' Это sticky-вопрос — НЕ обходить дефолтом, дождись ответа вождя.'
-      : ' >2ч без ответа — бери дефолт и сообщи (sticky-вопросы не обходить).'
+    const def = q.defaultAction !== undefined ? `; дефолт: ${truncate(q.defaultAction, SUMMARY_MAX_CHARS)}` : ''
     lines.push(
-      `Открытый вопрос вождю ${q.id}: «${truncate(q.summary, SUMMARY_MAX_CHARS)}» — без ответа ${age}; дефолт: ${def}.${stickyNote}`,
+      `Открытый вопрос вождю ${q.id}: «${truncate(q.summary, SUMMARY_MAX_CHARS)}» — без ответа ${age}${def}.` +
+        questionGuidance(q, nowMs),
+    )
+  }
+  const unlisted = open.length - questions.length
+  if (unlisted > 0) {
+    lines.push(
+      `Вне списка ещё открытых вопросов: ${unlisted} (autonomy status). ` +
+        'Такой вопрос не отвечен и не одобрен: мандата, согласия и дефолта он не даёт.',
     )
   }
   return lines.join('\n')
 }
 
 /**
- * The single optional HUD line (context-hud.ts). Returns undefined when there
- * is nothing active. `escape` is injected by the HUD (its escapeHtml) so the
+ * The single optional HUD line (context-hud.ts): active mandates only — open
+ * questions are never shown to the owner. Returns undefined when there is no
+ * active mandate. `escape` is injected by the HUD (its escapeHtml) so the
  * line is safe under HTML parse mode; defaults to identity for plain contexts.
- * Shape: `Мандат: L-… (<short scope>, ещё <h>) · Вопросы без ответа: N (старший <age>)`.
+ * Shape: `Мандат: L-… (<short scope>, ещё <h>) +N`.
  */
 export function buildAutonomyHudLine(
   state: AutonomyState,
@@ -756,23 +826,12 @@ export function buildAutonomyHudLine(
 ): string | undefined {
   const escape = opts.escape ?? ((s: string) => s)
   const leases = activeLeases(state, nowMs)
-  const questions = openQuestions(state)
-  if (leases.length === 0 && questions.length === 0) return undefined
-
-  const parts: string[] = []
   const primary = leases[0]
-  if (primary !== undefined) {
-    const left = humanizeDurationMs(primary.expiresAtMs - nowMs)
-    const scope = escape(truncate(primary.scope, 32))
-    const extra = leases.length > 1 ? ` +${leases.length - 1}` : ''
-    parts.push(`Мандат: ${escape(primary.id)} (${scope}, ещё ${left})${extra}`)
-  }
-  if (questions.length > 0) {
-    const oldest = questions[0] as OpenQuestion
-    const age = humanizeDurationMs(questionAgeMs(oldest, nowMs))
-    parts.push(`Вопросы без ответа: ${questions.length} (старший ${age})`)
-  }
-  return parts.join(' · ')
+  if (primary === undefined) return undefined
+  const left = humanizeDurationMs(primary.expiresAtMs - nowMs)
+  const scope = escape(truncate(primary.scope, 32))
+  const extra = leases.length > 1 ? ` +${leases.length - 1}` : ''
+  return `Мандат: ${escape(primary.id)} (${scope}, ещё ${left})${extra}`
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -913,31 +972,55 @@ function coerceQuestion(raw: unknown): OpenQuestion | undefined {
   }
   if (typeof o.messageId === 'number' && Number.isFinite(o.messageId)) q.messageId = o.messageId
   if (typeof o.defaultAction === 'string') q.defaultAction = o.defaultAction
+  if (typeof o.subjectKey === 'string' && o.subjectKey.length > 0) q.subjectKey = o.subjectKey
   if (o.sticky === true) q.sticky = true
   if (typeof o.resolvedAtMs === 'number' && Number.isFinite(o.resolvedAtMs)) q.resolvedAtMs = o.resolvedAtMs
   return q
+}
+
+// True when coercion had to leave out something the file holds: saving `state`
+// over that file would lose it.
+function lostOnLoad(parsed: unknown, state: AutonomyState): boolean {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return true
+  const obj = parsed as Record<string, unknown>
+  return (['leases', 'questions', 'usedGrantSources'] as const).some((key) => {
+    const raw = obj[key]
+    return raw !== undefined && (!Array.isArray(raw) || raw.length !== state[key].length)
+  })
 }
 
 /**
  * Load the per-chat autonomy state. A missing file, unreadable file, or corrupt
  * JSON → empty state (never throws). An optional logger emits a single warning
  * on a genuine read/parse error (not on the expected missing-file case).
+ * Never changes the file system — the prompt hook and the HUD read through it.
  */
 export function loadAutonomyState(
   paths: AutonomyPaths,
   chatId: string,
   log?: Logger,
 ): AutonomyState {
+  return readRegistry(paths, chatId, log).state
+}
+
+// `damaged` = the file on disk holds more than `state` does.
+function readRegistry(
+  paths: AutonomyPaths,
+  chatId: string,
+  log?: Logger,
+): { state: AutonomyState; damaged: boolean } {
   const file = autonomyStatePath(paths, chatId)
   let raw: string
   try {
     raw = readFileSync(file, 'utf8')
   } catch {
     // Missing file on first use is expected — empty state, no warning.
-    return emptyAutonomyState()
+    return { state: emptyAutonomyState(), damaged: false }
   }
   try {
-    return coerceState(JSON.parse(raw))
+    const parsed: unknown = JSON.parse(raw)
+    const state = coerceState(parsed)
+    return { state, damaged: lostOnLoad(parsed, state) }
   } catch {
     // File existed but held invalid JSON — worth a warning, but never fatal.
     // Log ONLY a stable error code: the JSON.parse message can embed file
@@ -948,11 +1031,7 @@ export function loadAutonomyState(
         code: 'autonomy_state_parse_error',
       })
     }
-    // Forensics (fix-loop-2 #5): move the corrupt file aside so the next
-    // save does not destroy evidence — a rogue-empty-state incident stays
-    // investigable. Best-effort, never throws.
-    preserveCorruptFile(paths, chatId)
-    return emptyAutonomyState()
+    return { state: emptyAutonomyState(), damaged: true }
   }
 }
 
@@ -968,22 +1047,29 @@ const MAX_CORRUPT_FILES = 3
 // assumption (module header) means one process produces this evidence.
 let corruptEvidenceSeq = 0
 
-// Rename `autonomy-<key>.json` → `autonomy-<key>.json.corrupt-<ts>-<seq>-<rand>`
-// and prune older evidence beyond MAX_CORRUPT_FILES. The suffix is MONOTONIC
-// within the process so a lexicographic filename sort IS chronological:
-// zero-padded 14-digit ms timestamp (fixes digit-length ordering for good),
-// then the zero-padded base36 seq (same-ms ties), and the crypto-rand LAST —
-// uniqueness across restarts only, never an ordering key. Best-effort: every
-// step is allowed to fail.
-function preserveCorruptFile(paths: AutonomyPaths, chatId: string): void {
+// Forensics (fix-loop-2 #5): copy `autonomy-<key>.json` to
+// `autonomy-<key>.json.corrupt-<ts>-<seq>-<rand>`. Called by the locked writer
+// only, right before it saves over a damaged file. The original stays in place
+// until that save replaces it atomically; a failed copy THROWS, so the only
+// copy is never overwritten. The suffix is MONOTONIC within the process so a
+// lexicographic filename sort IS chronological: zero-padded 14-digit ms
+// timestamp (fixes digit-length ordering for good), then the zero-padded base36
+// seq (same-ms ties), and the crypto-rand LAST — uniqueness across restarts
+// only, never an ordering key. Returns the path of the copy.
+function preserveCorruptFile(paths: AutonomyPaths, chatId: string): string {
+  const key = canonicalChatKey(chatId)
+  const ts = String(Date.now()).padStart(14, '0')
+  const seq = (corruptEvidenceSeq++).toString(36).padStart(4, '0')
+  const suffix = `${ts}-${seq}-${randomBytes(3).toString('hex')}`
+  const name = `autonomy-${key}.json.corrupt-${suffix}`
+  atomicWriteInRoot(paths, name, readFileSync(autonomyStatePath(paths, chatId)))
+  return join(paths.root, name)
+}
+
+// Drop the oldest copies beyond MAX_CORRUPT_FILES. Best-effort.
+function pruneCorruptFiles(paths: AutonomyPaths, chatId: string): void {
   try {
-    const key = canonicalChatKey(chatId)
-    const file = autonomyStatePath(paths, chatId)
-    const ts = String(Date.now()).padStart(14, '0')
-    const seq = (corruptEvidenceSeq++).toString(36).padStart(4, '0')
-    const suffix = `${ts}-${seq}-${randomBytes(3).toString('hex')}`
-    renameSync(file, join(paths.root, `autonomy-${key}.json.corrupt-${suffix}`))
-    const prefix = `autonomy-${key}.json.corrupt-`
+    const prefix = `autonomy-${canonicalChatKey(chatId)}.json.corrupt-`
     const evidence = readdirSync(paths.root)
       .filter((f) => f.startsWith(prefix))
       .sort()
@@ -997,7 +1083,7 @@ function preserveCorruptFile(paths: AutonomyPaths, chatId: string): void {
       }
     }
   } catch {
-    // best-effort — forensics must never break the load path
+    // best-effort — a failed prune only leaves extra evidence behind
   }
 }
 
@@ -1039,7 +1125,7 @@ export function saveAutonomyState(
 // lock). tmp('wx') + fchmod 0600 + fsync + rename + tmp cleanup on ANY
 // failure + best-effort directory fsync. Exported for sibling autonomy
 // persisters (ask-intents.ts) so the write discipline never forks.
-export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: string): void {
+export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: string | Uint8Array): void {
   mkdirSync(paths.root, { recursive: true, mode: 0o700 })
   const target = join(paths.root, filename)
   const rand = randomBytes(3).toString('hex')
@@ -1049,7 +1135,10 @@ export function atomicWriteInRoot(paths: AutonomyPaths, filename: string, body: 
   try {
     fd = openSync(tmp, 'wx', 0o600)
     fchmodSync(fd, 0o600)
-    writeSync(fd, body)
+    // writeSync may write only a part (full disk) without throwing.
+    const bytes = typeof body === 'string' ? Buffer.from(body, 'utf8') : body
+    let written = 0
+    while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written)
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
@@ -1241,7 +1330,8 @@ export function updateAutonomyState<T>(
     if (!acquireWriterLock(paths, Date.now(), log)) {
       return { kind: 'writer_conflict' }
     }
-    let state = loadAutonomyState(paths, chatId, log)
+    let read = readRegistry(paths, chatId, log)
+    let state = read.state
     // Read-only guard (PR-1 leftover 4b + fix-loop #5): a file whose RAW
     // on-disk `version` is not exactly the supported integer (1.9, "2",
     // "abc", 2 — coerceState compares before any coercion) must not be
@@ -1267,13 +1357,37 @@ export function updateAutonomyState<T>(
           code: 'autonomy_state_revision_conflict',
         })
       }
-      state = loadAutonomyState(paths, chatId, log)
+      read = readRegistry(paths, chatId, log)
+      state = read.state
       if (state.unsupportedVersion !== undefined) return { kind: 'version_unsupported' }
       out = mutator(state)
       if (out.state === state) return { kind: 'ok', result: out.result }
     }
+    // Keep a copy of the damaged file before the save replaces it.
+    let copy: string | undefined
+    if (read.damaged) {
+      copy = preserveCorruptFile(paths, chatId)
+      log?.warn('autonomy registry damaged — copy kept aside before saving', {
+        chat_id: chatId,
+        code: 'autonomy_state_quarantined',
+      })
+    }
     // Prune terminal/aged entries on the way to disk (PR-1 leftover 4a).
-    saveAutonomyState(paths, chatId, pruneAutonomyState(out.state, nowMs, log))
+    try {
+      saveAutonomyState(paths, chatId, pruneAutonomyState(out.state, nowMs, log))
+    } catch (err) {
+      // The original is still in place, so the new copy is redundant: retries
+      // must not fill the disk or push older copies out.
+      if (copy !== undefined) {
+        try {
+          unlinkSync(copy)
+        } catch {
+          // best-effort — the save error is the one to report
+        }
+      }
+      throw err
+    }
+    if (copy !== undefined) pruneCorruptFiles(paths, chatId)
     return { kind: 'ok', result: out.result }
   }
   const prior = updateChains.get(key) ?? Promise.resolve()

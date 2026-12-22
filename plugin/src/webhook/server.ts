@@ -21,10 +21,12 @@ import { redactToken } from '../config.js'
 import type { Logger } from '../log.js'
 import { writeDeadLetter } from '../state/store.js'
 import {
+  ClaudeLiveHookPayloadSchema,
   WebhookPayloadSchema,
   type WebhookPayload,
 } from '../schemas.js'
 import type { PermissionGateRelay } from '../channel/permission-gate-relay.js'
+import type { PermissionGateCardSource } from '../telegram/permission-gate-ui.js'
 import { sendChannelNotification, normalizeMeta } from '../channel/notify.js'
 import {
   toActivityEvent,
@@ -39,7 +41,7 @@ import type { TaskMirror } from '../status/task-mirror.js'
 import type { InboundWatcher } from '../telegram/watcher.js'
 import { handleAskAnswer, handleAskRequest } from './routes/ask.js'
 import { handleFallbackReply } from './routes/fallback-reply.js'
-import { handlePermissionRequest } from './routes/permission.js'
+import { handlePermissionCancel, handlePermissionRequest } from './routes/permission.js'
 import { handleReact } from './routes/react.js'
 import { ASK_SOCKET_TIMEOUT_MARGIN_MS, bearerEquals, chatIdAllowed, reply } from './routes/shared.js'
 
@@ -127,9 +129,27 @@ export interface TaskRealityMirrorForWebhook {
   onTaskEvent(chatId: string, event: TaskMirrorEvent, opts?: { cwd?: string }): void
 }
 
+// The live message seen from the hook route: the two events only it consumes.
+// Both calls are synchronous and must not throw (the route guards anyway).
+export interface LiveHookSink {
+  handleDisplayText(
+    chatId: string,
+    chunk: { messageId: string; delta: string; subagent?: boolean; turnId?: string },
+  ): void
+  handleCompact(chatId: string, turnId?: string): void
+  // An event of a live-message feeder (`hook_source: "live"`). Optional so a
+  // sink that only takes the two events above stays valid.
+  handleEvent?(chatId: string, event: ReturnType<typeof toActivityEvent>): void
+}
+
+// Marker a live-message feeder puts on its payload (see post-hook.ts).
+export const LIVE_HOOK_SOURCE = 'live'
+
 export interface WebhookDeps {
   mcpServer: McpServer
   config: AppConfig
+  // Optional: without it MessageDisplay / PreCompact are accepted and dropped.
+  liveHooks?: LiveHookSink
   statePaths: StatePaths
   log: Logger
   // Optional — if absent, hook-event payloads are accepted but no Telegram
@@ -168,6 +188,9 @@ export interface WebhookDeps {
   // Its methods are sync + best-effort (they catch internally). Optional —
   // absent = legacy event-only path.
   taskRealityMirror?: TaskRealityMirrorForWebhook
+  // Dialog watchdog: told about every Claude hook event of a chat, so it can
+  // notice a session that works while no events arrive. Sync, must not throw.
+  onHookEvent?: (chatId: string) => void
   // PR-A3 (M3 fix): InboundWatcher — on session_stop the webhook clears
   // the per-chat debounce marker so a fresh session can auto-reply on its
   // very first inbound message without waiting for the previous session's
@@ -193,12 +216,15 @@ export interface WebhookDeps {
   // normally answers through the `mcp__dashi-channel__reply` MCP tool. When a
   // turn ends WITHOUT having sent such a reply, the fallback-reply Stop hook
   // posts the turn's final assistant text to POST /hooks/fallback-reply and we
-  // send it via this capability — a fire-and-forget plain-text Telegram
-  // message so the warchief still sees the answer. Wired through the same
+  // send it via this capability — HTML like an ordinary reply, plain on a
+  // refusal — so the warchief still sees the answer. Wired through the same
   // safe-wrapped, rate-limited telegramApi as every other outbound send.
   // Optional so tests/legacy paths can omit; when absent the route answers 503
   // and the hook degrades to a no-op (no fallback, no crash).
-  sendMessage?: (chatId: string, text: string) => Promise<void>
+  sendMessage?: (chatId: string, text: string, opts?: { parse_mode?: 'HTML' }) => Promise<void>
+  // Secret masking with the server's extra secrets, applied to the whole
+  // fallback text before rendering. Default: the built-in patterns only.
+  redact?: (text: string) => string
   // Permission gate (2026-06-09): the interactive confirm relay + its
   // Telegram Allow/Deny UI. POST /hooks/permission/request submits to the
   // relay, sends the keyboard via permissionUi.sendPrompt, and long-waits for
@@ -208,7 +234,7 @@ export interface WebhookDeps {
   permissionRelay?: PermissionGateRelay
   permissionUi?: {
     sendPrompt(requestId: string): Promise<void>
-    clearKeyboard?(chatId: string, messageId: number, note: string): Promise<void>
+    clearKeyboard?(chatId: string, messageId: number, note: string, request?: PermissionGateCardSource): Promise<void>
   }
 }
 
@@ -361,6 +387,10 @@ async function handleRequest(
     await handlePermissionRequest(req, res, deps, webhookToken)
     return
   }
+  if (method === 'POST' && path === '/hooks/permission/cancel') {
+    await handlePermissionCancel(req, res, deps, webhookToken)
+    return
+  }
 
   if (!(method === 'POST' && path === '/hooks/agent')) {
     reply(res, 404, { error: 'not found' })
@@ -418,6 +448,54 @@ async function handleRequest(
     return
   }
 
+  // MessageDisplay / PreCompact feed only the live message. They are taken
+  // here, before the general schema, so no other consumer ever sees them, and
+  // they always end in a 200: a hook must never learn about a display problem.
+  const liveHook = ClaudeLiveHookPayloadSchema.safeParse(parsed)
+  if (liveHook.success) {
+    const hook = liveHook.data
+    if (!chatIdAllowed(config, hook.chatId)) {
+      log.warn('webhook chatId not in allowlist', { chat_id: hook.chatId })
+      reply(res, 403, { error: 'chatId not in allowlist' })
+      return
+    }
+    if (hook.agentId !== undefined && hook.agentId !== DEFAULT_AGENT_ID) {
+      reply(res, 404, { error: `agent '${hook.agentId}' not found` })
+      return
+    }
+    // Proof for the dialog watchdog that the session's hooks work.
+    try {
+      deps.onHookEvent?.(String(hook.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
+    try {
+      const subagent = hook.agent_id !== undefined
+      const promptId = (hook as { prompt_id?: unknown }).prompt_id
+      const turnId = typeof promptId === 'string' && promptId !== '' ? promptId : undefined
+      if (hook.hook_event_name === 'MessageDisplay') {
+        const delta = hook.delta ?? hook.text ?? ''
+        if (delta.length > 0) {
+          deps.liveHooks?.handleDisplayText(hook.chatId, {
+            messageId: hook.message_id ?? hook.session_id,
+            delta,
+            ...(subagent ? { subagent: true } : {}),
+            ...(turnId !== undefined ? { turnId } : {}),
+          })
+        }
+      } else if (!subagent) {
+        deps.liveHooks?.handleCompact(hook.chatId, turnId)
+      }
+    } catch (err) {
+      log.warn('live hook dispatch failed (ignored)', {
+        hook: hook.hook_event_name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
   // Validate schema.
   let payload: WebhookPayload
   try {
@@ -447,7 +525,38 @@ async function handleRequest(
 
   // Branch on payload variant. Discriminator was set by the Zod transform
   // so we don't have to re-sniff fields here.
+  if (payload.kind === 'claude_hook' && payload.hook_source === LIVE_HOOK_SOURCE) {
+    // An event of a live-message feeder. Those feeders exist only for the live
+    // message and fire on far more tool calls than the ordinary ones, so the
+    // event goes to the live message and to nothing else: not to the classic
+    // status bubble or progress card, the HUD, the memory writer or the task
+    // surfaces. With the live message absent or off it is dropped. Always 200:
+    // a hook must never learn about a display problem.
+    // The dialog watchdog still hears it: any hook event proves that the
+    // session's hooks work, whichever feeder sent it.
+    try {
+      deps.onHookEvent?.(String(payload.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
+    try {
+      deps.liveHooks?.handleEvent?.(payload.chatId, toActivityEvent(payload))
+    } catch (err) {
+      log.warn('live feeder dispatch failed (ignored)', {
+        hook: payload.hook_event_name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
   if (payload.kind === 'claude_hook') {
+    try {
+      deps.onHookEvent?.(String(payload.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
     // Capture the latest session facts (transcript_path + model) so /status and
     // the context HUD can read them. transcript_path + session_id ride on every
     // hook; model rides on SessionStart and Stop. Pure in-memory record.
