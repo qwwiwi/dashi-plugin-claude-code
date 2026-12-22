@@ -106,6 +106,21 @@ describe('fingerprint', () => {
     expect(menu(later).fingerprint).toBe(menu(screen('resume')).fingerprint)
   })
 
+  test('resume list: the branch on the second line is part of the fingerprint', () => {
+    const other = screen('resume').replace('22 minutes ago · main · 330.3KB', '22 minutes ago · fix/other · 330.3KB')
+    expect(menu(other).signature).toBe('resume-picker')
+    expect(menu(other).fingerprint).not.toBe(menu(screen('resume')).fingerprint)
+  })
+
+  test('resume list: two conversations with one title that swap places are another dialog', () => {
+    const same = screen('resume').replace('Delete git hooks and reset local settings', 'Touch a.txt file')
+    const swapped = same
+      .replace('22 minutes ago · main · 330.3KB', '22 minutes ago · main · 308.9KB')
+      .replace('24 minutes ago · main · 308.9KB', '24 minutes ago · main · 330.3KB')
+    expect(menu(same).options).toHaveLength(2)
+    expect(menu(swapped).fingerprint).not.toBe(menu(same).fingerprint)
+  })
+
   test('changes with the options', () => {
     const other = screen('model').replace('Sonnet 5.6             Most', 'Sonnet 5.7             Most')
     expect(menu(other).fingerprint).not.toBe(menu(screen('model')).fingerprint)

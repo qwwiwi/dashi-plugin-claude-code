@@ -12,7 +12,7 @@
 //   x     close without a change (Esc)
 
 import type { InlineKeyboardLike } from '../channel/tools.js'
-import { redactSecrets } from '../safety/redact.js'
+import { maskSecrets, redactSecrets } from '../safety/redact.js'
 import { buildKeysKeyboard } from '../telegram/keys-panel-ui.js'
 import type { DialogSignature, MenuDialog } from './detector.js'
 
@@ -150,8 +150,86 @@ export interface ScreenAlert {
 
 // An unknown dialog: its text as the screen shows it, secrets hidden, and the
 // keypad that presses keys in the session. Nothing is guessed from the text.
+// A long line is broken by the terminal at the pane edge, so a secret may
+// stand on the screen in pieces, each on its own line. The rules cannot see
+// it there. They are therefore also run over a copy with every line break
+// (and the indent after it) taken out, once glued and once with one blank,
+// and what they hide in the copy is hidden in the text itself. Only finds
+// that cross a line break are taken from the copy: the rest is the ordinary
+// pass below.
+const LINE_BREAK_RE = /[ \t]*\n[ \t]*/g
+const HIDDEN_LINE = '[REDACTED]'
+
+function wrappedRanges(text: string, glue: string, secrets: ReadonlyArray<string>): Array<[number, number]> {
+  let copy = ''
+  // Position in `text` of every character of the copy.
+  const origin: number[] = []
+  let at = 0
+  const take = (from: number, to: number): void => {
+    for (let i = from; i < to; i++) origin.push(i)
+    copy += text.slice(from, to)
+  }
+  for (const m of text.matchAll(LINE_BREAK_RE)) {
+    take(at, m.index)
+    for (let i = 0; i < glue.length; i++) origin.push(m.index)
+    copy += glue
+    at = m.index + m[0].length
+  }
+  take(at, text.length)
+  const out: Array<[number, number]> = []
+  for (const span of maskSecrets(copy, secrets).hidden) {
+    if (span.end <= span.start) continue
+    const start = origin[span.start]
+    const last = origin[span.end - 1]
+    if (start === undefined || last === undefined) throw new Error('hidden part outside the text')
+    if (text.slice(start, last + 1).includes('\n')) out.push([start, last + 1])
+  }
+  return out
+}
+
+/**
+ * The text of a screen with every secret hidden, including one the terminal
+ * broke over several lines. Runs on the whole text, before any cut.
+ */
+export function redactScreenText(text: string, secrets: ReadonlyArray<string>): string {
+  const clean = text.replace(/\u0000/g, '')
+  let ranges: Array<[number, number]>
+  try {
+    ranges = [...wrappedRanges(clean, '', secrets), ...wrappedRanges(clean, ' ', secrets)]
+  } catch {
+    // The positions could not be mapped back: show nothing of the lines.
+    return clean
+      .split('\n')
+      .map((l) => (l.trim() === '' ? l : HIDDEN_LINE))
+      .join('\n')
+  }
+  ranges.sort((x, y) => x[0] - y[0])
+  let out = ''
+  let at = 0
+  for (const [start, end] of ranges) {
+    if (end <= at) continue
+    const from = Math.max(start, at)
+    out += clean.slice(at, from)
+    // Each line keeps its break and indent, its hidden piece becomes a mask.
+    out += clean
+      .slice(from, end)
+      .split('\n')
+      .map((piece) => {
+        const indent = /^[ \t]*/.exec(piece)![0]
+        return piece.length > indent.length ? `${indent}${HIDDEN_LINE}` : piece
+      })
+      .join('\n')
+    at = end
+  }
+  out += clean.slice(at)
+  return redactSecrets(out, secrets)
+}
+
+const MAX_SCREEN_LINES = 30
+
 export function buildScreenAlert(text: string, secrets: ReadonlyArray<string>): ScreenAlert {
-  let shown = redactSecrets(text, secrets)
+  // Secrets first, on everything; the cuts come after.
+  let shown = redactScreenText(text, secrets).split('\n').slice(-MAX_SCREEN_LINES).join('\n').replace(/^\n+/, '')
   if (shown.length > MAX_SCREEN_CHARS) shown = `…\n${shown.slice(shown.length - MAX_SCREEN_CHARS)}`
   while (escapeHtml(shown).length > MAX_SCREEN_HTML) shown = `…\n${shown.slice(Math.ceil(shown.length / 4))}`
   return {

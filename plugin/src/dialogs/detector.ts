@@ -80,7 +80,9 @@ export type Detection = { kind: 'none' } | MenuDialog | ScreenDialog
 
 const RULE_RE = /^─{40,}$/
 const PROMPT_RE = /^[❯>]/
-const MAX_SCREEN_LINES = 30
+// Far more than a pane shows. The alert cuts to its own length after the
+// secrets are hidden (ui.ts), so the cut never splits one.
+const MAX_SCREEN_LINES = 400
 const HINT_LINES = 12
 const MAX_OPTIONS = 9
 
@@ -263,6 +265,7 @@ function matchResumePicker(s: Screen): Draft | null {
   // One group line (the project) may stand before the list.
   if (i + 1 < c.length && !RESUME_META_RE.test(c[i + 1]!)) i++
   const options: DialogOption[] = []
+  const metas: string[][] = []
   let cursor = -1
   while (i + 1 < c.length && RESUME_META_RE.test(c[i + 1]!)) {
     const m = /^\s{2}(❯ | {2})(\S.*)$/.exec(c[i]!)
@@ -272,7 +275,17 @@ function matchResumePicker(s: Screen): Draft | null {
       cursor = options.length
     }
     options.push({ label: clipLabel(m[2]!), raw: m[2]! })
+    metas.push(c[i + 1]!.trim().split(' · '))
     i += 2
+  }
+  // The fingerprint takes the second line too, or two conversations with one
+  // title could swap places unnoticed. The age is left out (it ticks), and so
+  // is the size (it grows while that conversation runs) unless title and
+  // branch together still name two rows.
+  const keys = options.map((o, k) => `${o.raw}\n${metas[k]!.slice(1, -1).join(' · ')}`)
+  for (let k = 0; k < options.length; k++) {
+    const twin = keys.indexOf(keys[k]!) !== k || keys.lastIndexOf(keys[k]!) !== k
+    options[k]!.raw = twin ? `${keys[k]}\n${metas[k]![metas[k]!.length - 1]}` : keys[k]!
   }
   if (options.length < 1 || options.length > MAX_OPTIONS || cursor === -1) return null
   const footer = c.slice(i).map((l) => l.trim()).join(' ')
