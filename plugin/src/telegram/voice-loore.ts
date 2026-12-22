@@ -12,6 +12,10 @@ const LOORE_TRANSCRIBE_URL = 'https://mcp.loore.ai/v1/audio-transcribe'
 const LOORE_KEYS_URL = 'https://app.loore.ai/cabinet/management-keys'
 const LOORE_TIMEOUT_MS = 120_000
 
+// Fixed reasons for the agent that are also needed outside this file.
+export const LOORE_TOO_LARGE_REASON = 'The audio file is too large for Loore (limit 25 MB)'
+export const LOORE_LOCAL_FAILURE_REASON = 'Could not download or read the voice file. Send the voice message again'
+
 export type LooreModel = 'fast' | 'accurate'
 
 // Values of config.voice.model accepted for Loore. The Groq-style names keep
@@ -43,24 +47,35 @@ export function checkLooreSetup(key: string, configuredModel: string): LooreSetu
   }
   const model = LOORE_MODELS.get(configuredModel)
   if (model === undefined) {
+    // The value is not echoed: it may be a key pasted into the wrong field.
     return {
       ok: false,
-      result: failed(
-        `Unknown voice.model "${configuredModel}" for Loore. Use whisper-large-v3-turbo or whisper-large-v3 (also: fast, accurate)`,
-      ),
+      result: failed(`Unknown voice.model for Loore. Use one of: ${[...LOORE_MODELS.keys()].join(', ')}`),
     }
   }
   return { ok: true, model }
 }
 
+const ERROR_CODE_FIELDS = /^(code|error|error_code|reason)$/
+// Silence may also be reported in `details`.
+const NO_SPEECH_FIELDS = /^(code|error|error_code|reason|details)$/
+const MACHINE_CODE = /^[a-z_]{1,40}$/
+
 // The exact place of the error code inside the envelope is not fixed, so we
 // look for it under the usual names at any shallow depth.
-function hasNoSpeechCode(value: unknown, depth = 0): boolean {
-  if (depth > 4 || typeof value !== 'object' || value === null) return false
-  return Object.entries(value).some(
-    ([name, v]) =>
-      (/^(code|error|error_code|reason)$/.test(name) && v === 'no_speech') || hasNoSpeechCode(v, depth + 1),
-  )
+function findString(
+  value: unknown,
+  fields: RegExp,
+  accept: (candidate: string) => boolean,
+  depth = 0,
+): string | undefined {
+  if (depth > 4 || typeof value !== 'object' || value === null) return undefined
+  for (const [name, v] of Object.entries(value)) {
+    if (fields.test(name) && typeof v === 'string' && accept(v)) return v
+    const nested = findString(v, fields, accept, depth + 1)
+    if (nested !== undefined) return nested
+  }
+  return undefined
 }
 
 // Text of a successful answer: {"status":"ok","result":{"text":"..."}}.
@@ -91,7 +106,7 @@ function httpReason(status: number): string {
     case 403:
       return 'This Loore key has no right to use audio transcription. Check the key or create a new agent key'
     case 413:
-      return 'The audio file is too large for Loore (limit 25 MB)'
+      return LOORE_TOO_LARGE_REASON
     case 428:
       return 'Loore asks the user to confirm this paid call. Nothing was charged; the bot never confirms it by itself'
     case 429:
@@ -133,9 +148,12 @@ export async function transcribeWithLoore(
       if (text !== undefined) return { status: 'ok', transcript: text.trim() }
     }
     // Silent audio is reported as an error and is free: same as an empty transcript.
-    if (hasNoSpeechCode(body)) return { status: 'ok', transcript: '' }
-    // Redact before truncating, so a cut key cannot slip through.
-    const detail = `loore HTTP ${res.status}: ${redactSecrets(raw, [key]).slice(0, 200)}`
+    if (findString(body, NO_SPEECH_FIELDS, (v) => v === 'no_speech') !== undefined) {
+      return { status: 'ok', transcript: '' }
+    }
+    // Status and machine code only: the body may carry the key or the user's words.
+    const code = findString(body, ERROR_CODE_FIELDS, (v) => MACHINE_CODE.test(v))
+    const detail = `loore HTTP ${res.status}${code === undefined ? '' : `: ${code}`}`
     return failed(res.ok ? 'Loore returned an unexpected response' : httpReason(res.status), detail)
   } catch (err) {
     const message = redactSecrets(err instanceof Error ? err.message : String(err), [key])

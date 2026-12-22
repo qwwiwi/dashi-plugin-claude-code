@@ -17,7 +17,12 @@
 
 import { escapeHtmlAttr } from '../format/html.js'
 import { redactSecrets } from '../safety/redact.js'
-import { checkLooreSetup, transcribeWithLoore } from './voice-loore.js'
+import {
+  checkLooreSetup,
+  LOORE_LOCAL_FAILURE_REASON,
+  LOORE_TOO_LARGE_REASON,
+  transcribeWithLoore,
+} from './voice-loore.js'
 import type { AppConfig } from '../config.js'
 
 // ─────────────────────────────────────────────────────────────────────
@@ -325,6 +330,8 @@ export async function maybeTranscribeVoice(
   const { service, key } = selected
   const loore = service === 'loore' ? checkLooreSetup(key, config.voice.model) : undefined
   if (loore && !loore.ok) return loore.result
+  // Agent-facing reason: Loore only, Groq results stay without it.
+  const looreReason = (userError: string): { userError?: string } => (loore ? { userError } : {})
 
   // Size guard BEFORE download. `input.size` is the Telegram-reported
   // file size and is reliable for voice/audio attachments.
@@ -332,6 +339,7 @@ export async function maybeTranscribeVoice(
     return {
       status: 'skipped',
       errorMessage: `file too large for whisper (${input.size} > ${VOICE_MAX_BYTES} bytes)`,
+      ...looreReason(LOORE_TOO_LARGE_REASON),
     }
   }
 
@@ -345,6 +353,7 @@ export async function maybeTranscribeVoice(
       return {
         status: 'skipped',
         errorMessage: `file too large for whisper (${downloaded.size} > ${VOICE_MAX_BYTES} bytes)`,
+        ...looreReason(LOORE_TOO_LARGE_REASON),
       }
     }
 
@@ -378,6 +387,8 @@ export async function maybeTranscribeVoice(
     return {
       status: 'failed',
       errorMessage: redactSecrets(raw, [key]),
+      // Fixed text: the exception may quote a file URL with the bot token.
+      ...looreReason(LOORE_LOCAL_FAILURE_REASON),
     }
   }
 }

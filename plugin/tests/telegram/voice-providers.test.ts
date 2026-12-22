@@ -154,12 +154,14 @@ describe('Loore request', () => {
     })
   }
 
-  for (const model of ['distil-whisper', 'constructor']) {
-    test(`unknown model ${model} → clear error, no download, no request`, async () => {
+  for (const model of ['distil-whisper', 'constructor', LOORE_KEY, 'pasted-secret-0000']) {
+    test(`unknown model ${model} → accepted values listed, the value not echoed`, async () => {
       const r = await run({ LOORE_API_KEY: LOORE_KEY }, cfg({ model }))
       expect(r.result.status).toBe('failed')
-      expect(r.result.userError).toContain('voice.model')
-      expect(r.result.userError).toContain(model)
+      expect(r.result.userError).toBe(
+        'Unknown voice.model for Loore. Use one of: whisper-large-v3-turbo, whisper-large-v3, fast, accurate',
+      )
+      expect(JSON.stringify(r.result)).not.toContain(model)
       expect(r.calls).toHaveLength(0)
       expect(r.downloads).toBe(0)
     })
@@ -182,15 +184,19 @@ describe('Loore request', () => {
     expect(r.downloads).toBe(0)
   })
 
-  test('over 25 MB by metadata → skipped before download', async () => {
+  const tooLarge = 'The audio file is too large for Loore (limit 25 MB)'
+
+  test('over 25 MB by metadata → skipped before download, with the reason', async () => {
     const r = await run({ LOORE_API_KEY: LOORE_KEY }, cfg(), { size: 25 * MB + 1 })
     expect(r.result.status).toBe('skipped')
+    expect(r.result.userError).toBe(tooLarge)
     expect(r.downloads).toBe(0)
   })
 
-  test('over 25 MB after download → skipped before upload', async () => {
+  test('over 25 MB after download → skipped before upload, with the reason', async () => {
     const r = await run({ LOORE_API_KEY: LOORE_KEY }, cfg(), { downloadedSize: 25 * MB + 1 })
     expect(r.result.status).toBe('skipped')
+    expect(r.result.userError).toBe(tooLarge)
     expect(r.calls).toHaveLength(0)
   })
 })
@@ -258,6 +264,48 @@ describe('Loore responses', () => {
     })
   }
 
+  const words = 'call mom about the money'
+  const splitKey = 'loore_live_FAKEFAKE fakefake0000'
+  const escapedKey = 'loore_live_FAKE\\u0046AKEfakefake0000'
+  for (const [name, status, body, logged] of [
+    ['live bad key answer', 401, '{"status":"error","error":"unauthorized"}', 'loore HTTP 401: unauthorized'],
+    [
+      'error.code next to words',
+      402,
+      JSON.stringify({ error: { code: 'insufficient_funds', message: words } }),
+      'loore HTTP 402: insufficient_funds',
+    ],
+    ['error_code', 403, JSON.stringify({ error_code: 'forbidden', note: words }), 'loore HTTP 403: forbidden'],
+    ['reason', 429, JSON.stringify({ reason: 'rate_limited', note: words }), 'loore HTTP 429: rate_limited'],
+    ['issues[].code', 422, JSON.stringify({ issues: [{ code: 'bad_audio' }] }), 'loore HTTP 422: bad_audio'],
+    ['code of 40 characters', 400, JSON.stringify({ code: 'a'.repeat(40) }), `loore HTTP 400: ${'a'.repeat(40)}`],
+    ['code of 41 characters', 400, JSON.stringify({ code: 'a'.repeat(41) }), 'loore HTTP 400'],
+    ['words in error', 400, JSON.stringify({ error: words }), 'loore HTTP 400'],
+    ['key in code', 400, JSON.stringify({ code: LOORE_KEY }), 'loore HTTP 400'],
+    ['split key', 401, JSON.stringify({ error: splitKey, detail: splitKey }), 'loore HTTP 401'],
+    ['escaped key', 401, `{"detail":"Bearer ${escapedKey}"}`, 'loore HTTP 401'],
+    ['unknown field', 400, JSON.stringify({ message: 'secret_word' }), 'loore HTTP 400'],
+    ['not JSON', 500, `${words} ${splitKey}`, 'loore HTTP 500'],
+    ['unexpected 200', 200, JSON.stringify({ status: 'ok', result: { words } }), 'loore HTTP 200'],
+  ] as const) {
+    test(`log diagnostic has no body: ${name}`, async () => {
+      const r = await run(loore, cfg(), { respond: () => new Response(body, { status }) })
+      expect(r.result.status).toBe('failed')
+      expect(r.result.errorMessage).toBe(logged)
+    })
+  }
+
+  for (const [name, body] of [
+    ['issues[].details', { status: 'error', issues: [{ details: 'no_speech' }] }],
+    ['details string', { status: 'error', details: 'no_speech' }],
+    ['issues[].code', { status: 'error', issues: [{ code: 'no_speech' }] }],
+  ] as const) {
+    test(`silence reported in ${name} → ok with empty text`, async () => {
+      const r = await run(loore, cfg(), { respond: json(422, body) })
+      expect(r.result).toEqual({ status: 'ok', transcript: '' })
+    })
+  }
+
   test('request timeout → failed, no retry', async () => {
     const r = await run(loore, cfg(), {
       timeoutMs: 20,
@@ -284,20 +332,32 @@ describe('Loore responses', () => {
     expect(r.result.errorMessage).not.toContain(other)
   })
 
-  test('download error → key redacted', async () => {
-    const result = await media.maybeTranscribeVoice(
-      {
-        fileId: 'v',
-        downloadFile: async () => {
-          throw new Error(`disk full near ${LOORE_KEY}`)
+  const localReason = 'Could not download or read the voice file. Send the voice message again'
+  const fileUrl = 'https://api.telegram.org/file/bot123456789:AAH-fake_bot_token/voice/file_1.oga'
+
+  for (const [name, broken] of [
+    ['download', 'downloadFile'],
+    ['read', 'readFile'],
+  ] as const) {
+    test(`${name} error → fixed reason for the agent, key redacted in the log`, async () => {
+      const boom = async (): Promise<never> => {
+        throw new Error(`disk full near ${LOORE_KEY} while fetching ${fileUrl}`)
+      }
+      const result = await media.maybeTranscribeVoice(
+        {
+          fileId: 'v',
+          downloadFile: async () => ({ path: '/tmp/inbox/voice.oga' }),
+          [broken]: boom,
         },
-      },
-      cfg(),
-      loore,
-    )
-    expect(result.status).toBe('failed')
-    expect(result.errorMessage).not.toContain(LOORE_KEY)
-  })
+        cfg(),
+        loore,
+      )
+      expect(result.status).toBe('failed')
+      expect(result.userError).toBe(localReason)
+      expect(result.errorMessage).toContain('disk full')
+      expect(result.errorMessage).not.toContain(LOORE_KEY)
+    })
+  }
 })
 
 describe('Groq stays as before', () => {
@@ -315,6 +375,21 @@ describe('Groq stays as before', () => {
       TELEGRAM_STATE_DIR: stateDir,
       TELEGRAM_ALLOWED_USER_IDS: '42',
     })
+
+  test('Groq failures and oversized files get no transcription_error', async () => {
+    const env = { GROQ_API_KEY: GROQ_KEY }
+    const big = await run(env, cfg(), { size: 25 * MB + 1 })
+    expect(big.result).toEqual({
+      status: 'skipped',
+      errorMessage: `file too large for whisper (${25 * MB + 1} > ${25 * MB} bytes)`,
+    })
+    const down = await run(env, cfg(), {
+      respond: () => {
+        throw new Error('socket closed')
+      },
+    })
+    expect(down.result).toEqual({ status: 'failed', errorMessage: 'socket closed' })
+  })
 
   test('default provider is auto; loore is a valid explicit value', () => {
     expect(load().voice.provider).toBe('auto')
