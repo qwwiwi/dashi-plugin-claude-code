@@ -3,10 +3,10 @@
 // real Telegram wrappers (reliable → safe → rate-limited) on one fake clock.
 // No network, no tmux.
 
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import type { TelegramApi } from '../../src/channel/tools.js'
 import type { MultichatPolicy } from '../../src/chats/policy-loader.js'
@@ -15,6 +15,7 @@ import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-tele
 import { createReliableTelegramApi } from '../../src/safety/reliable-telegram-api.js'
 import { createRichLatch } from '../../src/safety/rich-latch.js'
 import { createSafeTelegramApi } from '../../src/safety/safe-telegram-api.js'
+import { ContextHud } from '../../src/status/context-hud.js'
 import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from '../../src/status/live-progress.js'
 import { TmuxMirror } from '../../src/status/tmux-mirror.js'
 import { FakeClock, OWNER, bash, flood, liveConfig, silentLog, toolEnd } from './helpers/live-rig.js'
@@ -32,6 +33,7 @@ interface RigOptions {
   stateFile?: string
   chatId?: string
   policy?: MultichatPolicy | null
+  log?: typeof silentLog
 }
 
 function makeRig(opts: RigOptions = {}) {
@@ -106,7 +108,7 @@ function makeRig(opts: RigOptions = {}) {
   let pane = 0
   const mirror = new TmuxMirror({
     api,
-    log: silentLog,
+    log: opts.log ?? silentLog,
     chatId,
     paneTarget: 'test:0.0',
     // The tests drive onPoll themselves.
@@ -116,6 +118,8 @@ function makeRig(opts: RigOptions = {}) {
     mode: 'full_pane',
     hideSegments: [],
     now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
     policy: opts.policy ?? null,
     ...mirrorOptionsForLive(config),
   })
@@ -478,6 +482,165 @@ describe('message order', () => {
     const lastLive = rig.of('live', 'sendMessage').at(-1)!
     expect(lastLive.id).toBeGreaterThan(lastMirror.id)
     await rig.mirror.stop()
+  })
+})
+
+describe('deferred coexistence work', () => {
+  test('a poll moves the mirror once after repeated HUD bumps use the chat token', async () => {
+    const rig = makeRig({ withMirror: true })
+    const pins: Array<{ id: number; at: number }> = []
+    const hud = new ContextHud({
+      api: {
+        ...rig.api,
+        async pinChatMessage(_chatId, id) { pins.push({ id, at: rig.clock.now() }) },
+        async unpinChatMessage() {},
+      },
+      log: silentLog,
+      sessionInfo: { get: () => ({}) },
+      windowTokens: 200_000,
+      ownerChatIds: [OWNER],
+      stateDir: dirname(rig.stateFile),
+      enabled: true,
+    })
+    const now = spyOn(Date, 'now').mockImplementation(rig.clock.now)
+    await rig.boot()
+    try {
+      const old = rig.mirror.status().messageId!
+      for (let i = 0; i < 2; i++) {
+        const at = rig.clock.now()
+        await hud.bump(OWNER)
+        const sent = rig.wire.find((call) => call.at === at && call.method === 'sendMessage' && call.id !== old)!
+        expect(pins.at(-1)).toEqual({ id: sent.id, at })
+        await rig.mirror.bump()
+        expect(rig.mirror.status().messageId).toBe(old)
+        if (i === 0) await rig.clock.advance(5_000)
+      }
+
+      await rig.clock.advance(1_000)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(2)
+      expect(rig.mirror.status().messageId).not.toBe(old)
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+      await rig.clock.advance(5_000)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(2)
+    } finally {
+      now.mockRestore()
+      await rig.mirror.stop()
+    }
+  })
+
+  test('a bump requested in a known 429 pause runs on the first eligible poll', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    try {
+      const old = rig.mirror.status().messageId!
+      rig.failNext('mirror', 'editMessageText', flood(120))
+      await rig.work(1, 0)
+      expect(rig.mirror.status().pausedUntil).toBe(rig.clock.now() + 120_000)
+      await rig.mirror.bump()
+      await rig.clock.advance(119_999)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(1)
+
+      await rig.clock.advance(1)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(2)
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+    } finally {
+      await rig.mirror.stop()
+    }
+  })
+
+  test('/mirror off retries deletion after an ordinary reply completes', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    const old = rig.mirror.status().messageId!
+    const release = rig.holdNext('reply', 'sendMessage')
+    const reply = rig.api.sendMessage(OWNER, 'reply held', {})
+    try {
+      await rig.clock.advance(0)
+      expect(rig.of('reply', 'sendMessage')).toHaveLength(1)
+      expect(await rig.command('/mirror off')).toContain('<code>off</code>')
+      expect(rig.of('mirror', 'deleteMessage')).toEqual([])
+    } finally {
+      release()
+      await reply
+    }
+    await rig.clock.advance(4_999)
+    expect(rig.of('mirror', 'deleteMessage')).toEqual([])
+    await rig.clock.advance(1)
+    expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+    expect(rig.clock.pendingTimers()).toBe(0)
+    expect(rig.mirror.status().enabled).toBe(false)
+  })
+
+  test('stopped cleanup waits for each 429 pause before retrying', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    const old = rig.mirror.status().messageId!
+    const stoppedAt = rig.clock.now()
+    rig.failNext('mirror', 'deleteMessage', flood(120))
+    rig.failNext('mirror', 'deleteMessage', flood(60))
+    await rig.mirror.stop()
+    await rig.clock.advance(119_999)
+    expect(rig.of('mirror', 'deleteMessage')).toHaveLength(1)
+    await rig.clock.advance(1)
+    expect(rig.of('mirror', 'deleteMessage')).toHaveLength(2)
+    await rig.clock.advance(59_999)
+    expect(rig.of('mirror', 'deleteMessage')).toHaveLength(2)
+    await rig.clock.advance(1)
+    expect(rig.of('mirror', 'deleteMessage').map(({ id, at }) => [id, at - stoppedAt])).toEqual([
+      [old, 0], [old, 120_000], [old, 180_000],
+    ])
+    expect(rig.clock.pendingTimers()).toBe(0)
+  })
+
+  test('stopped cleanup gives up after ten busy retries and an explicit stop can delete the ID', async () => {
+    const warnings: string[] = []
+    const rig = makeRig({ withMirror: true, log: { ...silentLog, warn: (message) => { warnings.push(message) } } })
+    await rig.boot()
+    const old = rig.mirror.status().messageId!
+    const release = rig.holdNext('reply', 'sendMessage')
+    const reply = rig.api.sendMessage(OWNER, 'reply held', {})
+    try {
+      await rig.clock.advance(0)
+      await rig.mirror.stop()
+      await rig.clock.advance(49_999)
+      expect(rig.clock.pendingTimers()).toBe(1)
+      expect(warnings).toEqual([])
+      await rig.clock.advance(1)
+      expect(rig.clock.pendingTimers()).toBe(0)
+      await rig.clock.advance(50_000)
+      expect(warnings).toEqual(['tmux mirror cleanup retries exhausted'])
+    } finally {
+      release()
+      await reply
+    }
+    await rig.mirror.stop()
+    expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+  })
+
+  test('start cancels the stopped cleanup timer and a pending bump', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    const old = rig.mirror.status().messageId!
+    await rig.api.sendMessage(OWNER, 'reply now', {})
+    await rig.mirror.bump()
+    await rig.mirror.stop()
+    expect(rig.clock.pendingTimers()).toBe(1)
+    await rig.clock.advance(1_000)
+    await rig.mirror.start()
+    try {
+      expect(rig.clock.pendingTimers()).toBe(0)
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+      expect(rig.mirror.status().messageId).not.toBe(old)
+      await rig.clock.advance(5_000)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(2)
+    } finally {
+      await rig.mirror.stop()
+    }
   })
 })
 

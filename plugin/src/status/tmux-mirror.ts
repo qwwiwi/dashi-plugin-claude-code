@@ -126,6 +126,8 @@ export interface TmuxMirrorOptions {
   redact?: (text: string) => string
   // Optional: clock override for status timestamps. Default Date.now.
   now?: () => number
+  setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
+  clearTimer?: (handle: NodeJS.Timeout) => void
   // Telegram body cap. Defaults to 4096 — the hard limit on sendMessage.
   maxBodyChars?: number
   // Optional: segment types to hide from the rendered mirror. When
@@ -202,6 +204,8 @@ export const DEFAULT_FORCE_REFRESH_MS = 5 * 60_000
 const EDIT_WINDOW_MS = 60_000
 // Pause applied when Telegram's 429 carried no retry_after.
 const DEFAULT_FLOOD_PAUSE_S = 30
+const CLEANUP_RETRY_MS = 5_000
+const MAX_CLEANUP_RETRIES = 10
 
 // Debounce window for bump(). A burst of inbound messages within this
 // window collapses to a single delete+resend, avoiding both Telegram
@@ -340,6 +344,8 @@ export class TmuxMirror {
   private readonly exec: TmuxExec
   private readonly redact: (text: string) => string
   private readonly now: () => number
+  private readonly setTimer: NonNullable<TmuxMirrorOptions['setTimer']>
+  private readonly clearTimer: NonNullable<TmuxMirrorOptions['clearTimer']>
   private readonly maxBodyChars: number
   private readonly hideSegments: ReadonlyArray<SegmentType>
   private readonly mode: RenderMode
@@ -367,11 +373,14 @@ export class TmuxMirror {
   private lastError: string | undefined
   private lastPollAt: number | undefined
   private lastBumpAt: number | undefined
+  private pendingBump = false
   // In-flight guard: while a poll is processing (capture + send/edit),
   // overlapping calls return early. Combined with hash-dedup this keeps
   // Telegram traffic O(1) per pane change rather than O(N) per poll.
   private activePoll: Promise<void> | undefined
   private stopping: Promise<void> | undefined
+  private cleanupTimer: NodeJS.Timeout | undefined
+  private cleanupInFlight: Promise<void> | undefined
   // Retired messages remain here until Telegram confirms their absence.
   private readonly pendingDeletes = new Set<number>()
   // 429 pause: no Telegram I/O (and no capture) while now() < pausedUntil.
@@ -400,6 +409,8 @@ export class TmuxMirror {
     this.exec = opts.exec ?? defaultTmuxExec
     this.redact = opts.redact ?? ((s) => s)
     this.now = opts.now ?? ((): number => Date.now())
+    this.setTimer = opts.setTimer ?? setTimeout
+    this.clearTimer = opts.clearTimer ?? clearTimeout
     this.maxBodyChars = opts.maxBodyChars ?? 4096
     this.hideSegments = opts.hideSegments ?? DEFAULT_HIDDEN_SEGMENTS
     this.mode = opts.mode ?? 'latest_inbound_only'
@@ -517,7 +528,12 @@ export class TmuxMirror {
   }
 
   async start(): Promise<void> {
+    if (this.cleanupInFlight) {
+      this.cancelCleanupRetry()
+      await this.cleanupInFlight
+    }
     if (this.stopping) await this.stopping
+    this.cancelCleanupRetry()
     if (!this.isMirrorAllowed()) {
       // Policy says no mirror for this chat (typically a public group).
       // Log once on the first start() so an operator can see why the
@@ -582,7 +598,10 @@ export class TmuxMirror {
     if (!this.enabled) return
     if (this.disabled) return
     // During a 429 pause the mirror stays where it is.
-    if (this.isPaused()) return
+    if (this.isPaused()) {
+      if (this.withLiveProgress) this.pendingBump = true
+      return
+    }
     // Debounce: skip if we just bumped. Note: we DO clear the inbound
     // signal even when skipping — the goal is just to coalesce.
     const t = this.now()
@@ -678,6 +697,7 @@ export class TmuxMirror {
     this.enabled = false
     this.disarmTimer()
     if (this.withLiveProgress) {
+      this.pendingBump = false
       // Wait for the accepted ID before taking the cleanup snapshot.
       if (this.stopping) return this.stopping
       this.stopping = this.stopWithLiveProgress()
@@ -706,6 +726,8 @@ export class TmuxMirror {
   }
 
   private async stopWithLiveProgress(): Promise<void> {
+    this.cancelCleanupRetry()
+    if (this.cleanupInFlight) await this.cleanupInFlight
     await this.activePoll?.catch(() => {
       // A failed pane capture cannot prevent cleanup of known IDs.
     })
@@ -713,22 +735,67 @@ export class TmuxMirror {
     this.messageId = undefined
     this.lastHash = undefined
     this.lastRawHash = undefined
-    await this.deletePendingMessages()
+    if (await this.deletePendingMessages()) this.scheduleCleanupRetry(1)
   }
 
-  private async deletePendingMessages(mode: 'cleanup' | 'bump' = 'cleanup'): Promise<void> {
+  private cancelCleanupRetry(): void {
+    if (this.cleanupTimer === undefined) return
+    this.clearTimer(this.cleanupTimer)
+    this.cleanupTimer = undefined
+  }
+
+  private scheduleCleanupRetry(attempt: number): void {
+    const pauseRemaining = this.pausedUntil - this.now()
+    const delay = pauseRemaining > 0 ? pauseRemaining : CLEANUP_RETRY_MS
+    const timer = this.setTimer(() => {
+      this.cleanupInFlight = this.deletePendingMessages('retry').then((retryable) => {
+        // An explicit start or stop may have cancelled this retry during I/O.
+        if (this.cleanupTimer !== timer) return
+        this.cleanupTimer = undefined
+        if (!retryable) return
+        if (attempt < MAX_CLEANUP_RETRIES) {
+          this.scheduleCleanupRetry(attempt + 1)
+        } else {
+          this.log.warn('tmux mirror cleanup retries exhausted', {
+            chat_id: this.chatId,
+            pending_deletes: this.pendingDeletes.size,
+          })
+        }
+      }).catch((err: unknown) => {
+        this.cleanupTimer = undefined
+        this.log.warn('tmux mirror cleanup retry failed', {
+          chat_id: this.chatId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }).finally(() => {
+        this.cleanupInFlight = undefined
+      })
+    }, delay)
+    this.cleanupTimer = timer
+    timer.unref?.()
+  }
+
+  private async deletePendingMessages(mode: 'cleanup' | 'bump' | 'retry' = 'cleanup'): Promise<boolean> {
+    let retryable = false
     for (const id of this.pendingDeletes) {
       try {
         await this.api.deleteMessage(this.chatId, id, PROGRESS_OPTS)
         this.pendingDeletes.delete(id)
       } catch (err) {
-        if (isProgressBusyError(err)) continue
+        if (isProgressBusyError(err)) {
+          retryable = true
+          continue
+        }
         const failure = classifyEditError(err)
         if (failure.kind === 'message_gone') {
           this.pendingDeletes.delete(id)
           continue
         }
-        if (failure.kind === 'flood') this.pauseForFlood(failure.retryAfterSec)
+        if (failure.kind === 'flood') {
+          this.pauseForFlood(failure.retryAfterSec)
+          if (mode === 'retry') return true
+          retryable = true
+        }
         const dropped = mode === 'bump' && failure.kind !== 'flood'
         if (dropped) this.pendingDeletes.delete(id)
         this.log.warn(dropped
@@ -740,6 +807,7 @@ export class TmuxMirror {
         })
       }
     }
+    return retryable
   }
 
   // Disarm the polling interval. Shared by stop() and the
@@ -784,11 +852,19 @@ export class TmuxMirror {
     if ((kind === 'start' || kind === 'cleanup') && this.pendingDeletes.size > 0) {
       await this.deletePendingMessages()
     }
-    if (kind === 'cleanup' || !this.isMirrorAllowed() || !this.enabled || this.disabled || this.isPaused()) return
-    const replace = kind === 'bump'
+    if (kind === 'cleanup' || !this.isMirrorAllowed() || !this.enabled || this.disabled) return
+    if (this.isPaused()) {
+      if (kind === 'bump') this.pendingBump = true
+      return
+    }
+    const replace = kind === 'bump' || (kind === 'poll' && this.pendingBump)
     if (replace && this.pendingDeletes.size > 0) {
-      await this.deletePendingMessages('bump')
-      if (!this.enabled || this.pendingDeletes.size > 0) return
+      const retryable = await this.deletePendingMessages('bump')
+      if (!this.enabled) return
+      if (retryable) {
+        this.pendingBump = true
+        return
+      }
     }
     this.lastPollAt = this.now()
     // Socket flag must precede the tmux command word.
@@ -839,6 +915,10 @@ export class TmuxMirror {
         }
         const previous = this.messageId
         this.messageId = sent.message_id
+        if (replace) {
+          this.pendingBump = false
+          if (kind === 'poll' && this.enabled) this.lastBumpAt = this.now()
+        }
         this.lastHash = h
         this.lastRawHash = rawH
         this.lastShownAt = this.now()
@@ -847,7 +927,9 @@ export class TmuxMirror {
           if (this.enabled) await this.deletePendingMessages()
         }
       } catch (err) {
-        if (!isProgressBusyError(err)) this.handleSendError(err)
+        const busy = isProgressBusyError(err)
+        if (!busy) this.handleSendError(err)
+        if (replace && this.enabled && (busy || this.isPaused())) this.pendingBump = true
       }
       return
     }
