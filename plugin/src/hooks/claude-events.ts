@@ -33,6 +33,9 @@ export interface ToolStartEvent {
   readonly toolInput: Record<string, unknown>
   readonly toolUseId: string
   readonly chatId?: string
+  // True when the hook fired inside a subagent (the payload carried
+  // `agent_id`). Absent for the main session.
+  readonly subagent?: true
 }
 
 export interface ToolEndEvent {
@@ -45,6 +48,7 @@ export interface ToolEndEvent {
   // raw value so the renderer is the single mask point.
   readonly toolResult?: unknown
   readonly chatId?: string
+  readonly subagent?: true
 }
 
 // Phase events flip the status to `reasoning…` without recording a tool
@@ -62,6 +66,7 @@ export interface SessionStartEvent {
 export interface SessionStopEvent {
   readonly kind: 'session_stop'
   readonly chatId?: string
+  readonly subagent?: true
 }
 
 export type ActivityStatusEvent =
@@ -183,6 +188,9 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
     payload.chatId !== undefined && payload.chatId !== ''
       ? { chatId: payload.chatId }
       : {}
+  // A hook that fired inside a subagent carries `agent_id` (common field).
+  const subagentProp: { subagent?: true } =
+    typeof payload.agent_id === 'string' && payload.agent_id !== '' ? { subagent: true } : {}
   switch (payload.hook_event_name) {
     case 'PreToolUse':
       return {
@@ -191,6 +199,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolInput: payload.tool_input,
         toolUseId: payload.tool_use_id,
         ...chatIdProp,
+        ...subagentProp,
       }
     case 'PostToolUse': {
       const event: ToolEndEvent = {
@@ -199,6 +208,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolInput: payload.tool_input,
         toolUseId: payload.tool_use_id,
         ...chatIdProp,
+        ...subagentProp,
       }
       // exactOptionalPropertyTypes: only attach `toolResult` if defined,
       // otherwise the property must be absent — `undefined` is not allowed.
@@ -207,7 +217,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         : event
     }
     case 'Stop':
-      return { kind: 'session_stop', ...chatIdProp }
+      return { kind: 'session_stop', ...chatIdProp, ...subagentProp }
     case 'SessionEnd':
       // Real session end also closes the transient status bubble.
       return { kind: 'session_stop', ...chatIdProp }

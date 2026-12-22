@@ -194,14 +194,53 @@ export async function autonomyReminder(
   }
 }
 
+const LIVE_STEPS_REMINDER =
+  'Live progress: the owner sees each Bash and Agent call as one step line in Telegram. Give every such call a ' +
+  '`description` in Russian: a short human step of at most 80 characters, e.g. «Проверить состояние сервера»; ' +
+  'no commands, paths, file names, ids or addresses in it.'
+
+/**
+ * One line asking for human step descriptions, emitted only while the live
+ * message is on for this direct chat: `live_progress.enabled` in the plugin
+ * config (state dir from the baked TELEGRAM_STATE_DIR) and not switched off
+ * by `/live off` or the TELEGRAM_LIVE_PROGRESS kill switch. FAIL-OPEN: any
+ * missing or unreadable file means no line; it can never gate the turn.
+ */
+export function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  try {
+    const chatId = (env.CHAT_ID ?? '').trim()
+    if (!/^[1-9]\d*$/.test(chatId)) return undefined
+    if (isFalsyEnv(env.TELEGRAM_LIVE_PROGRESS)) return undefined
+    const stateDir = (env.TELEGRAM_STATE_DIR ?? '').trim()
+    if (stateDir === '') return undefined
+    const configPath = env.TELEGRAM_CONFIG_FILE?.trim() || resolve(stateDir, 'config.json')
+    const config: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
+    const live = (config as { live_progress?: { enabled?: unknown } } | null)?.live_progress
+    if (live?.enabled !== true) return undefined
+    try {
+      const state: unknown = JSON.parse(readFileSync(resolve(stateDir, 'live-progress.json'), 'utf8'))
+      if ((state as { switched_off?: unknown } | null)?.switched_off === true) return undefined
+    } catch {
+      // No state file yet: the switch is on.
+    }
+    return LIVE_STEPS_REMINDER
+  } catch {
+    return undefined
+  }
+}
+
 /** Compose the full additionalContext string: channel discipline first, then
- *  the optional autonomy block, then the optional TOV block — each separated by
- *  a blank line. Async because the autonomy block loads its module lazily. */
+ *  the optional live-steps line, the optional autonomy block, then the optional
+ *  TOV block — each separated by a blank line. Async because the autonomy
+ *  block loads its module lazily. */
 export async function composeReminder(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const channel = reminderForChat(env.CHAT_ID)
+  const live = liveStepsReminder(env)
   const autonomy = await autonomyReminder(env)
   const tov = tovReminder(env)
-  return [channel, autonomy, tov].filter((s): s is string => s !== undefined && s.length > 0).join('\n\n')
+  return [channel, live, autonomy, tov]
+    .filter((s): s is string => s !== undefined && s.length > 0)
+    .join('\n\n')
 }
 
 /** The exact stdout envelope Claude Code reads for UserPromptSubmit context. */

@@ -61,6 +61,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
+import { LiveProgress } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
 import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidgetService } from './status/status-widget.js'
@@ -581,7 +582,23 @@ log.info('context hud configured', {
 // per-tool activity in real time. StatusManager owns the transient
 // bubble (cancelled by reply()); ProgressReporter owns a thread that
 // survives. Both fire in parallel from the webhook handler.
-const progressReporter = new ProgressReporter({ telegramApi, config, log })
+//
+// Live message (live-progress.ts): when it is on for a chat it takes the hook
+// events instead of the classic card. Off by default; private owner chat
+// only. A message the previous process left open is folded as interrupted.
+const liveProgress = new LiveProgress({
+  telegramApi,
+  config,
+  log,
+  policy: multichatPolicy ?? null,
+  stateFile: join(statePaths.root, 'live-progress.json'),
+})
+void liveProgress.recoverOrphans().catch((err: unknown) => {
+  log.warn('live progress orphan recovery failed (ignored)', {
+    error: err instanceof Error ? err.message : String(err),
+  })
+})
+const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress })
 
 // TaskMirror (PR-A2, 2026-05-20) — third rolling Telegram message per chat
 // showing Claude's TodoWrite milestones. Independent of the two surfaces
@@ -632,11 +649,20 @@ if (config.tmux_mirror.enabled) {
       redact: (text) => redactSecrets(text, apiSecrets),
       policy: multichatPolicy ?? null,
     })
-    void tmuxMirror.start().catch((err: unknown) => {
-      log.warn('tmux mirror start failed', {
-        error: err instanceof Error ? err.message : String(err),
+    // The live message and the mirror never run together in one chat: with
+    // the live message on, the mirror is built (so `/live off` can start it)
+    // but stays stopped.
+    if (liveProgress.enabledFor(mirrorChatId)) {
+      log.info('tmux mirror not started: the live message is on for this chat', {
+        chat_id: mirrorChatId,
       })
-    })
+    } else {
+      void tmuxMirror.start().catch((err: unknown) => {
+        log.warn('tmux mirror start failed', {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+    }
     // Best-effort cleanup on process exit: delete the rolling message so
     // a stale «terminal mirror» card doesn't sit in the chat forever.
     const shutdownMirror = (): void => {
@@ -1361,6 +1387,8 @@ const handlerDeps: HandlerDeps = {
   watcher: inboundWatcher,
   // Optional /mirror control surface — undefined when tmux_mirror.enabled=false.
   ...(tmuxMirror !== null ? { tmuxMirror } : {}),
+  // Live message: owner-message signal and the /live switch.
+  liveProgress,
   ...(statusWidget !== undefined ? { statusWidget } : {}),
   // Status pin (2026-07-04): re-anchor the pinned card on every inbound owner
   // message, sequenced before the tmux-mirror bump inside handlers.ts.

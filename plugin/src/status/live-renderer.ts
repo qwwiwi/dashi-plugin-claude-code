@@ -1,0 +1,297 @@
+// Live message renderer: pure functions that turn a turn segment (sentences
+// and human-readable steps) into the texts sent to Telegram.
+//
+// Three views of one segment:
+//   * working      HTML, edited in place while the agent works;
+//   * folded rich  one closed <details> line that opens on a tap;
+//   * folded HTML  fallback when rich messages are unavailable.
+//
+// Safety contract: nothing from a tool call reaches the text except a Bash /
+// Agent `description` that passed `isHumanStep` (Russian, short, no command,
+// path, file name, id or address). Everything else maps to a fixed Russian
+// label. Every string also goes through `redactSecrets` before it is escaped.
+
+import { redactSecrets } from '../safety/redact.js'
+
+export interface LiveSentenceItem {
+  readonly kind: 'sentence'
+  readonly text: string
+}
+
+export interface LiveStepItem {
+  readonly kind: 'step'
+  readonly label: string
+  readonly state: 'running' | 'done'
+  // How many consecutive tool calls this line stands for (a repeated fixed
+  // label is shown once with a multiplier).
+  readonly count: number
+  // Tool calls made by a helper (subagent) under this step.
+  readonly subActions: number
+}
+
+export type LiveItem = LiveSentenceItem | LiveStepItem
+
+export interface LiveSegmentView {
+  readonly startedAtMs: number
+  readonly items: ReadonlyArray<LiveItem>
+}
+
+export const INTERRUPTED_TEXT = '<i>Ход работы прерван перезапуском</i>'
+
+// Telegram caps a plain message at 4096 characters; leave headroom for the
+// HTML validator. A rich message allows 32768 UTF-8 bytes and Cyrillic takes
+// two bytes per character.
+const HTML_MAX_CHARS = 4000
+const RICH_MAX_CHARS = 15000
+
+// ─────────────────────────────────────────────────────────────────────
+// Russian counters
+// ─────────────────────────────────────────────────────────────────────
+
+export function pluralRu(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(Math.trunc(n))
+  const mod100 = abs % 100
+  const mod10 = abs % 10
+  if (mod100 >= 11 && mod100 <= 14) return many
+  if (mod10 === 1) return one
+  if (mod10 >= 2 && mod10 <= 4) return few
+  return many
+}
+
+export function stepsCount(n: number): string {
+  return `${n} ${pluralRu(n, 'шаг', 'шага', 'шагов')}`
+}
+
+function actionsCount(n: number): string {
+  return `${n} ${pluralRu(n, 'действие', 'действия', 'действий')}`
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.floor(ms / 1000))
+  if (totalSec < 60) return `${totalSec} сек`
+  const totalMin = Math.floor(totalSec / 60)
+  if (totalMin < 60) return `${totalMin} мин`
+  const hours = Math.floor(totalMin / 60)
+  const minutes = totalMin % 60
+  return minutes === 0 ? `${hours} ч` : `${hours} ч ${minutes} мин`
+}
+
+export function totalSteps(items: ReadonlyArray<LiveItem>): number {
+  let n = 0
+  for (const item of items) if (item.kind === 'step') n += item.count
+  return n
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Step labels
+// ─────────────────────────────────────────────────────────────────────
+
+const LABEL_MAX_CHARS = 80
+const CYRILLIC_RE = /[А-Яа-яЁё]/
+// Characters that only a command, a path, an assignment or markup needs.
+const FORBIDDEN_CHARS_RE = /[\n\r\t/\\`=$@~|;&{}[\]<>*#^]/
+// A run that long is a token, a hash or an identifier, never a word.
+const LONG_RUN_RE = /[A-Za-z0-9_]{24,}/
+// Five digits in a row: an id, a port with a prefix, a date stamp.
+const DIGIT_RUN_RE = /\d{5,}/
+// Latin letters mixed with digits (a commit hash, a job id, a version tag).
+const MIXED_TOKEN_RE = /(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}/
+// name.ext / host.tld: a file name or an address.
+const DOTTED_NAME_RE = /[A-Za-z0-9_-]+\.[A-Za-z]{1,10}(?![А-Яа-яЁё])/
+// Dotted numbers: an IP address or a long version.
+const DOTTED_NUMBER_RE = /\d+\.\d+\.\d+/
+// A command-line flag.
+const FLAG_RE = /(^|\s)--?[A-Za-z]/
+
+/** True when `text` reads as a human step in Russian and carries nothing technical. */
+export function isHumanStep(text: string): boolean {
+  if (text.length === 0 || text.length > LABEL_MAX_CHARS) return false
+  if (!CYRILLIC_RE.test(text)) return false
+  if (FORBIDDEN_CHARS_RE.test(text)) return false
+  if (LONG_RUN_RE.test(text)) return false
+  if (DIGIT_RUN_RE.test(text)) return false
+  if (MIXED_TOKEN_RE.test(text)) return false
+  if (DOTTED_NAME_RE.test(text)) return false
+  if (DOTTED_NUMBER_RE.test(text)) return false
+  if (FLAG_RE.test(text)) return false
+  // A redaction hit means the text carried something secret-shaped.
+  if (redactSecrets(text) !== text) return false
+  return true
+}
+
+function humanDescription(toolInput: Record<string, unknown>): string | undefined {
+  const raw = toolInput.description
+  if (typeof raw !== 'string') return undefined
+  const text = raw.trim()
+  return isHumanStep(text) ? text : undefined
+}
+
+const FIXED_LABELS: Readonly<Record<string, string>> = {
+  Edit: 'Правлю файл',
+  Write: 'Правлю файл',
+  MultiEdit: 'Правлю файл',
+  NotebookEdit: 'Правлю файл',
+  WebFetch: 'Читаю страницу',
+  WebSearch: 'Ищу в интернете',
+  TaskCreate: 'Записать задачу',
+  TaskUpdate: 'Обновляю задачу',
+  TodoWrite: 'Обновляю план',
+  Skill: 'Открываю инструкцию',
+}
+
+export const STEP_LABEL_COMMAND = 'Выполняю команду'
+export const STEP_LABEL_HELPER = 'Поручаю помощнику'
+export const STEP_LABEL_UNKNOWN = 'Выполняю действие'
+export const STEP_LABEL_COMPACT = 'Сжимаю контекст'
+
+export function isHelperTool(toolName: string): boolean {
+  return toolName === 'Agent' || toolName === 'Task'
+}
+
+/**
+ * The line shown for one tool call. Reads `description` of Bash / Agent only
+ * and only when it passes `isHumanStep`; never the command, a file name, an
+ * id or the tool output.
+ */
+export function stepLabel(toolName: string, toolInput: Record<string, unknown>): string {
+  if (toolName === 'Bash') return humanDescription(toolInput) ?? STEP_LABEL_COMMAND
+  if (isHelperTool(toolName)) return humanDescription(toolInput) ?? STEP_LABEL_HELPER
+  const fixed = FIXED_LABELS[toolName]
+  if (fixed !== undefined) return fixed
+  if (toolName.startsWith('mcp__dashi-gbrain__')) return 'Записываю в память'
+  return STEP_LABEL_UNKNOWN
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Escaping
+// ─────────────────────────────────────────────────────────────────────
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function safeHtml(text: string): string {
+  return escapeHtml(redactSecrets(oneLine(text)))
+}
+
+// Rich messages are parsed as markdown with inline HTML: neutralise both.
+function safeMarkdown(text: string): string {
+  const escaped = escapeHtml(redactSecrets(oneLine(text))).replace(/([\\*_[\]`~|])/g, '\\$1')
+  // A paragraph must not start a markdown block (heading, quote, list).
+  return escaped.replace(/^(#|\+|-|\d+[.)])/, '\\$1')
+}
+
+function stepText(item: LiveStepItem): string {
+  let text = item.label
+  if (item.count > 1) text += ` ×${item.count}`
+  if (item.subActions > 0) text += ` · помощник: ${actionsCount(item.subActions)}`
+  return text
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Views
+// ─────────────────────────────────────────────────────────────────────
+
+// Render with the oldest `dropped` items summarised, growing `dropped` until
+// the text fits. The newest part of a long turn is what the owner wants.
+function fitToLimit(
+  items: ReadonlyArray<LiveItem>,
+  limit: number,
+  render: (shown: ReadonlyArray<LiveItem>, droppedSteps: number, anyDropped: boolean) => string,
+): string {
+  let dropped = 0
+  for (;;) {
+    const hidden = items.slice(0, dropped)
+    const text = render(items.slice(dropped), totalSteps(hidden), dropped > 0)
+    if (text.length <= limit || dropped >= items.length) return text.slice(0, limit)
+    dropped += Math.max(1, Math.ceil((items.length - dropped) / 8))
+  }
+}
+
+function earlierLine(droppedSteps: number): string {
+  return droppedSteps > 0 ? `… раньше: ${stepsCount(droppedSteps)}` : '…'
+}
+
+/** The message while the agent works (HTML parse mode). */
+export function renderWorking(view: LiveSegmentView, nowMs: number): string {
+  const steps = totalSteps(view.items)
+  const elapsed = formatDuration(nowMs - view.startedAtMs)
+  const footer = steps > 0
+    ? `<i>работаю · ${stepsCount(steps)} · ${elapsed}</i>`
+    : `<i>работаю · ${elapsed}</i>`
+
+  return fitToLimit(view.items, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+    const lines: string[] = []
+    if (anyDropped) lines.push(`<i>${earlierLine(droppedSteps)}</i>`)
+    let doneRun: LiveStepItem[] = []
+    const flushDone = (): void => {
+      if (doneRun.length === 0) return
+      const count = doneRun.reduce((sum, s) => sum + s.count, 0)
+      const body = doneRun.map((s) => `✓ ${safeHtml(stepText(s))}`).join('\n')
+      lines.push(`<blockquote expandable><b>${stepsCount(count)}</b>\n${body}</blockquote>`)
+      doneRun = []
+    }
+    for (const item of shown) {
+      if (item.kind === 'step' && item.state === 'done') {
+        doneRun.push(item)
+        continue
+      }
+      flushDone()
+      if (item.kind === 'sentence') lines.push(safeHtml(item.text))
+      else lines.push(`<i>▸ ${safeHtml(stepText(item))}</i>`)
+    }
+    flushDone()
+    lines.push('', footer)
+    return lines.join('\n')
+  })
+}
+
+function foldedTitle(view: LiveSegmentView, nowMs: number): string {
+  const steps = totalSteps(view.items)
+  const elapsed = formatDuration(nowMs - view.startedAtMs)
+  return steps > 0 ? `Ход работы: ${stepsCount(steps)}, ${elapsed}` : `Ход работы: ${elapsed}`
+}
+
+/** The folded message as a rich (markdown) body: one closed details line. */
+export function renderFoldedRich(view: LiveSegmentView, nowMs: number): string {
+  const title = foldedTitle(view, nowMs)
+  return fitToLimit(view.items, RICH_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+    const blocks: string[] = []
+    if (anyDropped) blocks.push(earlierLine(droppedSteps))
+    let list: string[] = []
+    const flushList = (): void => {
+      if (list.length === 0) return
+      blocks.push(list.join('\n'))
+      list = []
+    }
+    for (const item of shown) {
+      if (item.kind === 'step') {
+        list.push(`- ${safeMarkdown(stepText(item))}`)
+        continue
+      }
+      flushList()
+      blocks.push(safeMarkdown(item.text))
+    }
+    flushList()
+    return [`<details><summary>${safeHtml(title)}</summary>`, ...blocks, '</details>'].join('\n\n')
+  })
+}
+
+/** The folded message as plain HTML: a bold header and one expandable quote. */
+export function renderFoldedHtml(view: LiveSegmentView, nowMs: number): string {
+  const title = foldedTitle(view, nowMs)
+  return fitToLimit(view.items, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
+    const lines: string[] = []
+    if (anyDropped) lines.push(earlierLine(droppedSteps))
+    for (const item of shown) {
+      lines.push(item.kind === 'step' ? `✓ ${safeHtml(stepText(item))}` : safeHtml(item.text))
+    }
+    const header = `<b>${safeHtml(title)}</b>`
+    if (lines.length === 0) return header
+    return `${header}\n<blockquote expandable>${lines.join('\n')}</blockquote>`
+  })
+}

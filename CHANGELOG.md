@@ -16,6 +16,23 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [Unreleased]
 
 ### Added
+- Live message (`live_progress`, off by default; `plugin/docs/live-progress.md`):
+  instead of a raw piece of terminal the owner sees one silent Telegram message
+  per turn segment with short human-readable steps in Russian, edited in place
+  and folded into one line («Ход работы: 3 шага, 3 мин», opens on a tap) when
+  the agent replies, the owner writes again, or the turn ends; a short segment
+  is deleted. Steps come from `PreToolUse`: a Bash / Agent `description` is
+  shown only when it is a Russian human step with nothing technical in it,
+  every other call gets a fixed label, so a command, path, file name, id,
+  address or tool output never reaches the message. Private owner chat only
+  (multichat: policy flag `live_progress: true`). Flood rules: an edit only when
+  the content changed, at least 6 s apart, at most 6 a minute and 90 an hour;
+  every call is a background call, and a 429 pauses the message for the real
+  `retry_after` without a retry. Runtime switch `/live on|off`; the live message
+  and the terminal mirror never run together in one chat; kill switch
+  `TELEGRAM_LIVE_PROGRESS=0`. A message left open by a plugin restart is folded
+  as «Ход работы прерван перезапуском» at the next start. While it is on, the
+  channel reminder asks the agent for Russian step descriptions.
 - Doctor: process-level channel checks (`channel-single-claude`,
   `channel-dev-channels`, `channel-plugin-process`, `channel-webhook-owner`,
   `channel-mcp-log`) for a channel session that looks alive but loses inbound:

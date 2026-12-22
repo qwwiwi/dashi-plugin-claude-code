@@ -42,6 +42,7 @@
 import type { Logger } from '../log.js'
 import type {
   AnswerGuestQueryOpts,
+  BackgroundCallOpts,
   ChatAction,
   DownloadResult,
   EditOpts,
@@ -346,7 +347,18 @@ export function createRateLimitedTelegramApi(
       chatId: string,
       messageId: number,
       rawMarkdown: string,
+      richEditOpts?: BackgroundCallOpts,
     ) {
+      // A background rich edit (the live message fold) obeys the flood gate
+      // like a background editMessageText: skipped while the gate is closed,
+      // one attempt, and its own 429 closes the gate.
+      if (richEditOpts?.background === true) {
+        return withRetry(
+          'editRichMessage',
+          () => raw.editRichMessage(chatId, messageId, rawMarkdown),
+          'background',
+        )
+      }
       // Edits target a message already on screen — they do not create a new
       // one, so they do not go through the per-chat send queue. Pass straight
       // through, exactly like editMessageText does.
@@ -424,8 +436,16 @@ export function createRateLimitedTelegramApi(
       return raw.downloadFile(fileId, destDir)
     },
 
-    async deleteMessage(chatId: string, messageId: number): Promise<void> {
-      return withRetry('deleteMessage', () => raw.deleteMessage(chatId, messageId))
+    async deleteMessage(
+      chatId: string,
+      messageId: number,
+      deleteOpts?: BackgroundCallOpts,
+    ): Promise<void> {
+      return withRetry(
+        'deleteMessage',
+        () => raw.deleteMessage(chatId, messageId),
+        deleteOpts?.background === true ? 'background' : 'normal',
+      )
     },
 
     async answerGuestQuery(

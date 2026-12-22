@@ -429,8 +429,39 @@ export const AppConfigSchema = z.object({
       })
     }
   }).optional(),
+  // Live message: one silent Telegram message per turn segment with short
+  // human-readable steps, edited in place and folded into one line when the
+  // segment closes. Private owner chat only. Default OFF. OPTIONAL block (no
+  // `.default({})`), like `status_widget`, so existing config literals stay
+  // valid; read it through `resolveLiveProgressConfig`.
+  //   min_edit_interval_ms / max_edits_per_min / max_edits_per_hour: the
+  //     flood rules (an edit only when the content changed, never on a timer).
+  //   fold_min_steps / fold_min_sec: a closed segment folds into one line when
+  //     it reached either threshold and is deleted otherwise.
+  // Kill switch: env TELEGRAM_LIVE_PROGRESS with a falsy value (0/false/no/off).
+  live_progress: z.object({
+    enabled: z.boolean().default(false),
+    min_edit_interval_ms: z.number().int().nonnegative().default(6000),
+    max_edits_per_min: z.number().int().positive().default(6),
+    max_edits_per_hour: z.number().int().positive().default(90),
+    fold_min_steps: z.number().int().positive().default(3),
+    fold_min_sec: z.number().int().nonnegative().default(30),
+  }).optional(),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
+export type LiveProgressConfig = NonNullable<AppConfig['live_progress']>
+
+// The live message settings with defaults applied (the block is optional).
+export function resolveLiveProgressConfig(config: AppConfig): LiveProgressConfig {
+  return config.live_progress ?? {
+    enabled: false,
+    min_edit_interval_ms: 6000,
+    max_edits_per_min: 6,
+    max_edits_per_hour: 90,
+    fold_min_steps: 3,
+    fold_min_sec: 30,
+  }
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // RuntimeEnv — environment variables that can override config.json
@@ -513,6 +544,13 @@ export const RuntimeEnvSchema = z.object({
   // CSV chat-id parsing used for the allowlist; stored as strings to match
   // the inbound <channel chat_id="…"> form the reply tool compares against.
   TELEGRAM_RICH_MESSAGES_PER_CHAT_OPT_OUT: z.string().optional(), // CSV
+  // Live message kill switch: a falsy value (0/false/no/off) forces
+  // live_progress.enabled=false. Any other value changes nothing: the
+  // feature is switched on only in config.json.
+  TELEGRAM_LIVE_PROGRESS: z
+    .string()
+    .transform((v) => !/^(0|false|no|off)$/i.test(v.trim()))
+    .optional(),
 })
 export type RuntimeEnv = z.infer<typeof RuntimeEnvSchema>
 
@@ -709,6 +747,14 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     richMessages.perChatOptOut = parseCsvChatIds(parsedEnv.TELEGRAM_RICH_MESSAGES_PER_CHAT_OPT_OUT).map(String)
   }
   if (Object.keys(richMessages).length > 0) merged.richMessages = richMessages
+
+  // Live message kill switch: env can only turn it OFF.
+  if (parsedEnv.TELEGRAM_LIVE_PROGRESS === false) {
+    const liveProgress = (merged.live_progress && typeof merged.live_progress === 'object'
+      ? merged.live_progress
+      : {}) as Record<string, unknown>
+    merged.live_progress = { ...liveProgress, enabled: false }
+  }
 
   if (merged.allowed_user_ids === undefined || (Array.isArray(merged.allowed_user_ids) && merged.allowed_user_ids.length === 0)) {
     throw new Error('owner ID not configured: set allowed_user_ids in config.json or TELEGRAM_ALLOWED_USER_IDS (comma-separated positive Telegram user IDs); implicit owner access has been removed')
