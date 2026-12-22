@@ -56,7 +56,7 @@ describe('programSpans', () => {
   const words = (c: string): string[] => programSpans(c).map((s) => c.slice(s.start, s.end))
   test('finds the program of every part of a command', () => {
     expect(words('ls -la /x')).toEqual(['ls'])
-    expect(words('A=1 B="x y" sudo -n run --x | tee f; done2 && (inner a)')).toEqual(['run', 'tee', 'done2', 'inner'])
+    expect(words('A=1 B="x y" sudo -n run --x | tee f; done2 && (inner a)')).toEqual(['sudo', 'run', 'tee', 'done2', 'inner'])
     expect(words('echo "a; b && c $(sub x) d" \'e; f\' next')).toEqual(['echo', 'sub'])
     expect(words('x=$(sub y) prog')).toEqual(['sub', 'prog'])
     expect(words("# don't\ncmd `sub`")).toEqual(['cmd', 'sub'])
@@ -131,6 +131,12 @@ describe('programSpans: wrappers with option values, redirects, function bodies 
   test('the program in a function body', () => {
     expect(words('f() { ./prog a; }; f')).toContain('./prog')
     expect(words('function g { ./other; }')).toContain('./other')
+  })
+
+  test('the wrapper itself is a program word', () => {
+    for (const w of ['sudo', 'doas', 'env', 'exec', 'nice', 'ionice', 'xargs', 'timeout', 'stdbuf', 'setsid', 'chrt', 'taskset', 'nohup', 'command', 'time']) {
+      expect(words(`${w} ./prog`)).toEqual([w, './prog'])
+    }
   })
 
   test('a keyword takes no option value: only the next word is the program', () => {

@@ -11,11 +11,12 @@ export interface Span {
   readonly end: number
 }
 
-// Words in front of a command that are not the command itself. After one of
+// Shell words in front of a command that run nothing themselves. After one of
 // them the next word that is not an option is the program.
-const PREFIX_WORDS = new Set([
-  'nohup', 'command', 'time', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{',
-])
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'])
+// Programs that run the next one. They are program words themselves (a hidden
+// `nohup` or `nice` hides what runs), and the next one is a program too.
+const PREFIX_PROGRAMS = new Set(['nohup', 'command', 'time'])
 // Wrappers whose options take values (`sudo -u user prog`, `exec -a name
 // prog`, `nice -n 10 prog`): which word is the program cannot be told without
 // knowing every option, so every word up to the separator counts as one.
@@ -68,12 +69,13 @@ export function programSpans(command: string): Span[] {
     if (!cur.expectProgram) return
     const word = command.slice(start, end)
     if (ASSIGNMENT_RE.test(word)) return
-    if (WRAPPER_WORDS.has(word)) {
+    if (WRAPPER_WORDS.has(word) || PREFIX_PROGRAMS.has(word)) {
+      spans.push({ start, end })
       cur.afterPrefix = true
-      cur.wrapper = true
+      if (WRAPPER_WORDS.has(word)) cur.wrapper = true
       return
     }
-    if (PREFIX_WORDS.has(word)) {
+    if (KEYWORDS.has(word)) {
       cur.afterPrefix = true
       return
     }

@@ -315,6 +315,16 @@ describe('permission card: the last review notes', () => {
     expect(card.html).toContain('Часть текста скрыта')
   })
 
+  test('a hidden wrapper name gets no card either', () => {
+    for (const wrapper of ['nice', 'sudo', 'xargs', 'nohup']) {
+      const card = buildPermissionGateCard(
+        { toolName: 'Bash', preview: `${wrapper} ./run.sh --all --target staging`, reason: '' },
+        [wrapper],
+      )
+      expect(card.unreviewable).toBe(true)
+    }
+  })
+
   test('N3: a hidden program name after `sudo -u user` gets no card', () => {
     const command = 'sudo -u deploy ./run_integration_tests_nightly_build.sh --all'
     expect(buildPermissionGateCard({ toolName: 'Bash', preview: command, reason: '' }, []).unreviewable).toBe(true)
