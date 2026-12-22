@@ -305,6 +305,86 @@ describe('switches with with_mirror', () => {
   })
 })
 
+describe('pending mirror deletions on bump', () => {
+  test('the next bump retries a failed deletion before moving the mirror', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    try {
+      const old = rig.mirror.status().messageId
+      rig.failNext('mirror', 'deleteMessage', new Error('network error'))
+      await rig.ownerMessage()
+      const current = rig.mirror.status().messageId
+      expect(current).not.toBe(old)
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+
+      await rig.clock.advance(2_000)
+      await rig.mirror.onPoll()
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old])
+
+      const before = rig.of('mirror').length
+      await rig.ownerMessage()
+      const moved = rig.mirror.status().messageId
+      expect(moved).not.toBe(current)
+      expect(rig.of('mirror').slice(before).map(({ method, id }) => [method, id])).toEqual([
+        ['deleteMessage', old],
+        ['sendMessage', moved],
+        ['deleteMessage', current],
+      ])
+    } finally {
+      await rig.mirror.stop()
+    }
+  })
+
+  test('the next bump moves the mirror and forgets a deletion refused twice', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    const old = rig.mirror.status().messageId
+    const refusal = Object.assign(new Error("Bad Request: message can't be deleted"), { error_code: 400 })
+    try {
+      rig.failNext('mirror', 'deleteMessage', refusal)
+      await rig.ownerMessage()
+      const current = rig.mirror.status().messageId
+      expect(current).not.toBe(old)
+
+      await rig.clock.advance(2_000)
+      rig.failNext('mirror', 'deleteMessage', refusal)
+      await rig.ownerMessage()
+      expect(rig.mirror.status().messageId).not.toBe(current)
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old, old, current])
+    } finally {
+      await rig.mirror.stop()
+    }
+    expect(rig.of('mirror', 'deleteMessage').filter((call) => call.id === old)).toHaveLength(2)
+  })
+
+  test('a 429 on the retry keeps the pending deletion and skips the bump', async () => {
+    const rig = makeRig({ withMirror: true })
+    await rig.boot()
+    try {
+      const old = rig.mirror.status().messageId
+      rig.failNext('mirror', 'deleteMessage', new Error('network error'))
+      await rig.ownerMessage()
+      const current = rig.mirror.status().messageId
+      const sent = rig.of('mirror', 'sendMessage').length
+
+      await rig.clock.advance(2_000)
+      rig.failNext('mirror', 'deleteMessage', flood(120))
+      await rig.ownerMessage()
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old, old])
+      expect(rig.mirror.status().pausedUntil).toBe(rig.clock.now() + 120_000)
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(sent)
+      expect(rig.mirror.status().messageId).toBe(current)
+
+      await rig.clock.advance(120_000)
+      await rig.ownerMessage()
+      expect(rig.of('mirror', 'deleteMessage').map((call) => call.id)).toEqual([old, old, old, current])
+      expect(rig.of('mirror', 'sendMessage')).toHaveLength(sent + 1)
+    } finally {
+      await rig.mirror.stop()
+    }
+  })
+})
+
 describe('429 with both running', () => {
   // Both messages are on screen, then one surface gets a 429 on its next edit.
   for (const surface of ['mirror', 'live'] as const) {

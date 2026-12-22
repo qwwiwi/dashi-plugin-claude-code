@@ -716,7 +716,7 @@ export class TmuxMirror {
     await this.deletePendingMessages()
   }
 
-  private async deletePendingMessages(): Promise<void> {
+  private async deletePendingMessages(mode: 'cleanup' | 'bump' = 'cleanup'): Promise<void> {
     for (const id of this.pendingDeletes) {
       try {
         await this.api.deleteMessage(this.chatId, id, PROGRESS_OPTS)
@@ -729,7 +729,11 @@ export class TmuxMirror {
           continue
         }
         if (failure.kind === 'flood') this.pauseForFlood(failure.retryAfterSec)
-        this.log.warn('tmux mirror delete failed; retained for cleanup', {
+        const dropped = mode === 'bump' && failure.kind !== 'flood'
+        if (dropped) this.pendingDeletes.delete(id)
+        this.log.warn(dropped
+          ? 'tmux mirror delete retry failed, dropping pending message ID'
+          : 'tmux mirror delete failed; retained for cleanup', {
           chat_id: this.chatId,
           message_id: id,
           error: err instanceof Error ? err.message : String(err),
@@ -782,8 +786,10 @@ export class TmuxMirror {
     }
     if (kind === 'cleanup' || !this.isMirrorAllowed() || !this.enabled || this.disabled || this.isPaused()) return
     const replace = kind === 'bump'
-    // Bound the number of copies while a retired message awaits cleanup.
-    if (replace && this.pendingDeletes.size > 0) return
+    if (replace && this.pendingDeletes.size > 0) {
+      await this.deletePendingMessages('bump')
+      if (!this.enabled || this.pendingDeletes.size > 0) return
+    }
     this.lastPollAt = this.now()
     // Socket flag must precede the tmux command word.
     const socketArgs = this.socketName ? ['-L', this.socketName] : []
