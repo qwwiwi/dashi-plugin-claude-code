@@ -204,3 +204,60 @@ describe('install-hooks.sh --permission-request', () => {
     expect(run(['--permission-request-helper', join(tmp, 'nope.ts')])).not.toBe(0)
   })
 })
+
+describe('applyPatch — permission hooks and live feeders together', () => {
+  const gate = '/p/scripts/permission-gate-hook.ts'
+  const preq = '/p/scripts/permission-request-hook.ts'
+  const foreign = (command: string): Entry => ({ hooks: [{ type: 'command', command }] })
+
+  test('a re-run keeps both permission entries, the live feeders, the sentence opt-in and foreign hooks', () => {
+    const first = applyPatch(
+      {
+        hooks: {
+          PreToolUse: [foreign('/opt/other/pre.sh')],
+          PermissionRequest: [foreign('/opt/other/ask.sh')],
+          MessageDisplay: [foreign('/opt/other/post-hook.ts')],
+        },
+      } as never,
+      { ...base, permissionGateHelperPath: gate, permissionRequestHelperPath: preq, liveProgress: true, liveSentences: true },
+    ) as Hooks
+    // The update path: no permission flag, the live message on through the config.
+    const second = applyPatch(first as never, { ...base, liveProgress: true }) as Hooks
+    expect(second).toEqual(first)
+    const third = applyPatch(second as never, { ...base, liveProgress: true }) as Hooks
+    expect(third).toEqual(first)
+
+    const pre = second.hooks.PreToolUse ?? []
+    expect(pre[0]!.marker).toBe('dashi-permission-gate-hook')
+    expect(pre.filter((e) => e.marker === 'dashi-permission-gate-hook')).toHaveLength(1)
+    expect(pre.filter((e) => e.marker === 'dashi-live-progress-hook')).toHaveLength(1)
+    expect(pre.some((e) => e.hooks?.[0]?.command === '/opt/other/pre.sh')).toBe(true)
+    const ask = second.hooks.PermissionRequest ?? []
+    expect(ask.filter((e) => e.marker === MARKER)).toHaveLength(1)
+    expect(ask.some((e) => e.hooks?.[0]?.command === '/opt/other/ask.sh')).toBe(true)
+    const shown = second.hooks.MessageDisplay ?? []
+    expect(shown.filter((e) => e.marker === 'dashi-live-progress-hook')).toHaveLength(1)
+    expect(shown.some((e) => e.hooks?.[0]?.command === '/opt/other/post-hook.ts')).toBe(true)
+  })
+
+  test('switching the live message off leaves both permission entries as they are', () => {
+    const first = applyPatch({}, {
+      ...base, permissionGateHelperPath: gate, permissionRequestHelperPath: preq, liveProgress: true,
+    }) as Hooks
+    const off = applyPatch(first as never, base) as Hooks
+    expect(off.hooks.PermissionRequest).toEqual(first.hooks.PermissionRequest)
+    expect(off.hooks.PreToolUse).toEqual((first.hooks.PreToolUse ?? []).filter((e) => e.marker !== 'dashi-live-progress-hook'))
+    expect(JSON.stringify(off)).not.toContain('dashi-live-progress-hook')
+  })
+
+  test('re-registering a permission hook keeps the live feeders', () => {
+    const first = applyPatch({}, { ...base, liveProgress: true, liveSentences: true }) as Hooks
+    const next = applyPatch(first as never, {
+      ...base, liveProgress: true, permissionGateHelperPath: gate, permissionRequestHelperPath: preq,
+    }) as Hooks
+    expect(next.hooks.MessageDisplay).toEqual(first.hooks.MessageDisplay)
+    expect(next.hooks.PreCompact).toEqual(first.hooks.PreCompact)
+    expect(next.hooks.PreToolUse![0]!.marker).toBe('dashi-permission-gate-hook')
+    expect(next.hooks.PreToolUse!.filter((e) => e.marker === 'dashi-live-progress-hook')).toHaveLength(1)
+  })
+})

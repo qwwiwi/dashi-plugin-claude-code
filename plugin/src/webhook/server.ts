@@ -526,6 +526,13 @@ async function handleRequest(
     // status bubble or progress card, the HUD, the memory writer or the task
     // surfaces. With the live message absent or off it is dropped. Always 200:
     // a hook must never learn about a display problem.
+    // The dialog watchdog still hears it: any hook event proves that the
+    // session's hooks work, whichever feeder sent it.
+    try {
+      deps.onHookEvent?.(String(payload.chatId))
+    } catch (err) {
+      log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+    }
     try {
       deps.liveHooks?.handleEvent?.(payload.chatId, toActivityEvent(payload))
     } catch (err) {

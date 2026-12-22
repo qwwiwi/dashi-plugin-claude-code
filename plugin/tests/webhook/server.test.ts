@@ -1323,4 +1323,36 @@ describe('POST /hooks/agent — hook events feed the dialog watchdog', () => {
     await post({ message: 'hi', chatId: 164795011 })
     expect(seen).toEqual(['164795011'])
   })
+
+  test('an event of a live-message feeder also proves the session is alive', async () => {
+    process.env.TELEGRAM_WEBHOOK_TOKEN = WEBHOOK_TOKEN
+    const config = enabledConfig()
+    const seen: string[] = []
+    const h = await startWebhookServer(config, {
+      mcpServer: makeMcpStub().server,
+      config,
+      statePaths: paths,
+      log: createLogger('test'),
+      onHookEvent: (chatId) => seen.push(chatId),
+    })
+    if (!h) throw new Error('expected handle')
+    handle = h
+    const resp = await fetch(url(h, '/hooks/agent'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WEBHOOK_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId: 164795011,
+        hook_source: 'live',
+        hook_event_name: 'PreToolUse',
+        session_id: 's1',
+        transcript_path: '/tmp/t.jsonl',
+        cwd: '/tmp',
+        tool_name: 'Bash',
+        tool_use_id: 'u2',
+        tool_input: { command: 'true' },
+      }),
+    })
+    expect(resp.status).toBe(200)
+    expect(seen).toEqual(['164795011'])
+  })
 })
