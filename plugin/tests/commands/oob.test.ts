@@ -617,11 +617,41 @@ function makeFakeLive(opts: { configured?: boolean; eligible?: boolean; on?: boo
 }
 
 describe('/live command', () => {
+  const withBlock = (enabled: boolean): AppConfig =>
+    makeConfig({
+      live_progress: {
+        enabled,
+        min_edit_interval_ms: 6000,
+        max_edits_per_min: 6,
+        max_edits_per_hour: 90,
+        fold_min_steps: 3,
+        fold_min_sec: 30,
+      },
+    })
+
   test('/live parses and is offered in the command menu', async () => {
     expect(parseOobCommand('/live off')!.name).toBe('live')
     expect(parseOobCommand('/live off')!.args).toBe('off')
     expect(BOT_COMMANDS.some((c) => c.command === 'live')).toBe(true)
+    const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx({ config: withBlock(true) }))
+    expect(help.replyToTelegram!.text).toContain('/live on|off')
+  })
+
+  test('without the live_progress block /live is not a command, not in the menu and not in the help', async () => {
+    const oob = await import('../../src/commands/oob.js')
+    expect(parseOobCommand('/live off', undefined, { live: false })).toBeNull()
+    expect(parseOobCommand('/help', undefined, { live: false })!.name).toBe('help')
+    const names = oob.botCommands(makeConfig()).map((c) => c.command)
+    expect(names).not.toContain('live')
+    expect(names).toEqual(BOT_COMMANDS.map((c) => c.command).filter((c) => c !== 'live'))
     const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx())
+    expect(help.replyToTelegram!.text).not.toContain('/live')
+  })
+
+  test('with the block, even switched off, /live stays in the menu and the help', async () => {
+    const oob = await import('../../src/commands/oob.js')
+    expect(oob.botCommands(withBlock(false)).map((c) => c.command)).toContain('live')
+    const help = await handleOobCommand(parseOobCommand('/help')!, makeCtx({ config: withBlock(false) }))
     expect(help.replyToTelegram!.text).toContain('/live on|off')
   })
 

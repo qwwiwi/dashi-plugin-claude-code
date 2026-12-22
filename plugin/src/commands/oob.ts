@@ -87,11 +87,19 @@ export interface ParsedOobCommand {
   hasForceFlag: boolean
 }
 
+// Without the `live_progress` block in the config there is no /live command at
+// all: not in the menu, not in the help, and the text goes to the session.
+export function hasLiveCommand(config: Pick<AppConfig, 'live_progress'>): boolean {
+  return config.live_progress !== undefined
+}
+
 // Parse a leading `/cmd[@botname] args...` token. Returns null if the text
-// is not an OOB command (plain text, unknown command, no leading slash).
+// is not an OOB command (plain text, unknown command, no leading slash), or is
+// /live while `live` is false (see hasLiveCommand).
 export function parseOobCommand(
   text: string,
   botUsername?: string,
+  { live = true }: { live?: boolean } = {},
 ): ParsedOobCommand | null {
   if (typeof text !== 'string' || text.length === 0) return null
   const trimmed = text.replace(/^\s+/, '')
@@ -116,7 +124,7 @@ export function parseOobCommand(
   }
 
   const lower = word.toLowerCase() as OobCommandName
-  if (!KNOWN_COMMANDS.has(lower)) return null
+  if (!KNOWN_COMMANDS.has(lower) || (lower === 'live' && !live)) return null
 
   const hasForceFlag = /^\s*force\s*$/i.test(args)
 
@@ -248,7 +256,7 @@ export interface OobResult {
 // /help text. Lists the control commands. /halt is intentionally absent.
 // ─────────────────────────────────────────────────────────────────────
 
-function helpText(): string {
+function helpText(live: boolean): string {
   return (
     '<b>команды</b>\n\n'
     + '<code>/help</code> — эта справка\n'
@@ -257,7 +265,7 @@ function helpText(): string {
     + '<code>/compact</code> — сжать контекст сессии\n'
     + '<code>/new</code> — начать новый диалог (очистит контекст — спросит подтверждение)\n'
     + '<code>/mirror on|off|status</code> — управлять зеркалом терминала (tmux, обновляется в реальном времени)\n'
-    + '<code>/live on|off</code> — ход работы: шаги одним тихим сообщением вместо зеркала терминала\n'
+    + (live ? '<code>/live on|off</code> — ход работы: шаги одним тихим сообщением вместо зеркала терминала\n' : '')
     + '<code>/keys</code> — панель кнопок: тап = нажатие в сессии (ответить на нативный диалог Claude Code; есть ⌫ backspace и 🧹 clear)\n'
     + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>\n'
     + '<code>/card</code> — прислать свежую карточку статуса (без участия модели)\n'
@@ -286,6 +294,11 @@ export const BOT_COMMANDS: ReadonlyArray<BotCommandSpec> = [
   { command: 'lease', description: 'выдать мандат автономии: /lease <scope>[; ttl=48h]' },
   { command: 'card', description: 'свежая карточка статуса (без участия модели)' },
 ]
+
+// The menu for this config.
+export function botCommands(config: Pick<AppConfig, 'live_progress'>): ReadonlyArray<BotCommandSpec> {
+  return hasLiveCommand(config) ? BOT_COMMANDS : BOT_COMMANDS.filter((c) => c.command !== 'live')
+}
 
 // Format process uptime seconds as a compact human string (e.g. `2h 15m`).
 function formatUptime(sec: number): string {
@@ -563,7 +576,7 @@ export async function handleOobCommand(
       return {
         handled: true,
         command: 'help',
-        replyToTelegram: { text: helpText(), parseMode: 'HTML' },
+        replyToTelegram: { text: helpText(hasLiveCommand(ctx.config)), parseMode: 'HTML' },
       }
     }
 

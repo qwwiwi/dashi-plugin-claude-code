@@ -739,6 +739,55 @@ describe('handleInboundText — live message owner-message signal', () => {
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 
+  async function sendLive(config: ReturnType<typeof makeConfig>): Promise<{ session: unknown[]; replies: number }> {
+    const session: unknown[] = []
+    const tg = makeTelegramApi()
+    let replies = 0
+    const api = {
+      ...tg.api,
+      sendMessage: async (...args: Parameters<TelegramApi['sendMessage']>) => {
+        replies++
+        return tg.api.sendMessage(...args)
+      },
+    }
+    const { deps, statePaths } = makeDeps({ config, telegramApi: api, liveProgress: makeLive().control })
+    deps.server = {
+      notification: async (msg: { params: { content: unknown } }) => {
+        session.push(msg.params.content)
+      },
+    } as unknown as HandlerDeps['server']
+    await handleInboundText(
+      makeDmCtx({ text: '/live on', chatId: WARCHIEF_USER_ID, fromId: WARCHIEF_USER_ID }),
+      deps,
+    )
+    rmSync(statePaths.root, { recursive: true, force: true })
+    return { session, replies }
+  }
+
+  test('/live without the live_progress block goes to the session like any text', async () => {
+    const { session, replies } = await sendLive(makeConfig())
+    expect(session).toHaveLength(1)
+    expect(String(session[0])).toContain('/live on')
+    expect(replies).toBe(0)
+  })
+
+  test('/live with the live_progress block is answered by the plugin', async () => {
+    const config = {
+      ...makeConfig(),
+      live_progress: {
+        enabled: true,
+        min_edit_interval_ms: 6000,
+        max_edits_per_min: 6,
+        max_edits_per_hour: 90,
+        fold_min_steps: 3,
+        fold_min_sec: 30,
+      },
+    }
+    const { session, replies } = await sendLive(config)
+    expect(session).toHaveLength(0)
+    expect(replies).toBe(1)
+  })
+
   test('a group message that does not address the bot signals nothing', async () => {
     const live = makeLive()
     const { deps, statePaths } = makeDeps({ policy: makePolicy(), liveProgress: live.control })

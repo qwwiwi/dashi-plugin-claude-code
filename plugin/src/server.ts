@@ -104,7 +104,7 @@ import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
 import { TelegramPoller, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
-import { BOT_COMMANDS } from './commands/oob.js'
+import { botCommands } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
 import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
 import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
@@ -1708,7 +1708,7 @@ poller = new TelegramPoller({
 // then register per owner chat. Best-effort: any failure here (no internet,
 // token revoked) must not block the poller from starting.
 void (async () => {
-  const cmds = BOT_COMMANDS.map((c) => ({ command: c.command, description: c.description }))
+  const cmds = botCommands(config).map((c) => ({ command: c.command, description: c.description }))
   // FIX-8: the owner command menu is DM-only. Owner chats come from
   // resolveOwnerChatIds (owner_chat_ids / allowed_user_ids = positive DM ids),
   // NEVER allowed_chat_ids — pinning the menu scope in a group would expose it

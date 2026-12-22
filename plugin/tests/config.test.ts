@@ -502,6 +502,10 @@ describe('live_progress config', () => {
     })
   })
 
+  test('the kill switch does not make up a block that config.json does not have', () => {
+    expect(loadConfig(env({ TELEGRAM_LIVE_PROGRESS: '0' })).live_progress).toBeUndefined()
+  })
+
   test('config.json switches it on and keeps the other defaults', () => {
     writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true, fold_min_steps: 5 } }))
     const live = resolveLiveProgressConfig(loadConfig(env()))

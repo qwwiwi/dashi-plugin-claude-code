@@ -778,8 +778,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
   }
   if (Object.keys(richMessages).length > 0) merged.richMessages = richMessages
 
-  // Live message kill switch: env can only turn it OFF.
-  if (parsedEnv.TELEGRAM_LIVE_PROGRESS === false) {
+  // Live message kill switch: env can only turn it OFF. It does not add the
+  // block: an absent block means off already, and no /live command.
+  if (parsedEnv.TELEGRAM_LIVE_PROGRESS === false && merged.live_progress !== undefined) {
     const liveProgress = (merged.live_progress && typeof merged.live_progress === 'object'
       ? merged.live_progress
       : {}) as Record<string, unknown>

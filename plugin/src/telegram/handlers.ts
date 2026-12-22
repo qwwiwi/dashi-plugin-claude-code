@@ -55,6 +55,7 @@ import {
 import {
   executeOobResult,
   handleOobCommand,
+  hasLiveCommand,
   parseOobCommand,
   type OobContext,
   type LiveProgressControl,
@@ -1335,7 +1336,9 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // through to the normal channel notification. Mirrors gateway.py:3037-3133
   // (_is_oob_command + _handle_oob_command running on the producer thread
   // before the consumer ever sees the update).
-  const parsed = forwarded ? undefined : parseOobCommand(text, deps.bot.username)
+  const parsed = forwarded
+    ? undefined
+    : parseOobCommand(text, deps.bot.username, { live: hasLiveCommand(deps.config) })
   if (parsed) {
     const chatType = ctx.chat?.type
     const chatId = ctx.chat?.id !== undefined ? String(ctx.chat.id) : undefined
