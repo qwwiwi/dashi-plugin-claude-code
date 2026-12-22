@@ -47,7 +47,7 @@ interface Rig {
   open(text?: string): Promise<{ dialog: MenuDialog; messageId: number; id: string }>
 }
 
-function rig(startText: string): Rig {
+function rig(startText: string, who: { allowed?: number[]; chatId?: string } = {}): Rig {
   const keys: string[] = []
   const sent: Sent[] = []
   const edits: Sent[] = []
@@ -68,8 +68,8 @@ function rig(startText: string): Rig {
         edits.push({ messageId, text, keyboard: opts.reply_markup?.inline_keyboard ?? [] })
       },
     },
-    allowedUserIds: [OWNER],
-    chatId: CHAT,
+    allowedUserIds: who.allowed ?? [OWNER],
+    chatId: who.chatId ?? CHAT,
     paneId: 'test-pane',
     capture: async () => pane.text,
     pressKeys: async (tokens) => {
@@ -249,6 +249,17 @@ describe('a press', () => {
     expect(r.toasts).toEqual(['Уже неактуально'])
   })
 
+  test('another picker with the cursor on the same row took the screen: no Enter', async () => {
+    const r = rig(modelScreen(4))
+    r.onKey.fn = () => {
+      r.pane.text = modelScreen(3).replace('Sonnet 5.6             Most', 'Sonnet 5.7             Most')
+    }
+    const { id } = await r.open()
+    await r.tap(`dlg:${id}:o3`)
+    expect(r.keys).toEqual(['up'])
+    expect(r.toasts).toEqual(['Уже неактуально'])
+  })
+
   test('a double tap counts once', async () => {
     const r = rig(modelScreen(4))
     playModelPicker(r, 4)
@@ -273,6 +284,35 @@ describe('a press', () => {
     playModelPicker(r, 4)
     const { id } = await r.open()
     await r.tap(`dlg:${id}:o4`, { from: 999, chatId: 999 })
+    expect(r.keys).toEqual([])
+    expect(r.toasts).toEqual(['Не авторизован'])
+  })
+
+  // The three checks of «who and where» overlap in a normal setup; each must
+  // hold on its own.
+  test('a user outside the allow-list, even in the chat the card went to: no key', async () => {
+    const r = rig(modelScreen(4), { allowed: [OWNER], chatId: '999' })
+    playModelPicker(r, 4)
+    const { id } = await r.open()
+    await r.tap(`dlg:${id}:o4`, { from: 999, chatId: 999 })
+    expect(r.keys).toEqual([])
+    expect(r.toasts).toEqual(['Не авторизован'])
+  })
+
+  test('another allowed user in their own private chat: no key', async () => {
+    const r = rig(modelScreen(4), { allowed: [OWNER, 222] })
+    playModelPicker(r, 4)
+    const { id } = await r.open()
+    await r.tap(`dlg:${id}:o4`, { from: 222, chatId: 222 })
+    expect(r.keys).toEqual([])
+    expect(r.toasts).toEqual(['Не авторизован'])
+  })
+
+  test('an allowed user pressing in a chat that is not their own: no key', async () => {
+    const r = rig(modelScreen(4), { allowed: [OWNER, 222], chatId: '222' })
+    playModelPicker(r, 4)
+    const { id } = await r.open()
+    await r.tap(`dlg:${id}:o4`, { from: OWNER, chatId: 222 })
     expect(r.keys).toEqual([])
     expect(r.toasts).toEqual(['Не авторизован'])
   })
