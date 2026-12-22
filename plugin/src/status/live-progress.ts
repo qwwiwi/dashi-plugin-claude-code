@@ -115,6 +115,8 @@ export interface LiveStatus {
   switchedOn: boolean
   // Both of the above and the chat is the owner's private chat.
   active: boolean
+  // live_progress.with_mirror: the terminal mirror is switched separately.
+  withMirror: boolean
 }
 
 // Tools that never become a step: bookkeeping reads and lookups.
@@ -277,6 +279,31 @@ function seenBefore(set: Set<string>, id: string): boolean {
 // the message does not exist. 'forbidden' = the chat refuses the bot.
 type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'forbidden' | 'failed'
 
+// Boot decision for the terminal mirror next to the live message. The mirror's
+// own chat gate (`tmux_mirror` in the policy) applies inside `start()`.
+export function startMirrorUnlessLive(
+  mirror: { start(): Promise<void> },
+  live: LiveProgress,
+  chatId: string,
+  log: Logger,
+): Promise<void> {
+  // Without `with_mirror` the two never run together in one chat: with the
+  // live message on, the mirror is built (so `/live off` can start it) but
+  // stays stopped.
+  const status = live.status(chatId)
+  if (status.active && !status.withMirror) {
+    log.info('tmux mirror not started: the live message is on for this chat', { chat_id: chatId })
+    return Promise.resolve()
+  }
+  return mirror.start()
+}
+
+// What the mirror needs to know about the live message next to it.
+export function mirrorOptionsForLive(config: AppConfig): { bumpObeysFloodGate: boolean } {
+  const live = resolveLiveProgressConfig(config)
+  return { bumpObeysFloodGate: live.enabled && live.with_mirror }
+}
+
 export class LiveProgress {
   private readonly api: LiveTelegramApi
   private readonly log: Logger
@@ -330,6 +357,7 @@ export class LiveProgress {
       configured: this.settings.enabled,
       switchedOn: !this.switchedOff,
       active: this.enabledFor(chatId),
+      withMirror: this.settings.with_mirror,
     }
   }
 

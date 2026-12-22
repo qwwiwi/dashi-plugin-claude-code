@@ -781,6 +781,7 @@ describe('handleInboundText — live message owner-message signal', () => {
         max_edits_per_hour: 90,
         fold_min_steps: 3,
         fold_min_sec: 30,
+        with_mirror: false,
       },
     }
     const { session, replies } = await sendLive(config)

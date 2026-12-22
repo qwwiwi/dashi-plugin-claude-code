@@ -590,8 +590,9 @@ describe('/mirror command', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────
-// /live — the runtime switch of the live message. The live message and the
-// terminal mirror never run together in one chat.
+// /live — the runtime switch of the live message. Without with_mirror the live
+// message and the terminal mirror never run together in one chat (with it:
+// tests/status/mirror-with-live.test.ts).
 // ─────────────────────────────────────────────────────────────────────
 
 function makeFakeLive(opts: { configured?: boolean; eligible?: boolean; on?: boolean } = {}): {
@@ -626,6 +627,7 @@ describe('/live command', () => {
         max_edits_per_hour: 90,
         fold_min_steps: 3,
         fold_min_sec: 30,
+        with_mirror: false,
       },
     })
 

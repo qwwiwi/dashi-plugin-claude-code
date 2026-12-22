@@ -166,6 +166,10 @@ export interface TmuxMirrorOptions {
   // the raw one differs, refresh after this long anyway. Default 300_000.
   // 0 disables the refresh.
   forceRefreshMs?: number
+  // Set next to the live message (live_progress.with_mirror): the delete of
+  // bump() is a background call, so a 429 answered to the OTHER surface keeps
+  // the mirror on screen instead of removing a message it cannot send again.
+  bumpObeysFloodGate?: boolean
 }
 
 export interface TmuxMirrorStatus {
@@ -378,6 +382,7 @@ export class TmuxMirror {
   private lastRawHash: string | undefined
   private lastShownAt: number | undefined
   private readonly forceRefreshMs: number
+  private readonly bumpObeysFloodGate: boolean
 
   constructor(opts: TmuxMirrorOptions) {
     this.api = opts.api
@@ -398,6 +403,7 @@ export class TmuxMirror {
     this.minEditIntervalMs = opts.minEditIntervalMs ?? DEFAULT_MIN_EDIT_INTERVAL_MS
     this.maxEditsPerMinute = opts.maxEditsPerMinute ?? DEFAULT_MAX_EDITS_PER_MINUTE
     this.forceRefreshMs = opts.forceRefreshMs ?? DEFAULT_FORCE_REFRESH_MS
+    this.bumpObeysFloodGate = opts.bumpObeysFloodGate ?? false
   }
 
   private isPaused(): boolean {
@@ -579,12 +585,28 @@ export class TmuxMirror {
 
     if (this.messageId !== undefined) {
       const old = this.messageId
+      const shown = { hash: this.lastHash, rawHash: this.lastRawHash }
       this.messageId = undefined
       this.lastHash = undefined
       this.lastRawHash = undefined
       try {
-        await this.api.deleteMessage(this.chatId, old)
+        await this.api.deleteMessage(
+          this.chatId,
+          old,
+          this.bumpObeysFloodGate ? { background: true } : undefined,
+        )
       } catch (err) {
+        const cls = classifyEditError(err)
+        if (this.bumpObeysFloodGate && cls.kind === 'flood') {
+          this.pauseForFlood(cls.retryAfterSec)
+          // Nothing was deleted: the message on screen stays the mirror.
+          if (this.enabled && this.messageId === undefined) {
+            this.messageId = old
+            this.lastHash = shown.hash
+            this.lastRawHash = shown.rawHash
+          }
+          return
+        }
         // Best-effort — Telegram may have already removed it, or the
         // bot may lack permission in a group. We still want the resend.
         this.log.warn('tmux mirror bump delete failed (ignored)', {

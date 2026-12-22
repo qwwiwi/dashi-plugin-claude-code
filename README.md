@@ -483,7 +483,7 @@ The full, authoritative list lives in the code: `plugin/src/commands/oob.ts` (`h
 | `/reset force` | Resets the session. With a pane resolvable it types Claude Code's own `/clear` into the session (fresh context); otherwise it relays the reset signal. Bare `/reset` only re-asks for confirmation. | `/reset force` — wipe context and start clean. |
 | `/new force` | Starts a "new session". Claude Code has no separate new-session primitive, so this is the same `/clear` action as `/reset force`. Bare `/new` only re-asks. | `/new force` |
 | `/mirror on\|off\|status` | Toggles the terminal mirror (section 6) at runtime — no plugin restart. `status` (or bare `/mirror`) prints enabled/off, message_id, last-poll age, last error. | `/mirror on` · `/mirror off` · `/mirror status` |
-| `/live on\|off` | Live message: the agent's steps in Russian as one silent message that folds into one line ([`plugin/docs/live-progress.md`](plugin/docs/live-progress.md)). It replaces the terminal mirror: one chat runs one of the two. Bare `/live` shows the state. The command exists only when the config has a `live_progress` block. | `/live off` · `/live on` |
+| `/live on\|off` | Live message: the agent's steps in Russian as one silent message that folds into one line ([`plugin/docs/live-progress.md`](plugin/docs/live-progress.md)). By default it replaces the terminal mirror: one chat runs one of the two (`live_progress.with_mirror` runs both). Bare `/live` shows the state. The command exists only when the config has a `live_progress` block. | `/live off` · `/live on` |
 | `/keys` | Opens a one-tap inline-button keypad of **whitelisted** keystrokes in the agent's tmux pane — the way you **answer a native Claude Code dialog** from Telegram. One tap = one key into the session; the panel isn't consumed (tap repeatedly across a multi-step dialog). Includes `⌫ backspace` and `🧹 clear`. | `/keys`, then tap a button. The easy way to answer a dialog. |
 | `/cc <command>` | Passes a command through to **Claude Code's own slash commands** by typing it into the session (`/compact`, `/model`, `/context`, custom skills, …). Narrow charset — no shell metacharacters, can't compose a shell command. | `/cc compact` · `/cc model opus` · `/cc context` |
 
@@ -576,6 +576,8 @@ Behavior:
 - SIGINT/SIGTERM → best-effort `deleteMessage`.
 
 Runtime control: `/mirror on|off|status` without restarting the plugin.
+
+**Mirror and live message together.** By default the live message ([`plugin/docs/live-progress.md`](plugin/docs/live-progress.md)) takes the mirror's place. Set `"with_mirror": true` in the `live_progress` block of the config (default `false`) to run both in the owner's private chat: `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and its own edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
 
 > The mirror is **for the private DM only** (`mode: private`). In public groups it's turned off, so the internal "kitchen" doesn't leak.
 

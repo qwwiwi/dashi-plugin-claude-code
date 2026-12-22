@@ -170,7 +170,8 @@ export interface LiveProgressControl {
   onOwnerMessage(chatId: string): void
   // True when the chat is the owner's private chat (and the policy allows it).
   eligibleChat(chatId: string): boolean
-  status(chatId: string): { configured: boolean; switchedOn: boolean; active: boolean }
+  // `withMirror`: /live and /mirror switch separately (live_progress.with_mirror).
+  status(chatId: string): { configured: boolean; switchedOn: boolean; active: boolean; withMirror?: boolean }
   // The runtime /live switch; off closes every open segment.
   setRuntimeEnabled(on: boolean): void
 }
@@ -256,7 +257,10 @@ export interface OobResult {
 // /help text. Lists the control commands. /halt is intentionally absent.
 // ─────────────────────────────────────────────────────────────────────
 
-function helpText(live: boolean): string {
+function helpText(live: boolean, withMirror: boolean): string {
+  const liveNote = withMirror
+    ? '; зеркало терминала переключается отдельно'
+    : ' вместо зеркала терминала'
   return (
     '<b>команды</b>\n\n'
     + '<code>/help</code> — эта справка\n'
@@ -265,7 +269,7 @@ function helpText(live: boolean): string {
     + '<code>/compact</code> — сжать контекст сессии\n'
     + '<code>/new</code> — начать новый диалог (очистит контекст — спросит подтверждение)\n'
     + '<code>/mirror on|off|status</code> — управлять зеркалом терминала (tmux, обновляется в реальном времени)\n'
-    + (live ? '<code>/live on|off</code> — ход работы: шаги одним тихим сообщением вместо зеркала терминала\n' : '')
+    + (live ? `<code>/live on|off</code> — ход работы: шаги одним тихим сообщением${liveNote}\n` : '')
     + '<code>/keys</code> — панель кнопок: тап = нажатие в сессии (ответить на нативный диалог Claude Code; есть ⌫ backspace и 🧹 clear)\n'
     + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>\n'
     + '<code>/card</code> — прислать свежую карточку статуса (без участия модели)\n'
@@ -576,7 +580,7 @@ export async function handleOobCommand(
       return {
         handled: true,
         command: 'help',
-        replyToTelegram: { text: helpText(hasLiveCommand(ctx.config)), parseMode: 'HTML' },
+        replyToTelegram: { text: helpText(hasLiveCommand(ctx.config), ctx.config.live_progress?.with_mirror === true), parseMode: 'HTML' },
       }
     }
 
@@ -753,8 +757,9 @@ export async function handleOobCommand(
           },
         }
       }
-      if (action === 'on' && ctx.liveProgress?.status(ctx.chatId).active === true) {
-        // The live message and the mirror never run together in one chat.
+      const liveStatus = ctx.liveProgress?.status(ctx.chatId)
+      if (action === 'on' && liveStatus?.active === true && liveStatus.withMirror !== true) {
+        // Without with_mirror the two never run together in one chat.
         return {
           handled: true,
           command: 'mirror',
@@ -856,10 +861,13 @@ export async function handleOobCommand(
       if (!live.eligibleChat(ctx.chatId)) {
         return reply('<b>Ход работы</b> работает только в личном чате владельца.')
       }
-      const mirror = ctx.tmuxMirror
+      // With with_mirror /live never touches the mirror.
+      const separate = live.status(ctx.chatId).withMirror === true
+      const mirror = separate ? undefined : ctx.tmuxMirror
+      const untouched = separate && ctx.tmuxMirror ? ' Зеркало терминала не менялось.' : ''
       if (action === 'on') {
         ctx.log.info('oob /live on', { chat_id: ctx.chatId })
-        // The mirror stops BEFORE the live message starts: never both at once.
+        // Without with_mirror the mirror stops BEFORE the live message starts.
         if (mirror) {
           try {
             await mirror.stop()
@@ -874,7 +882,7 @@ export async function handleOobCommand(
         return reply(
           mirror
             ? '<b>Ход работы</b> — включён. Зеркало терминала остановлено.'
-            : '<b>Ход работы</b> — включён.',
+            : `<b>Ход работы</b> — включён.${untouched}`,
         )
       }
       if (action === 'off') {
@@ -894,7 +902,7 @@ export async function handleOobCommand(
         return reply(
           mirror
             ? '<b>Ход работы</b> — выключен. Зеркало терминала снова включено.'
-            : '<b>Ход работы</b> — выключен.',
+            : `<b>Ход работы</b> — выключен.${untouched}`,
         )
       }
       const state = live.status(ctx.chatId).active ? 'включён' : 'выключен'

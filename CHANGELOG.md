@@ -15,6 +15,22 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.5.1] — 2026-12-22
+
+### Added
+- `live_progress.with_mirror` (boolean, default `false`): the terminal mirror
+  and the live message run in the same private chat at the same time. `/live`
+  and `/mirror` then switch separately. Each keeps its own `policy.yaml` flag
+  and edit limits; no limit is raised, and there is no shared edit budget, so
+  one chat can get up to 9 edits a minute with the default limits.
+  Without the key nothing changes. Older versions ignore the key, so it may
+  stay in the config after a rollback.
+
+### Fixed
+- With `with_mirror`: a 429 on the live message no longer makes the next owner
+  message delete the terminal mirror, which could not be sent again until
+  `retry_after` ended.
+
 ## [1.5.0] — 2026-12-22
 
 ### Added
