@@ -102,6 +102,7 @@ export function redactSecretsStrict(input: string): string {
     .replace(SECRET_BARE, '$1<redacted>')
     .replace(/\b\d{8,12}:[A-Za-z0-9_-]{30,}\b/g, '<bot-token>')
     .replace(/\bgsk_[A-Za-z0-9]{20,}\b/g, '<groq-key>')
+    .replace(/\bloore_(?:live|mgmt)_[A-Za-z0-9_-]{4,}/g, '<loore-key>')
     .replace(/\bsk-[A-Za-z0-9-]{20,}\b/g, '<api-key>')
     .replace(/[Bb]earer\s+[A-Za-z0-9._-]{10,}/g, 'Bearer <redacted>')
 }

@@ -142,7 +142,24 @@ bash plugin/scripts/install-hooks.sh \
 | `TELEGRAM_MULTICHAT_*` | Multichat router config (см. секцию ниже). |
 | `ASK_GUARD_MODE` | Ask-guard (autonomy M3): `off` \| `advisory` \| `block`. Перекрывает `config.json` → `ask_guard.mode` (default `advisory`). При активном мандате перехватывает self-gating «жду го / дай добро»: `advisory` — шлёт ответ + hint, `block` — отказывает в отправке (агент действует сам или спрашивает карточкой AskUserQuestion). |
 | `ASK_GUARD_ENABLED` | Kill-switch ask-guard: `0`/`false`/`no`/`off` → полностью `off` (бьёт любой режим). |
-| `GROQ_API_KEY` | Whisper transcription для голосовых (опционально). |
+| `LOORE_API_KEY` | Распознавание голосовых через Loore (Whisper), рекомендуемый способ (опционально). См. «Голосовые сообщения». |
+| `GROQ_API_KEY` | Распознавание голосовых через Groq – альтернатива (опционально). |
+
+## Голосовые сообщения
+
+Бот превращает голосовое в текст моделью Whisper. **Аудио отправляется на распознавание в выбранный сервис.**
+
+Рекомендуемый способ – Loore:
+
+1. Зарегистрируйтесь: <https://loore.ai/register>.
+2. На странице <https://app.loore.ai/cabinet/management-keys> нажмите «Создать ключ» и выберите **«Ключ агента»** (не «Главный ключ»). Он показывается один раз. Лучше отдельный ключ для бота, с лимитом расходов.
+3. Добавьте в env-файл плагина (там же, где `TELEGRAM_BOT_TOKEN`) строку `LOORE_API_KEY=loore_live_ваш_ключ`.
+4. Перезапустите бота.
+5. Отправьте боту голосовое и попросите повторить, что вы сказали.
+
+Модели: **Whisper Large V3 Turbo** (по умолчанию) – 1 монета за начатую минуту; **Whisper Large V3** (`"voice": { "model": "whisper-large-v3" }` в `config.json`) – 2 монеты за начатую минуту. Монеты списываются с баланса Loore.
+
+Альтернатива – Groq: задайте `GROQ_API_KEY`. Существующие настройки с Groq продолжают работать без изменений. `voice.provider`: `auto` (по умолчанию: сначала Loore, если есть его ключ, иначе Groq) | `loore` | `groq` | `none`. Подробности и ошибки – в [README.ru.md](../README.ru.md), раздел 7.
 
 ## Memory hooks (опционально)
 

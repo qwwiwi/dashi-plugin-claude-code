@@ -26,6 +26,17 @@ describe('redactSecrets — Telegram bot tokens', () => {
 })
 
 describe('redactSecrets — provider API keys', () => {
+  test('masks Loore agent and management keys whole', () => {
+    for (const key of ['loore_live_FAKE-fake_0000', 'loore_mgmt_FAKE-fake_0000', 'loore_live_Ab3d']) {
+      expect(redactSecrets(`key: ${key}.`)).toBe('key: [REDACTED].')
+    }
+  })
+
+  test('leaves the bare Loore key prefixes readable', () => {
+    const text = 'keys begin with loore_live_ and management keys with loore_mgmt_'
+    expect(redactSecrets(text)).toBe(text)
+  })
+
   test('masks Groq gsk_… key', () => {
     const key = 'gsk_' + 'A'.repeat(50)
     const out = redactSecrets(`GROQ_API_KEY=${key}`)

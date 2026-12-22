@@ -12,5 +12,10 @@
   },
   "status": {
     "enabled": true
+  },
+  "voice": {
+    "provider": "auto",
+    "language": "ru",
+    "model": "whisper-large-v3-turbo"
   }
 }

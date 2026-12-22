@@ -6,7 +6,7 @@
 // single implementation serves THREE call sites without divergence:
 //
 //   1. DM / group own-message handlers (eager): photo downloads to the inbox,
-//      voice is transcribed via Groq. The caller is allowlisted, so eager
+//      voice is transcribed (Loore or Groq). The caller is allowlisted, so eager
 //      side effects are safe.
 //   2. Guest Mode own-message (eager): the guest CALLER is allowlisted, so the
 //      guest's OWN attachment is handled exactly like a DM attachment.
@@ -35,6 +35,7 @@ import type { Logger } from '../log.js'
 import {
   downloadPhotoToInbox,
   maybeTranscribeVoice,
+  type VoiceEnv,
   type BotApiForDownload,
   type MediaDescriptor,
 } from './media.js'
@@ -100,7 +101,7 @@ export function buildDocumentDescriptor(doc: Document | undefined): MediaDescrip
   return [md]
 }
 
-// Voice — metadata only (no Groq call). Status is `skipped`: we did not
+// Voice — metadata only (no transcription call). Status is `skipped`: we did not
 // transcribe (this is the reply-target path, where the author is not
 // allowlisted). The status is always present so the agent never has to
 // guess whether an absent transcript is a bug or a deliberate skip.
@@ -119,12 +120,12 @@ export function buildVoiceMeta(voice: Voice | undefined): MediaDescriptor[] {
 
 export interface VoiceTranscribeDeps {
   config: AppConfig
-  env: { GROQ_API_KEY?: string }
+  env: VoiceEnv
   downloadFile: (fileId: string) => Promise<{ path: string; mime?: string; size?: number }>
   log: Logger
 }
 
-// Voice — eager: transcribes via Groq (maybeTranscribeVoice never throws).
+// Voice — eager: transcribes via Loore or Groq (maybeTranscribeVoice never throws).
 // Behaviour-identical to the original handleInboundVoice closure.
 export async function buildVoiceDescriptor(
   voice: Voice | undefined,
@@ -156,6 +157,7 @@ export async function buildVoiceDescriptor(
     ...(voice.duration !== undefined ? { durationSec: voice.duration } : {}),
     ...(transcription.transcript !== undefined ? { transcript: transcription.transcript } : {}),
     transcriptionStatus: transcription.status,
+    ...(transcription.userError !== undefined ? { transcriptionError: transcription.userError } : {}),
   }
   return [md]
 }

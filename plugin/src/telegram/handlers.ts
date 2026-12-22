@@ -5,7 +5,7 @@
 //
 // Photo handler additionally downloads the photo after the allowlist gate
 // passes (mirrors gateway.py:863-901 + server.ts:791-815). Voice handler
-// optionally calls Groq Whisper via maybeTranscribeVoice — failure does
+// optionally calls Whisper (Loore or Groq) via maybeTranscribeVoice — failure does
 // not crash, the descriptor records transcription_status=failed/missing_key.
 import type { Context } from 'grammy'
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -37,6 +37,7 @@ import {
   renderMediaDescriptor,
   type BotApiForDownload,
   type MediaDescriptor,
+  type VoiceEnv,
 } from './media.js'
 import {
   buildAnimationDescriptor,
@@ -147,8 +148,8 @@ export interface HandlerDeps {
   // Telegram bot token, used to build file-CDN URLs. Redacted in logs by
   // config.redactToken before any error escapes the process.
   botToken: string
-  // Minimal env subset — currently only GROQ_API_KEY for voice transcription.
-  env: { GROQ_API_KEY?: string }
+  // Minimal env subset — only the voice transcription keys.
+  env: VoiceEnv
   // Permission relay hooks — when present, the text handler intercepts
   // "yes <id>" / "no <id>" replies from approvers and emits verdicts.
   // Optional so older tests that don't exercise permissions still compile.
@@ -1466,7 +1467,7 @@ export async function handleInboundDocument(ctx: Context, deps: HandlerDeps): Pr
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Voice — calls Groq Whisper if GROQ_API_KEY is set. Transcript folds into
+// Voice — transcribes if a Loore or Groq key is set. Transcript folds into
 // the descriptor; failure does not crash.
 // ─────────────────────────────────────────────────────────────────────
 

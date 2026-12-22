@@ -11,11 +11,13 @@
 // trivially parseable and never confused with a sentence the user actually
 // typed.
 //
-// Voice transcription is OPTIONAL: missing GROQ_API_KEY does NOT crash the
-// handler — we emit a `transcription_status="missing_key"` descriptor and
-// let Claude decide whether to ask the user to enable it.
+// Voice transcription is OPTIONAL: missing LOORE_API_KEY and GROQ_API_KEY
+// does NOT crash the handler — we emit a `transcription_status="missing_key"`
+// descriptor and let Claude decide whether to ask the user to enable it.
 
 import { escapeHtmlAttr } from '../format/html.js'
+import { redactSecrets } from '../safety/redact.js'
+import { checkLooreSetup, transcribeWithLoore } from './voice-loore.js'
 import type { AppConfig } from '../config.js'
 
 // ─────────────────────────────────────────────────────────────────────
@@ -51,6 +53,7 @@ export type MediaDescriptor =
       durationSec?: number
       transcript?: string
       transcriptionStatus: 'ok' | 'missing_key' | 'failed' | 'skipped'
+      transcriptionError?: string
     }
   | {
       kind: 'audio'
@@ -168,6 +171,7 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
       // without inferring it from the absence of `transcript`.
       parts.push(attr('transcript', media.transcript))
       parts.push(attr('transcription_status', media.transcriptionStatus))
+      parts.push(attr('transcription_error', media.transcriptionError))
       break
     }
     case 'audio': {
@@ -214,7 +218,7 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 
   parts.push(' />')
   // Single-physical-line invariant: escapeHtmlAttr neutralizes quotes/<>
-  // but passes CR/LF/tabs through, and a Groq transcript can contain
+  // but passes CR/LF/tabs through, and a Whisper transcript can contain
   // them. The multichat watcher pastes prompts line-oriented into a tmux
   // composer and fingerprints the first line — a descriptor split across
   // lines would corrupt both. Collapse all control chars to one space.
@@ -223,22 +227,24 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Voice transcription (Groq Whisper).
+// Voice transcription (Whisper through Loore or Groq).
 //
 // Ports gateway.py:904-931. Key differences from the Python version:
 //   - We never write API key into log or error message (gateway.py:927
 //     truncates response body which could include the key on certain
 //     misroutes — we mask it explicitly).
-//   - 25MB hard cap before we even download (Groq's documented limit is
-//     25MB; downloading a 100MB file to discover it cannot be transcribed
+//   - 25MB hard cap before we even download (the limit of both services;
+//     downloading a 100MB file to discover it cannot be transcribed
 //     wastes bandwidth and disk on the bot host).
 //   - Returns a discriminated result, never `null` — the descriptor
 //     ALWAYS includes a transcription_status attribute so Claude does
 //     not need to guess "is empty transcript a bug or a silent file?".
+//   - One service per message: a failure never sends the audio to the
+//     other one.
 // ─────────────────────────────────────────────────────────────────────
 
-// 25MB Groq Whisper limit. Conservative: include HTTP overhead margin.
-const GROQ_MAX_BYTES = 25 * 1024 * 1024
+// 25MB limit of Loore and Groq. Conservative: include HTTP overhead margin.
+const VOICE_MAX_BYTES = 25 * 1024 * 1024
 
 export interface VoiceTranscriptionInput {
   fileId: string
@@ -253,46 +259,79 @@ export interface VoiceTranscriptionInput {
   fetchImpl?: typeof fetch
   // Optional file-reader override so unit tests can avoid touching disk.
   readFile?: (path: string) => Promise<Uint8Array>
+  // Optional override of the Loore request timeout (tests).
+  timeoutMs?: number
 }
 
 export interface VoiceTranscriptionResult {
   transcript?: string
   status: 'ok' | 'missing_key' | 'failed' | 'skipped'
+  // Diagnostic for the log.
   errorMessage?: string
+  // Human-readable reason for the agent (Loore only).
+  userError?: string
 }
 
-// Redact any occurrence of the API key from a string, even partial
-// matches. We compare on the full key and also on a "Bearer <key>" form
-// in case an HTTP client embeds it verbatim into an error.
-function redactGroqKey(message: string, key: string): string {
-  if (!key) return message
-  // Escape regex metachars in the key so we can build a global pattern.
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(escaped, 'g')
-  return message.replace(re, '[REDACTED]')
+export interface VoiceEnv {
+  GROQ_API_KEY?: string | undefined
+  LOORE_API_KEY?: string | undefined
+}
+
+export interface VoiceUpload {
+  blob: Blob
+  filename: string
+}
+
+// The part of the runtime env that handlers need for voice.
+export function pickVoiceEnv(env: VoiceEnv): VoiceEnv {
+  return {
+    ...(env.LOORE_API_KEY !== undefined ? { LOORE_API_KEY: env.LOORE_API_KEY } : {}),
+    ...(env.GROQ_API_KEY !== undefined ? { GROQ_API_KEY: env.GROQ_API_KEY } : {}),
+  }
+}
+
+// Exact values the log and crash handlers must mask.
+export function voiceSecrets(env: VoiceEnv): string[] {
+  return Object.values(pickVoiceEnv(env)).filter((v): v is string => typeof v === 'string' && v !== '')
+}
+
+// `auto` prefers Loore. An explicit loore/groq never uses the other key.
+function selectVoiceService(
+  provider: AppConfig['voice']['provider'],
+  env: VoiceEnv,
+): { service: 'loore' | 'groq'; key: string } | undefined {
+  // Trimmed: an env file with CRLF line ends leaves a trailing \r.
+  const loore = env.LOORE_API_KEY?.trim()
+  if (loore && (provider === 'auto' || provider === 'loore')) return { service: 'loore', key: loore }
+  const groq = env.GROQ_API_KEY
+  if (groq && (provider === 'auto' || provider === 'groq')) return { service: 'groq', key: groq }
+  return undefined
 }
 
 export async function maybeTranscribeVoice(
   input: VoiceTranscriptionInput,
   config: AppConfig,
-  env: { GROQ_API_KEY?: string },
+  env: VoiceEnv,
 ): Promise<VoiceTranscriptionResult> {
-  const key = env.GROQ_API_KEY
-  if (!key) {
-    return { status: 'missing_key' }
-  }
-
   // Voice provider can be disabled in config.json (provider: 'none').
   if (config.voice.provider === 'none') {
     return { status: 'skipped', errorMessage: 'voice provider disabled in config' }
   }
 
+  const selected = selectVoiceService(config.voice.provider, env)
+  if (!selected) {
+    return { status: 'missing_key' }
+  }
+  const { service, key } = selected
+  const loore = service === 'loore' ? checkLooreSetup(key, config.voice.model) : undefined
+  if (loore && !loore.ok) return loore.result
+
   // Size guard BEFORE download. `input.size` is the Telegram-reported
   // file size and is reliable for voice/audio attachments.
-  if (input.size !== undefined && input.size > GROQ_MAX_BYTES) {
+  if (input.size !== undefined && input.size > VOICE_MAX_BYTES) {
     return {
       status: 'skipped',
-      errorMessage: `file too large for whisper (${input.size} > ${GROQ_MAX_BYTES} bytes)`,
+      errorMessage: `file too large for whisper (${input.size} > ${VOICE_MAX_BYTES} bytes)`,
     }
   }
 
@@ -302,10 +341,10 @@ export async function maybeTranscribeVoice(
     const downloaded = await input.downloadFile(input.fileId)
 
     // Re-check actual size after download — Telegram metadata can lag.
-    if (downloaded.size !== undefined && downloaded.size > GROQ_MAX_BYTES) {
+    if (downloaded.size !== undefined && downloaded.size > VOICE_MAX_BYTES) {
       return {
         status: 'skipped',
-        errorMessage: `file too large for whisper (${downloaded.size} > ${GROQ_MAX_BYTES} bytes)`,
+        errorMessage: `file too large for whisper (${downloaded.size} > ${VOICE_MAX_BYTES} bytes)`,
       }
     }
 
@@ -320,53 +359,68 @@ export async function maybeTranscribeVoice(
       bytes = await fs.readFile(downloaded.path)
     }
 
-    const form = new FormData()
     // Groq Whisper validates by FILENAME extension and rejects `.oga` even
     // though the bytes are valid Ogg/Opus. Telegram voice messages always
     // arrive with the `.oga` extension. Normalize to `.ogg` so the server
     // multipart parser accepts the file.
     const rawName = downloaded.path.split('/').pop() ?? 'voice.ogg'
-    const filename = rawName.replace(/\.oga$/i, '.ogg')
     const mime = downloaded.mime ?? input.mime ?? 'audio/ogg'
-    form.append('file', new Blob([new Uint8Array(bytes)], { type: mime }), filename)
-    form.append('model', config.voice.model)
-    form.append('language', config.voice.language)
-    form.append('response_format', 'text')
-
-    const res = await fetchFn('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
-    })
-
-    if (!res.ok) {
-      // Read body for diagnostic but redact the key just in case the
-      // server echoes the Authorization header (some misconfigured proxies
-      // do). Truncate to 200 chars like gateway.py:927.
-      const rawBody = await res.text().catch(() => '')
-      const safeBody = redactGroqKey(rawBody, key).slice(0, 200)
-      return {
-        status: 'failed',
-        errorMessage: `groq HTTP ${res.status}: ${safeBody}`,
-      }
+    const upload: VoiceUpload = {
+      blob: new Blob([new Uint8Array(bytes)], { type: mime }),
+      filename: rawName.replace(/\.oga$/i, '.ogg'),
     }
 
-    const text = (await res.text()).trim()
-    if (text.length === 0) {
-      // Empty transcript = the audio was silent or unintelligible. Not
-      // a failure of the pipeline — surface it as status=ok with empty
-      // transcript so Claude can mention "I couldn't make out the audio"
-      // instead of pretending the user typed nothing.
-      return { transcript: '', status: 'ok' }
-    }
-    return { transcript: text, status: 'ok' }
+    return loore
+      ? await transcribeWithLoore(upload, key, loore.model, config.voice.language, fetchFn, input.timeoutMs)
+      : await transcribeWithGroq(upload, key, config, fetchFn)
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err)
     return {
       status: 'failed',
-      errorMessage: redactGroqKey(raw, key),
+      errorMessage: redactSecrets(raw, [key]),
     }
   }
+}
+
+async function transcribeWithGroq(
+  upload: VoiceUpload,
+  key: string,
+  config: AppConfig,
+  fetchFn: typeof fetch,
+): Promise<VoiceTranscriptionResult> {
+  const form = new FormData()
+  form.append('file', upload.blob, upload.filename)
+  form.append('model', config.voice.model)
+  form.append('language', config.voice.language)
+  form.append('response_format', 'text')
+
+  const res = await fetchFn('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}` },
+    body: form,
+  })
+
+  if (!res.ok) {
+    // Read body for diagnostic but redact the key just in case the
+    // server echoes the Authorization header (some misconfigured proxies
+    // do). Truncate to 200 chars like gateway.py:927.
+    const rawBody = await res.text().catch(() => '')
+    const safeBody = redactSecrets(rawBody, [key]).slice(0, 200)
+    return {
+      status: 'failed',
+      errorMessage: `groq HTTP ${res.status}: ${safeBody}`,
+    }
+  }
+
+  const text = (await res.text()).trim()
+  if (text.length === 0) {
+    // Empty transcript = the audio was silent or unintelligible. Not
+    // a failure of the pipeline — surface it as status=ok with empty
+    // transcript so Claude can mention "I couldn't make out the audio"
+    // instead of pretending the user typed nothing.
+    return { transcript: '', status: 'ok' }
+  }
+  return { transcript: text, status: 'ok' }
 }
 
 // ─────────────────────────────────────────────────────────────────────

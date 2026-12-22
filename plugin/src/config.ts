@@ -82,7 +82,8 @@ export const AppConfigSchema = z.object({
     flush_ms: z.number().int().positive().default(2000),
   }).default({}),
   voice: z.object({
-    provider: z.enum(['groq', 'none']).default('groq'),
+    // auto: Loore when LOORE_API_KEY is set, otherwise Groq when GROQ_API_KEY is set.
+    provider: z.enum(['auto', 'loore', 'groq', 'none']).default('auto'),
     language: z.string().default('ru'),
     model: z.string().default('whisper-large-v3-turbo'),
   }).default({}),
@@ -513,6 +514,7 @@ export const RuntimeEnvSchema = z.object({
   TELEGRAM_STATUS_INTERVAL_MS: z.coerce.number().int().positive().optional(),
   TELEGRAM_ALBUM_FLUSH_MS: z.coerce.number().int().positive().optional(),
   GROQ_API_KEY: z.string().optional(),
+  LOORE_API_KEY: z.string().optional(),
   TELEGRAM_WEBHOOK_HOST: z.string().optional(),
   TELEGRAM_WEBHOOK_PORT: z.coerce.number().int().min(0).optional(),
   TELEGRAM_WEBHOOK_TOKEN: z.string().optional(),
