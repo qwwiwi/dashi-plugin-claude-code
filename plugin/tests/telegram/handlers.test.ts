@@ -1062,7 +1062,7 @@ describe('Telegram inbound metadata', () => {
     const other = { tryHandleOtherText: async () => true }
     const { deps, statePaths } = makeDeps({
       permissionHooks: permission.hooks, server: server.server,
-      askUserQuestionUi: other as HandlerDeps['askUserQuestionUi'],
+      askUserQuestionUi: other as unknown as HandlerDeps['askUserQuestionUi'],
     })
     try {
       for (const text of ['yes abcde', '/help']) {
