@@ -1566,9 +1566,9 @@ describe('documented diagnostic invocation', () => {
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('--check-latest')
   })
-  test('README doctor command resolves after cd plugin', () => {
-    const readme = readFileSync(join(repoDir, 'README.ru.md'), 'utf8')
-    const script = readme.match(/bun ([^\s]+doctor\.ts) --plugin-dir "\$PWD"/)?.[1]
+  test('guide doctor command resolves after cd plugin', () => {
+    const guide = readFileSync(join(repoDir, 'docs/GUIDE.ru.md'), 'utf8')
+    const script = guide.match(/bun ([^\s]+doctor\.ts) --plugin-dir "\$PWD"/)?.[1]
     expect(script).toBeDefined()
     expect(existsSync(resolve(repoDir, 'plugin', script ?? 'missing'))).toBe(true)
   })

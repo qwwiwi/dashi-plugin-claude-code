@@ -24,6 +24,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ROOT_README = REPO_ROOT / "README.md"
+ROOT_README_RU = REPO_ROOT / "README.ru.md"
+GUIDE = REPO_ROOT / "docs" / "GUIDE.md"
+GUIDE_RU = REPO_ROOT / "docs" / "GUIDE.ru.md"
 PLUGIN_README = REPO_ROOT / "plugin" / "README.md"
 DEPRECATION = REPO_ROOT / "DEPRECATION-PATH.md"
 TROUBLESHOOTING = REPO_ROOT / "docs" / "05-troubleshooting.md"
@@ -99,6 +102,11 @@ class RelativeLinksResolveTest(unittest.TestCase):
     def test_root_readme_links_resolve(self) -> None:
         self._check_file(ROOT_README)
 
+    def test_russian_readme_and_guides_links_resolve(self) -> None:
+        for path in (ROOT_README_RU, GUIDE, GUIDE_RU):
+            with self.subTest(path=path.name):
+                self._check_file(path)
+
     def test_plugin_readme_links_resolve(self) -> None:
         self._check_file(PLUGIN_README)
 
@@ -163,13 +171,17 @@ class RootReadmeContentRequirementsTest(unittest.TestCase):
         )
 
     def test_billing_mentions_plan_tiers(self) -> None:
-        for marker in ("Pro", "Max 5", "Max 20"):
-            self.assertIn(
-                marker,
-                self.text,
-                f"Billing section must list the `{marker}` plan tier so users "
-                "do not assume a flat $200/mo pool.",
-            )
+        # The billing details live in the guide; the README links to them.
+        for path in (GUIDE, GUIDE_RU):
+            text = path.read_text(encoding="utf-8")
+            for marker in ("Pro", "Max 5", "Max 20"):
+                with self.subTest(path=path.name, marker=marker):
+                    self.assertIn(
+                        marker,
+                        text,
+                        f"Billing section must list the `{marker}` plan tier so "
+                        "users do not assume a flat $200/mo pool.",
+                    )
 
 
 class PluginReadmeContentRequirementsTest(unittest.TestCase):

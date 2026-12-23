@@ -1301,7 +1301,7 @@ class WrapperTemplateAndExamplesTest(unittest.TestCase):
         self.assertIn("TMUX_BIN", self.WRAPPER.read_text(encoding="utf-8").split("Startup dialogs.")[1])
 
     def test_docs_and_readmes_do_not_call_exit_zero_proof_of_readiness(self) -> None:
-        for name in ("README.md", "README.ru.md"):
+        for name in ("README.md", "README.ru.md", "docs/GUIDE.md", "docs/GUIDE.ru.md"):
             text = (REPO_ROOT / name).read_text(encoding="utf-8")
             self.assertNotIn("exit code equals real readiness", text)
             self.assertNotIn("код выхода равен реальной готовности", text)

@@ -96,7 +96,7 @@ Claude Code при первом запуске показывает **2 инте
 
 Установка, коды выхода и проверка на отдельной сессии – [07-startup-screen-confirm.md](07-startup-screen-confirm.md).
 
-Persistent fix — записать accepts в `~/.claude/settings.json` (см. [03-installation.md → Шаг 7](03-installation.md#persistent-welcome-approvals-чтобы-не-нажимать-enter-после-каждого-рестарта)).
+Persistent fix — записать accepts в `~/.claude/settings.json` (см. [03-installation.md → Шаг 7](03-installation.md#persistent-welcome-approvals)).
 
 **Урок:** «systemctl active» = «процесс жив», не = «работает корректно». После каждого рестарта проверяйте `tmux capture-pane | tail -30` на наличие welcome-окон.
 
@@ -272,7 +272,7 @@ tmux capture-pane -t channel-<agent> -p -S -50 | grep -i 'login\|401\|unauthoriz
 
 ---
 
-## Проблема 8. Agent self-destruction (rm -rf своего OAuth state) ⚠️
+## Проблема 8. Agent self-destruction (rm -rf своего OAuth state)
 
 ### Симптом
 

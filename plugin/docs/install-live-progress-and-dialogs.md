@@ -34,8 +34,9 @@ values shown are the defaults):
 - `dialogs.relay`: option buttons for the known menus. It does nothing
   without the watchdog.
 - The permission dialogs of Claude Code itself (the `PermissionRequest` hook)
-  need `permission_gate.enabled: true`; see "Claude Code's own dialogs in
-  Telegram" in the README.
+  need `permission_gate.enabled: true`; see [Claude Code's own dialogs
+  in Telegram](../../docs/GUIDE.md#claude-codes-own-dialogs-in-telegram-the-permissionrequest-hook)
+  in the guide.
 
 ## 2. Hooks
 

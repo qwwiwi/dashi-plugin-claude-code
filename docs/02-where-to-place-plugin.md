@@ -169,7 +169,7 @@ ExecStart=/usr/bin/tmux new-session -d -s channel-<agent> \
 </array>
 ```
 
-Wrapper-скрипт source-ит env и держит foreground supervisor pid для launchd. Inline-вариант `sh -c "exec tmux new-session -d ...; sleep; send-keys"` НЕ работает — `exec` подменяет shell, далее sleep/send-keys не запускаются. См. [03-installation-macos.md → Шаг 6](03-installation-macos.md#шаг-6-wrapper-скрипт-и-launchd-plist).
+Wrapper-скрипт source-ит env и держит foreground supervisor pid для launchd. Inline-вариант `sh -c "exec tmux new-session -d ...; sleep; send-keys"` НЕ работает — `exec` подменяет shell, далее sleep/send-keys не запускаются. См. [03-installation-macos.md → Шаг 6](03-installation-macos.md#шаг-6-wrapper-и-launchd-plist).
 
 `WorkingDirectory=` (или `WorkingDirectory` в plist) — это и есть CWD процесса. Если опечатаетесь в этом пути — Claude Code не найдёт workspace `CLAUDE.md`, и агент потеряет identity.
 

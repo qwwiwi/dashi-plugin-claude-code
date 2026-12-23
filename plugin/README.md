@@ -2,7 +2,7 @@
 
 Custom Claude Code channel plugin для Orgrimmar Telegram agents. Замена Python `claude -p` gateway. Параллелен Anthropic Telegram plugin'у — наш fork с full Jarvis parity.
 
-Этот README — plugin-scoped (как запускать из `plugin/`, env vars, hooks, multichat). Общий обзор архитектуры и сравнение с gateway — в корневом [../README.md](../README.md) и [../docs/01-what-is-this.md](../docs/01-what-is-this.md).
+Этот README — plugin-scoped (как запускать из `plugin/`, env vars, hooks, multichat). Общий обзор архитектуры и сравнение с gateway — в [../docs/GUIDE.ru.md](../docs/GUIDE.ru.md#1-как-работает-плагин) и [../docs/01-what-is-this.md](../docs/01-what-is-this.md).
 
 ## Why this exists
 
@@ -159,7 +159,7 @@ bash plugin/scripts/install-hooks.sh \
 
 Модели: **Whisper Large V3 Turbo** (по умолчанию) – 1 монета за начатую минуту; **Whisper Large V3** (`"voice": { "model": "whisper-large-v3" }` в `config.json`) – 2 монеты за начатую минуту. Монеты списываются с баланса Loore.
 
-Альтернатива – Groq: задайте `GROQ_API_KEY`. Существующие настройки с Groq продолжают работать без изменений. `voice.provider`: `auto` (по умолчанию: сначала Loore, если есть его ключ, иначе Groq) | `loore` | `groq` | `none`. Подробности и ошибки – в [README.ru.md](../README.ru.md), раздел 7.
+Альтернатива – Groq: задайте `GROQ_API_KEY`. Существующие настройки с Groq продолжают работать без изменений. `voice.provider`: `auto` (по умолчанию: сначала Loore, если есть его ключ, иначе Groq) | `loore` | `groq` | `none`. Подробности и ошибки – в [руководстве, раздел 7](../docs/GUIDE.ru.md#7-медиа-и-голосовые).
 
 ## Memory hooks (опционально)
 
@@ -261,7 +261,7 @@ Default-OFF — opt-in через config:
 
 OOB-управление: `/mirror on|off|status` (PR #17) — тогглит TmuxMirror runtime через Telegram-команду, без рестарта плагина. Регистрируется через `setMyCommands`, локализован на русский (PR #18). Доступность команды управляется `tmux_mirror` policy-флагом (в multichat-режиме — per chat).
 
-Keystroke-команды (PR #81/#83): `/keys` — инлайн-панель кнопок «в одно касание» для ответа на нативные диалоги Claude Code (тап = одна whitelisted-клавиша в tmux-pane; есть ⌫ backspace и 🧹 clear), `/cc <команда>` — прокидывает встроенные slash-команды Claude Code в сессию (`/cc compact`, `/cc model opus`). Обе требуют резолвимый tmux-pane и слушаются только в личке из allowlist. Полная таблица всех OOB-команд и whitelist клавиш — в корневом [`README.ru.md`](../README.ru.md) (§ «Команды управления каналом»); авторитетный источник — `src/commands/oob.ts` (`BOT_COMMANDS` + `OobCommandName`) и `src/commands/keys.ts`. Прежней текст-команды `/key <токены>` больше нет — её заменила панель `/keys`.
+Keystroke-команды (PR #81/#83): `/keys` — инлайн-панель кнопок «в одно касание» для ответа на нативные диалоги Claude Code (тап = одна whitelisted-клавиша в tmux-pane; есть ⌫ backspace и 🧹 clear), `/cc <команда>` — прокидывает встроенные slash-команды Claude Code в сессию (`/cc compact`, `/cc model opus`). Обе требуют резолвимый tmux-pane и слушаются только в личке из allowlist. Полная таблица всех OOB-команд и whitelist клавиш — в руководстве, [«Команды управления каналом»](../docs/GUIDE.ru.md#команды-управления-каналом); авторитетный источник — `src/commands/oob.ts` (`BOT_COMMANDS` + `OobCommandName`) и `src/commands/keys.ts`. Прежней текст-команды `/key <токены>` больше нет — её заменила панель `/keys`.
 
 ## Ход работы (живое сообщение)
 
