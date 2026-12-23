@@ -6,7 +6,7 @@ import { AppConfigSchema, resolveDisplayRecipient, type AppConfig } from '../../
 import type { MultichatPolicy } from '../../src/chats/policy-loader.js'
 import { LiveProgress, selectMirrorChat } from '../../src/status/live-progress.js'
 import type { TelegramApi } from '../../src/channel/tools.js'
-import { silentLog } from './helpers/live-rig.js'
+import { bash, flushMicrotasks, makeRig, silentLog } from './helpers/live-rig.js'
 
 const make = (ids: Partial<AppConfig>, live: Record<string, unknown> = { enabled: true, with_mirror: true }): AppConfig =>
   AppConfigSchema.parse({ bot_id: 1, allowed_user_ids: [42], allowed_chat_ids: [42], live_progress: live, ...ids })
@@ -47,6 +47,23 @@ describe('the runtime sends the terminal to the verified owner or to nobody', ()
     const config = make({ allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] })
     expect(selectMirrorChat(config)).toBe('')
     expect([liveFor(config).eligibleChat('7'), liveFor(config).eligibleChat('42')]).toEqual([false, false])
+  })
+  test('several named owners: only the one the terminal goes to gets the live steps', () => {
+    const live = liveFor(make({ allowed_user_ids: [42, 7], allowed_chat_ids: [42, 7], owner_chat_ids: [42, 7] }))
+    expect([live.eligibleChat('42'), live.eligibleChat('7')]).toEqual([true, false])
+  })
+  test('a revoked owner chat gets nothing, neither new steps nor the end of an old message', async () => {
+    const owners = { allowed_user_ids: [42, 7], owner_chat_ids: [42, 7] }
+    const before = makeRig({ config: make({ ...owners, allowed_chat_ids: [42, 7] }) })
+    before.live.onOwnerMessage('42'); before.live.handleEvent('42', bash('Первый шаг')); await flushMicrotasks()
+    expect(before.api.calls.map((c) => c.chatId)).toEqual(['42'])
+    // Restarted after 42 was removed from allowed_chat_ids: 7 is the recipient now.
+    const after = makeRig({ stateFile: before.stateFile, config: make({ ...owners, allowed_chat_ids: [7] }) })
+    await after.live.recoverOrphans()
+    after.live.onOwnerMessage('42'); after.live.handleEvent('42', bash('Второй шаг')); await flushMicrotasks()
+    expect(after.api.calls).toEqual([])
+    after.live.onOwnerMessage('7'); after.live.handleEvent('7', bash('Третий шаг')); await flushMicrotasks()
+    expect(after.api.calls.map((c) => c.chatId)).toEqual(['7'])
   })
   test('a policy that blocks the steps for the owner does not redirect the terminal', () => {
     const config = make({ allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42], owner_chat_ids: [42, 7] })

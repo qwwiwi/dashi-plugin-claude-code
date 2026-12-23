@@ -37,7 +37,7 @@ import { dirname } from 'node:path'
 
 import { shouldLiveProgressForChat } from '../chats/policy-loader.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
-import { resolveDisplayRecipient, resolveLiveProgressConfig, resolveVerifiedOwnerIds } from '../config.js'
+import { resolveDisplayRecipient, resolveLiveProgressConfig } from '../config.js'
 import type { AppConfig, LiveProgressConfig } from '../config.js'
 import type { ActivityStatusEvent } from '../hooks/claude-events.js'
 import type { Logger } from '../log.js'
@@ -315,7 +315,8 @@ export class LiveProgress {
   private readonly log: Logger
   private readonly policy: MultichatPolicy | null
   private readonly settings: LiveProgressConfig
-  private readonly ownerChatIds: ReadonlySet<string>
+  /** The one chat the terminal may be shown in; '' = nobody. */
+  private readonly recipientChat: string
   private readonly stateFile: string | undefined
   private readonly redact: Redact
   private readonly now: () => number
@@ -332,7 +333,7 @@ export class LiveProgress {
     this.log = deps.log
     this.policy = deps.policy
     this.settings = resolveLiveProgressConfig(deps.config)
-    this.ownerChatIds = new Set(resolveVerifiedOwnerIds(deps.config).map((id) => String(id)))
+    this.recipientChat = selectMirrorChat(deps.config)
     this.stateFile = deps.stateFile
     this.redact = deps.redact ?? ((text) => redactSecrets(text))
     this.now = deps.now ?? (() => Date.now())
@@ -351,10 +352,10 @@ export class LiveProgress {
     return this.eligibleChat(chatId)
   }
 
-  /** True when the chat is a verified owner's private chat (and the policy allows it). */
+  /** True when the chat is the one that also gets the terminal mirror (and the policy allows it). */
   eligibleChat(chatId: string): boolean {
     if (!PRIVATE_CHAT_ID_RE.test(chatId)) return false
-    if (!this.ownerChatIds.has(chatId)) return false
+    if (chatId !== this.recipientChat) return false
     return shouldLiveProgressForChat(this.policy, chatId)
   }
 
