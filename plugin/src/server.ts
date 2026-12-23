@@ -17,7 +17,7 @@ import {
 import { Bot } from 'grammy'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'fs'
 import { execSync } from 'child_process'
-import { isAbsolute, join, resolve as resolvePath } from 'path'
+import { join } from 'path'
 
 import pkg from '../package.json'
 
@@ -78,7 +78,7 @@ import {
   handleHudCallback,
   type HudTelegramApi,
 } from './status/context-hud.js'
-import { loadPolicyFromPath, type MultichatPolicy } from './chats/policy-loader.js'
+import { loadPolicyFromPath, resolveMultichatPaths, type MultichatPolicy } from './chats/policy-loader.js'
 import { MultichatRouter } from './router/multichat-router.js'
 import { TmuxSessionPool } from './router/tmux-session-pool.js'
 import { InboundWatcher } from './telegram/watcher.js'
@@ -338,23 +338,10 @@ let multichatStateDir: string | undefined
 let multichatWorkspaceDir: string | undefined
 let multichatPolicyPath: string | undefined
 if (config.multichat.enabled) {
-  multichatWorkspaceDir =
-    config.multichat.workspace_dir
-    ?? process.env.CLAUDE_WORKSPACE_DIR
-    ?? join(process.cwd(), '..')
-  // FIX-G / M3: treat policy_path as an exact file path. A relative
-  // value (e.g. `chats/staging-policy.yaml`) is resolved against the
-  // workspace dir so existing dev workflows that pass a project-rooted
-  // relative path keep working. An absolute value passes through
-  // untouched.
-  const configuredPolicyPath = config.multichat.policy_path
-  if (configuredPolicyPath !== undefined && configuredPolicyPath !== '') {
-    multichatPolicyPath = isAbsolute(configuredPolicyPath)
-      ? configuredPolicyPath
-      : resolvePath(multichatWorkspaceDir, configuredPolicyPath)
-  } else {
-    multichatPolicyPath = join(multichatWorkspaceDir, 'chats', 'policy.yaml')
-  }
+  // FIX-G / M3: policy_path is an exact file path, relative to the workspace dir.
+  const paths = resolveMultichatPaths(config.multichat)
+  multichatWorkspaceDir = paths.workspaceDir
+  multichatPolicyPath = paths.policyPath
   multichatStateDir =
     config.multichat.state_dir
     ?? join(multichatWorkspaceDir, 'state', 'multichat')

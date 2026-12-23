@@ -1,7 +1,7 @@
 // The hook commands the installer writes, run by bash exactly as Claude Code
 // runs them, against the real receiver started from the generated config.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -44,7 +44,7 @@ async function installed() {
   expect(install.exitCode).toBe(0)
   process.env.TELEGRAM_WEBHOOK_TOKEN = launcher.TELEGRAM_WEBHOOK_TOKEN; process.env.AGENT_ID = launcher.AGENT_ID
   const live: ActivityStatusEvent[] = []; let compacts = 0; const ordinary: string[] = []
-  const paths = getStatePaths(config, launcher); ensureStateDirs(paths)
+  const paths = getStatePaths(config, { TELEGRAM_BOT_TOKEN: launcher.TELEGRAM_BOT_TOKEN!, TELEGRAM_STATE_DIR: state }); ensureStateDirs(paths)
   handle = await startWebhookServer(config, { mcpServer: { notification: async () => {} } as never, config, statePaths: paths, log: silentLog,
     statusManager: { recordActivityByChatId: async (chat: string) => { ordinary.push(chat) } } as never,
     liveHooks: { handleDisplayText: () => {}, handleCompact: () => { compacts += 1 }, handleEvent: (_chat: string, event: ActivityStatusEvent) => { live.push(event) } } })

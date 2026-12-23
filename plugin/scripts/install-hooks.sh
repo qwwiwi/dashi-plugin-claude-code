@@ -57,8 +57,11 @@ PERMISSION_REQUEST_TIMEOUT_MS=""
 PERMISSION_REQUEST_TIMEOUT_SET=""
 NO_PERMISSION_REQUEST=""
 LIVE_ARGS=()
+# 1 while only the four basic arguments were given.
+PLAIN=1
 
 while [ $# -gt 0 ]; do
+  case "$1" in --settings|--chat-id|--webhook-url|--agent-id) ;; *) PLAIN=0;; esac
   case "$1" in
     --settings)
       SETTINGS="$2"; shift 2;;
@@ -113,6 +116,16 @@ if [[ ! "$WEBHOOK_URL" =~ ^https?:// ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# First update from 1.5.1: the old update.sh is still in memory and calls only
+# this script. For the settings of an installed agent that has not been switched
+# over yet, the whole step (config keys, local password, hooks) is done here
+# once. Our own scripts say `skip`; explicit feeder flags mean a manual run.
+if [ "${DASHI_DISPLAY_DEFAULTS:-}" != skip ] && [ -n "${TELEGRAM_STATE_DIR:-}" ] && [ "$PLAIN" = 1 ] \
+  && [ ! -e "$TELEGRAM_STATE_DIR/display-defaults.json" ] \
+  && grep -qF -e "\"settings\": \"$SETTINGS\"" -e "\"settings\":\"$SETTINGS\"" "$TELEGRAM_STATE_DIR/install.json" 2>/dev/null; then
+  exec bun "$SCRIPT_DIR/display-defaults.ts" --state-dir "$TELEGRAM_STATE_DIR" --settings "$SETTINGS" --hooks
+fi
 PATCH_TS="$SCRIPT_DIR/patch-claude-settings.ts"
 
 if [ ! -f "$PATCH_TS" ]; then

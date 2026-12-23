@@ -99,7 +99,6 @@ describe('clone lifecycle scripts (no network or real services)', () => {
     const originalEnv = readFileSync(envPath, 'utf8'); const second = f.run('install.sh', f.installArgs)
     expect(second.code).toBe(0); expect(second.out).not.toContain(f.env.TELEGRAM_BOT_TOKEN)
     expect(JSON.parse(readFileSync(configPath, 'utf8')).custom).toBe('preserve'); expect(readFileSync(envPath, 'utf8')).toBe(originalEnv)
-    expect(readdirSync(f.state).some(n => n.includes('.bak.'))).toBe(true)
     const settingsDir = join(f.dir, 'workspace/.claude')
     expect(readdirSync(settingsDir).some(n => n.startsWith('settings.json.bak.'))).toBe(true)
     const settings = JSON.parse(readFileSync(join(settingsDir, 'settings.json'), 'utf8'))
@@ -406,6 +405,29 @@ describe('mirror and live progress work without extra steps (1.6.0)', () => {
     expect(readdirSync(f.state).filter((n) => n.startsWith('config.json.bak.'))).toHaveLength(1)
     const token = /^TELEGRAM_WEBHOOK_TOKEN=(\w{64})$/m.exec(readFileSync(envPath, 'utf8'))?.[1]
     expect(token).toBeDefined(); expect(r.out).not.toContain(token!)
+  })
+  test('a failed switch-on is never reported as success, and nothing is restarted', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs, { TEST_PLATFORM: 'Darwin' })
+    // Unreadable settings: the hooks cannot be registered.
+    writeFileSync(join(f.dir, 'workspace/.claude/settings.json'), '{ nope'); writeFileSync(f.log, '')
+    const r = f.run('update.sh', ['--restart', '--state-dir', f.state], { TEST_PLATFORM: 'Darwin', TMUX: '' })
+    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL')
+    const calls = readFileSync(f.log, 'utf8')
+    expect(calls).toContain('doctor '); expect(calls).not.toContain('launchctl kickstart')
+  })
+  test('the switch-on step fails and the doctor finds nothing: still not a success', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const r = f.run('update.sh', ['--state-dir', f.state], { TEST_ON_PULL: `echo 'process.exit(1)' > '${join(f.repo, 'plugin/scripts/display-defaults.ts')}'` })
+    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL')
+  })
+  test('install.sh for another owner than the config names switches nothing on, in no step', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); delete cfg.tmux_mirror; delete cfg.live_progress; cfg.owner_chat_ids = [7]; cfg.allowed_user_ids = [7, 987654321]; cfg.allowed_chat_ids = [7, 987654321]
+    writeFileSync(join(f.state, 'config.json'), JSON.stringify(cfg)); rmSync(join(f.state, 'display-defaults.json'), { force: true })
+    const envPath = join(f.state, 'channel.env')
+    writeFileSync(envPath, readFileSync(envPath, 'utf8').split('\n').filter((l) => !l.startsWith('TELEGRAM_ALLOWED_')).join('\n'))
+    expect(f.run('install.sh', f.installArgs).code).toBe(0)
+    expect(read(f).tmux_mirror).toBeUndefined(); expect(read(f).live_progress).toBeUndefined()
   })
   test('update never turns on what the owner turned off', () => {
     const f = fixture(); f.run('install.sh', f.installArgs)

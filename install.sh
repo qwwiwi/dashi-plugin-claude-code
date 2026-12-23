@@ -66,7 +66,8 @@ else
   read_context
   backup "$SETTINGS"
   echo 'Registering standard plugin hooks'
-  TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
+  # `skip`: the renderer has already decided about the displays, with --owner-id in hand.
+  DASHI_DISPLAY_DEFAULTS=skip TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
 fi
 STARTED=0
 if [[ "$PLATFORM" == Linux ]]; then

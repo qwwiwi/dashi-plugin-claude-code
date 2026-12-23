@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 // Render installation artifacts without starting a process or invoking a service.
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 
-import { ownerDisplayChat } from '../plugin/scripts/config-probe.js'
-import { fillDisplayDefaults, withWebhookToken } from '../plugin/scripts/display-defaults.js'
+import { fillDisplayDefaults, ownerChatHint, recordDisplayDefaults, withWebhookToken } from '../plugin/scripts/display-defaults.js'
+import { backupPrivately, withStateLock, writeAtomic } from '../plugin/scripts/private-files.js'
+import { resolveDisplayRecipient } from '../plugin/src/config.js'
+import { loadEnvFile } from '../plugin/src/preboot-env.js'
 
 function required(key: string): string {
   const value = process.env[key]
@@ -97,6 +99,9 @@ try {
   const session = `channel-${agent}`
   const service = platform === 'Linux' ? `${session}.service` : `com.dashi-plugin.${session}`
   const serviceFile = platform === 'Linux' ? join(stateDir, service) : join(home, 'Library/LaunchAgents', `${service}.plist`)
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  // One writer at a time, from the first read to the last write.
+  withStateLock(stateDir, () => {
   // Read and validate every existing owner source before creating or replacing files.
   let config: Record<string, any> = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) : JSON.parse(readFileSync(join(repo, 'examples/config.example.json'), 'utf8'))
   if (!existsSync(configFile)) config = { ...config, allowed_user_ids: [owner], allowed_chat_ids: [owner], owner_chat_ids: [owner], permission_relay: { allowed_user_ids: [owner] }, memory: { ...config.memory, workspace_path: workspace, agent_label: agent } }
@@ -115,10 +120,20 @@ try {
   if (!Array.isArray(effectiveUsers) || !effectiveUsers.includes(owner) || !Array.isArray(effectiveChats) || !effectiveChats.includes(owner) || !(config.permission_relay?.allowed_user_ids ?? effectiveUsers).includes(owner)) throw new Error('Existing owner configuration does not allow TELEGRAM_OWNER_ID; review config.json and channel.env before retrying')
   const webhookPort = existingEnv === null && !existsSync(configFile) ? freeWebhookPort(stateDir) : Number(config.webhook?.port) || 8089
   let addedKeys: string[] = []
-  if (!existsSync(configFile)) config.webhook = { ...config.webhook, port: webhookPort }
-  else if (ownerDisplayChat({ allowed_chat_ids: effectiveChats, allowed_user_ids: effectiveUsers, owner_chat_ids: config.owner_chat_ids }) !== null) {
+  let recorded: string[] | null = null
+  let displayHint = ''
+  const recipient = resolveDisplayRecipient({ allowed_chat_ids: effectiveChats, allowed_user_ids: effectiveUsers, owner_chat_ids: config.owner_chat_ids })
+  if (!existsSync(configFile)) {
+    config.webhook = { ...config.webhook, port: webhookPort }
+    recorded = fillDisplayDefaults({}).added // the example has them on: an older version did not
+  } else if (recipient.chat === ownerText) {
     // Rerun: only absent keys are added; an explicit setting stays.
     ({ config, added: addedKeys } = fillDisplayDefaults(config))
+    recorded = addedKeys
+  } else if (fillDisplayDefaults(config).added.length > 0) {
+    // The terminal goes to --owner-id or to nobody.
+    displayHint = recipient.chat === null ? ownerChatHint(configFile, recipient.reason, ownerText)
+      : `the config names another owner than --owner-id: if this terminal is yours, set "owner_chat_ids": [${ownerText}] in ${configFile}`
   }
   const token = existingEnv === null ? required('TELEGRAM_BOT_TOKEN') : env.get('TELEGRAM_BOT_TOKEN') ?? ''
   if (!/^[1-9]\d*:[A-Za-z0-9_-]+$/.test(token)) throw new Error('Invalid or missing TELEGRAM_BOT_TOKEN; set it in the private channel.env')
@@ -129,9 +144,12 @@ try {
     TELEGRAM_WORKSPACE_ROOT: envLiteral(workspace), AGENT_ID: agent, TELEGRAM_STATE_DIR: envLiteral(stateDir), TELEGRAM_MEMORY_WORKSPACE: envLiteral(workspace), TELEGRAM_MEMORY_AGENT_LABEL: agent, TELEGRAM_WEBHOOK_PORT: String(webhookPort) }
   for (const [key, value] of Object.entries(envValues)) envText = envText.replace(new RegExp(`^${key}=.*$`, 'm'), () => `${key}=${value}`)
   envText += `\nTELEGRAM_CONFIG_FILE=${envLiteral(configFile)}\n`
-  // Without this token the plugin refuses every hook event.
-  envText = withWebhookToken(envText) ?? envText
-  const envWithToken = existingEnv === null ? null : withWebhookToken(existingEnv)
+  // Without this token the plugin refuses every hook event. The plugin also reads
+  // <state>/.env for what channel.env leaves unset: a token there stays the one.
+  const fallback: NodeJS.ProcessEnv = Object.fromEntries(env)
+  loadEnvFile(join(stateDir, '.env'), fallback)
+  if (!fallback.TELEGRAM_WEBHOOK_TOKEN) envText = withWebhookToken(envText) ?? envText
+  const envWithToken = existingEnv === null || fallback.TELEGRAM_WEBHOOK_TOKEN ? null : withWebhookToken(existingEnv)
   const claudeCommand = [claude, '--settings', settings, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions', '--dangerously-load-development-channels', 'server:dashi-channel'].map(shell).join(' ')
   // An already-running tmux server retains an older environment. Load the
   // private file inside the actual pane, without passing secrets in argv.
@@ -144,33 +162,30 @@ try {
   // "not absolute", a fatal unit error) and accepts spaces, so plugin-dir stays unquoted.
   if (platform === 'Linux') escaped.wrapper = `"${escaped.wrapper!.replaceAll('$', () => '$$')}"`
   const serviceText = render(template(platform === 'Linux' ? 'systemd-unit.service.example' : 'launchd-plist.example.plist'), escaped)
-  const stamp = `${new Date().toISOString().replaceAll(':', '-')}-${process.pid}`
   function write(file: string, content: string, mode = 0o600): void {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     if (existsSync(file)) {
       if (!lstatSync(file).isFile()) throw new Error(`Refusing to replace non-regular file: ${file}`)
-      const backup = `${file}.bak.${stamp}`
-      copyFileSync(file, backup)
-      chmodSync(backup, mode)
-      console.log(`Backed up ${file}`)
+      if (readFileSync(file, 'utf8') !== content) { backupPrivately(file, mode); console.log(`Backed up ${file}`) }
     }
-    writeFileSync(file, content, { mode })
-    chmodSync(file, mode)
-    console.log(`Rendered ${file}`)
+    console.log(`${writeAtomic(file, content, mode) ? 'Rendered' : 'Unchanged'} ${file}`)
   }
   mkdirSync(workspace, { recursive: true })
+  if (recorded !== null) recordDisplayDefaults(stateDir, recorded)
   if (!existsSync(configFile) || addedKeys.length > 0) write(configFile, JSON.stringify(config, null, 2) + '\n')
   if (addedKeys.length > 0) console.log(`Switched on by default in ${configFile}: ${addedKeys.join(', ')}`)
+  if (displayHint !== '') console.log(`Terminal mirror and live progress not switched on: ${displayHint}, then run install.sh again.`)
   if (existingEnv === null) write(envFile, envText)
   else {
     // No backup: a copy would hold the bot token once more.
-    if (envWithToken !== null) { writeFileSync(envFile, envWithToken); console.log(`Created TELEGRAM_WEBHOOK_TOKEN in ${envFile} (not shown)`) }
-    chmodSync(envFile, 0o600)
+    writeAtomic(envFile, envWithToken ?? existingEnv, 0o600)
+    if (envWithToken !== null) console.log(`Created TELEGRAM_WEBHOOK_TOKEN in ${envFile} (not shown)`)
   }
   write(mcp, JSON.stringify({ mcpServers: { 'dashi-channel': { command: bun, args: [join(pluginDir, 'src/server.ts')] } } }, null, 2) + '\n')
   write(wrapper, wrapperText, 0o700)
   write(serviceFile, serviceText, 0o644)
   write(join(stateDir, 'install.json'), JSON.stringify({ agent, workspace, stateDir, settings, platform, service, serviceFile, session, envFile, pluginDir }, null, 2) + '\n')
+  })
 } catch (error) {
   // Validation never interpolates environment values or parser contents.
   console.error(`Install rendering failed: ${error instanceof SyntaxError ? 'Invalid existing config.json' : error instanceof Error ? error.message : 'unknown error'}`)

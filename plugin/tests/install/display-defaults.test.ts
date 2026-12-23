@@ -1,7 +1,8 @@
 // Terminal mirror + live progress on by default: what is written, and what is
 // never touched. Drives the real CLI against a temp installation.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -34,6 +35,10 @@ describe('fillDisplayDefaults (pure)', () => {
     const r = fillDisplayDefaults({ live_progress: { enabled: true, with_mirror: false } })
     expect(r).toEqual({ config: { live_progress: { enabled: true, with_mirror: false } }, added: [] })
   })
+  test('an explicit mirror next to with_mirror: false is not stopped by a live message nobody asked for', () => {
+    const own = { tmux_mirror: { enabled: true }, live_progress: { with_mirror: false } }
+    expect(fillDisplayDefaults(own)).toEqual({ config: own, added: [] })
+  })
   test('a second run adds nothing', () => {
     expect(fillDisplayDefaults(fillDisplayDefaults({}).config).added).toEqual([])
   })
@@ -55,6 +60,9 @@ describe('withWebhookToken (pure)', () => {
     expect(withWebhookToken('TELEGRAM_WEBHOOK_TOKEN=\n')).toMatch(/^TELEGRAM_WEBHOOK_TOKEN=[0-9a-f]{64}$/m)
     expect(withWebhookToken('TELEGRAM_WEBHOOK_TOKEN=\n')!.match(/WEBHOOK_TOKEN=/g)).toHaveLength(1)
   })
+  test('filling an empty assignment keeps the export and the comment of the owner', () => {
+    expect(withWebhookToken("export TELEGRAM_WEBHOOK_TOKEN=''  # local password\nB=2\n")).toMatch(/^export TELEGRAM_WEBHOOK_TOKEN=[0-9a-f]{64}  # local password\nB=2\n$/)
+  })
 })
 
 function installation(config: unknown, envExtra = '') {
@@ -70,9 +78,14 @@ function installation(config: unknown, envExtra = '') {
     const p = Bun.spawnSync([process.execPath, CLI, '--state-dir', state, ...args], { env: { ...env, HOME: root } })
     return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString() }
   }
+  const start = async (...args: string[]) => {
+    const p = Bun.spawn([process.execPath, CLI, '--state-dir', state, ...args], { env: { ...env, HOME: root }, stdout: 'pipe', stderr: 'pipe' })
+    const out = await new Response(p.stdout).text() + await new Response(p.stderr).text()
+    return { code: await p.exited, out }
+  }
   const json = () => JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>
   const backups = () => readdirSync(state).filter((n) => n.startsWith('config.json.bak.'))
-  return { root, state, configPath, envPath, settings, run, json, backups }
+  return { root, state, workspace, configPath, envPath, settings, env, run, start, json, backups }
 }
 const base = { allowed_user_ids: [42], webhook: { enabled: true, port: 8089 } }
 
@@ -108,12 +121,14 @@ describe('display-defaults CLI on an existing installation', () => {
     expect(f.run().code).toBe(0)
     expect(readFileSync(f.configPath, 'utf8')).toBe(before); expect(f.backups()).toEqual([])
   })
-  test('the chat the displays would go to is not the first owner: nothing is switched on', () => {
-    // 7 is a second allowed person; the runtime would pick that private chat.
+  test('several allowed users and no owner_chat_ids: nothing is switched on, the line to add is named', () => {
+    // The order of an allowlist does not say whose terminal it is.
     const f = installation({ ...base, allowed_user_ids: [42, 7], allowed_chat_ids: [7, 42] })
     const r = f.run()
     expect(r.code).toBe(0); expect(f.json().tmux_mirror).toBeUndefined(); expect(f.json().live_progress).toBeUndefined()
-    expect(r.out).toContain('owner_chat_ids')
+    expect(r.out).toContain('"owner_chat_ids": [<your Telegram user ID>]'); expect(r.out).toContain(f.configPath)
+    const reversed = installation({ ...base, allowed_user_ids: [42, 7], allowed_chat_ids: [42, 7] })
+    expect(reversed.run().code).toBe(0); expect(reversed.json().tmux_mirror).toBeUndefined()
   })
   test('owner_chat_ids settles it', () => {
     const f = installation({ ...base, allowed_user_ids: [42, 7], allowed_chat_ids: [7, 42], owner_chat_ids: [42] })
@@ -138,5 +153,129 @@ describe('display-defaults CLI on an existing installation', () => {
       expect(live?.hooks[0]!.command).toContain("TELEGRAM_HOOK_CHAT_ID='42'")
       expect(live?.hooks[0]!.command).toContain('http://127.0.0.1:8123/hooks/agent')
     }
+  })
+  test('--hooks reports to the owner, not to the first chat of the list', () => {
+    const f = installation({ ...base, allowed_chat_ids: [-100500, 42] })
+    expect(f.run('--hooks').code).toBe(0)
+    expect(readFileSync(f.settings, 'utf8')).toContain("TELEGRAM_HOOK_CHAT_ID='42'")
+    expect(readFileSync(f.settings, 'utf8')).not.toContain("TELEGRAM_HOOK_CHAT_ID='-100500'")
+  })
+  test('--hooks: an unchanged settings file leaves no backup behind', () => {
+    const f = installation(base); f.run('--hooks'); const names = () => readdirSync(join(f.workspace, '.claude')).sort()
+    const before = names()
+    expect(f.run('--hooks').code).toBe(0); expect(names()).toEqual(before)
+  })
+  test('a failed hook registration is a failed run', () => {
+    const f = installation(base); mkdirSync(join(f.workspace, '.claude')); writeFileSync(f.settings, '{ nope')
+    expect(f.run('--hooks').code).toBe(1); expect(readFileSync(f.settings, 'utf8')).toBe('{ nope')
+  })
+})
+
+describe('the password the launcher already gives is never overridden', () => {
+  const untouched = (f: ReturnType<typeof installation>): void => {
+    const env = readFileSync(f.envPath, 'utf8'); const r = f.run()
+    expect(r.code).toBe(0); expect(readFileSync(f.envPath, 'utf8')).toBe(env)
+    expect(r.out).not.toContain('own_PASSWORD'); expect(r.out).not.toContain('Created TELEGRAM_WEBHOOK_TOKEN')
+  }
+  test('from a file channel.env sources', () => {
+    const f = installation(base, 'source ./private.env\n'); writeFileSync(join(f.workspace, 'private.env'), 'TELEGRAM_WEBHOOK_TOKEN=own_PASSWORD\n'); untouched(f)
+  })
+  test('from the .env of the state directory', () => {
+    const f = installation(base); writeFileSync(join(f.state, '.env'), 'TELEGRAM_WEBHOOK_TOKEN=own_PASSWORD\n'); untouched(f)
+  })
+})
+
+describe('private, atomic and serialized writes', () => {
+  test('parallel runs create one password and one backup', async () => {
+    const f = installation(base)
+    const runs = await Promise.all(Array.from({ length: 5 }, () => f.start()))
+    expect(runs.map((r) => r.code)).toEqual([0, 0, 0, 0, 0])
+    expect(runs.filter((r) => r.out.includes('Created TELEGRAM_WEBHOOK_TOKEN'))).toHaveLength(1)
+    expect(readFileSync(f.envPath, 'utf8').match(/^TELEGRAM_WEBHOOK_TOKEN=/gm)).toHaveLength(1)
+    expect(f.backups()).toHaveLength(1)
+  })
+  test('the lock comes before the reading: what another step wrote meanwhile is seen', async () => {
+    const f = installation(base); const lock = new Database(join(f.state, '.lifecycle.lock'), { create: true }); lock.exec('BEGIN EXCLUSIVE')
+    const waiting = f.start()
+    await Bun.sleep(700)
+    writeFileSync(f.envPath, `${readFileSync(f.envPath, 'utf8')}TELEGRAM_WEBHOOK_TOKEN=from_the_other_step\n`)
+    writeFileSync(f.configPath, JSON.stringify({ ...base, tmux_mirror: { enabled: false } }))
+    lock.close()
+    expect((await waiting).code).toBe(0)
+    expect(readFileSync(f.envPath, 'utf8').match(/^TELEGRAM_WEBHOOK_TOKEN=.*$/gm)).toEqual(['TELEGRAM_WEBHOOK_TOKEN=from_the_other_step'])
+    expect(f.json().tmux_mirror).toEqual({ enabled: false })
+  })
+  test('a file is replaced as a whole: whoever holds the old one still reads all of it', () => {
+    const f = installation(base); const before = [f.configPath, f.envPath].map((p) => ({ fd: openSync(p, 'r'), text: readFileSync(p, 'utf8') }))
+    expect(f.run().code).toBe(0)
+    for (const { fd, text } of before) { expect(readFileSync(fd, 'utf8')).toBe(text); closeSync(fd) }
+    expect(readdirSync(f.state).filter((n) => n.includes('.tmp.'))).toEqual([])
+  })
+  test('the backup is private even when the config was readable by everyone; its own mode stays', () => {
+    const f = installation(base); chmodSync(f.configPath, 0o644); f.run()
+    expect(statSync(join(f.state, f.backups()[0]!)).mode & 0o777).toBe(0o600)
+    expect(statSync(f.configPath).mode & 0o777).toBe(0o644)
+  })
+  test('a looser channel.env becomes private when the password goes into it', () => {
+    const f = installation(base); chmodSync(f.envPath, 0o644); f.run()
+    expect(statSync(f.envPath).mode & 0o777).toBe(0o600)
+  })
+  test('a symlinked config stays a symlink', () => {
+    const f = installation(base); const real = join(f.root, 'real.json'); renameSync(f.configPath, real); symlinkSync(real, f.configPath)
+    expect(f.run().code).toBe(0)
+    expect(lstatSync(f.configPath).isSymbolicLink()).toBe(true); expect(JSON.parse(readFileSync(real, 'utf8'))).toMatchObject(ON)
+  })
+})
+
+describe('--undo before going back to an older version', () => {
+  test('restores the state from before the switch-on and keeps everything else', () => {
+    const f = installation({ ...base, custom: 'keep', tmux_mirror: { max_lines: 20 } }); f.run('--hooks')
+    const cfg = f.json(); cfg.later = 'added by the owner'; writeFileSync(f.configPath, JSON.stringify(cfg))
+    const r = f.run('--undo')
+    expect(r.code).toBe(0)
+    expect(f.json()).toEqual({ ...base, custom: 'keep', tmux_mirror: { max_lines: 20 }, later: 'added by the owner' })
+    expect(readFileSync(f.settings, 'utf8')).not.toContain('dashi-live-progress-hook')
+    expect(readFileSync(f.settings, 'utf8')).toContain('dashi-channel-hook')
+    // The next update switches it on again.
+    expect(f.run().code).toBe(0); expect(f.json()).toMatchObject(ON)
+  })
+  test('does not touch what the owner had set, before or after', () => {
+    const f = installation({ ...base, tmux_mirror: { enabled: true } }); f.run()
+    const cfg = f.json(); cfg.live_progress = { enabled: false, with_mirror: true }; writeFileSync(f.configPath, JSON.stringify(cfg))
+    expect(f.run('--undo').code).toBe(0)
+    expect(f.json()).toEqual({ ...base, tmux_mirror: { enabled: true }, live_progress: { enabled: false } })
+  })
+  test('two switch-ons add up; nothing recorded means nothing to undo', () => {
+    const f = installation(base); expect(f.run('--undo').code).toBe(0); expect(f.json()).toEqual(base)
+    f.run(); const cfg = f.json(); delete cfg.tmux_mirror; writeFileSync(f.configPath, JSON.stringify(cfg)); f.run()
+    expect(f.run('--undo').code).toBe(0); expect(f.json()).toEqual(base)
+  })
+})
+
+describe('install-hooks.sh called by the updater of 1.5.1', () => {
+  // The old update.sh stays in memory and calls the new script with these arguments.
+  const old = (f: ReturnType<typeof installation>, extra: string[] = [], settings = f.settings) => {
+    const p = Bun.spawnSync(['bash', join(pluginDir, 'scripts/install-hooks.sh'), '--settings', settings, '--chat-id', '42', '--webhook-url', 'http://127.0.0.1:8089/hooks/agent', '--agent-id', 'student', ...extra],
+      { env: { ...f.env, HOME: f.root, TELEGRAM_STATE_DIR: f.state } })
+    return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString() }
+  }
+  test('switches the displays on, creates the password, registers the step feeders', () => {
+    const f = installation(base); const r = old(f)
+    expect(r.code).toBe(0); expect(f.json()).toMatchObject(ON)
+    expect(readFileSync(f.envPath, 'utf8')).toMatch(/^TELEGRAM_WEBHOOK_TOKEN=\w{64}$/m)
+    expect(readFileSync(f.settings, 'utf8')).toContain('dashi-live-progress-hook')
+  })
+  test('happens once: a later call registers hooks only', () => {
+    const f = installation(base); old(f); const cfg = f.json(); delete cfg.tmux_mirror; writeFileSync(f.configPath, JSON.stringify(cfg))
+    expect(old(f).code).toBe(0); expect(f.json().tmux_mirror).toBeUndefined()
+  })
+  test('settings of something else, or an explicit choice of feeders, never touch the installation', () => {
+    const f = installation(base)
+    expect(old(f, [], join(f.root, 'other.json')).code).toBe(0); expect(old(f, ['--no-live-progress']).code).toBe(0)
+    expect(f.json()).toEqual(base); expect(existsSync(join(f.root, 'other.json'))).toBe(true)
+  })
+  test('a failure is the failure of the updater step', () => {
+    const f = installation(base); writeFileSync(f.configPath, '{ nope')
+    expect(old(f).code).not.toBe(0)
   })
 })

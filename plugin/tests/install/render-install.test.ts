@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -49,6 +50,8 @@ test('renders a private owner config and a supervised Linux service without secr
 test('preserves config/env on rerun and backs up each replaced service artifact', () => {
   const f = fixture()
   expect(f.run().exitCode).toBe(0)
+  // Something that really has to be replaced: an unchanged artifact is left alone.
+  for (const name of ['channel-wrapper.sh', 'channel.mcp.json', 'channel-student.service', 'install.json']) writeFileSync(join(f.state, name), 'older\n')
   const configFile = join(f.state, 'config.json')
   const custom = JSON.parse(readFileSync(configFile, 'utf8'))
   custom.custom = 'preserve this'
@@ -343,4 +346,101 @@ test('a second agent gets its own webhook port, in the config and in the env fil
   expect(f.run().exitCode).toBe(0)
   const second = port(join(f.root, 'second'))
   expect(second[0]).toBe(second[1]); expect(second[0]).not.toBe(first[0])
+})
+
+const configOf = (f: { state: string }) => JSON.parse(readFileSync(join(f.state, 'config.json'), 'utf8')) as Record<string, unknown>
+/** An installation of an older version: several allowed people, displays never mentioned. */
+function older(patch: Record<string, unknown>) {
+  const f = fixture(); f.run()
+  const { live_progress: _l, tmux_mirror: _m, ...config } = configOf(f)
+  const env = readFileSync(join(f.state, 'channel.env'), 'utf8')
+  const ids = (key: string, config: string) => patch[config] === undefined ? '' : `${key}=${(patch[config] as number[]).join(',')}`
+  writeFileSync(join(f.state, 'channel.env'), env.replace(/^TELEGRAM_ALLOWED_USER_IDS=.*$/m, ids('TELEGRAM_ALLOWED_USER_IDS', 'allowed_user_ids')).replace(/^TELEGRAM_ALLOWED_CHAT_IDS=.*$/m, ids('TELEGRAM_ALLOWED_CHAT_IDS', 'allowed_chat_ids')))
+  const next = { ...config, ...patch }
+  for (const key of Object.keys(next)) if (next[key] === undefined) delete next[key]
+  writeFileSync(join(f.state, 'config.json'), JSON.stringify(next))
+  return f
+}
+
+test('a new installation names its owner explicitly and records what was switched on', () => {
+  const f = fixture(); f.run()
+  expect(configOf(f).owner_chat_ids).toEqual([123456])
+  expect(JSON.parse(readFileSync(join(f.state, 'display-defaults.json'), 'utf8')).added).toEqual(['tmux_mirror.enabled', 'live_progress.enabled', 'live_progress.with_mirror'])
+})
+
+test('rerun: the terminal is never switched on towards somebody who is not --owner-id', () => {
+  for (const [patch, line] of [
+    // Nobody says who the owner is, and 7 comes first.
+    [{ allowed_user_ids: [7, 123456], allowed_chat_ids: [7, 123456], owner_chat_ids: undefined, permission_relay: undefined }, '"owner_chat_ids": [123456]'],
+    // The config names another owner than the installer was given.
+    [{ allowed_user_ids: [7, 123456], allowed_chat_ids: [7, 123456], owner_chat_ids: [7], permission_relay: undefined }, '"owner_chat_ids": [123456]'],
+  ] as const) {
+    const f = older(patch); const r = f.run()
+    expect(r.exitCode).toBe(0)
+    expect(configOf(f).tmux_mirror).toBeUndefined(); expect(configOf(f).live_progress).toBeUndefined()
+    expect(r.stdout.toString()).toContain(line)
+  }
+  const named = older({ allowed_user_ids: [7, 123456], allowed_chat_ids: [7, 123456], owner_chat_ids: [123456], permission_relay: undefined })
+  expect(named.run().exitCode).toBe(0); expect(configOf(named).tmux_mirror).toEqual({ enabled: true })
+})
+
+test('rerun: the password is created without being printed, a loose channel.env becomes private', () => {
+  const f = older({}); const envFile = join(f.state, 'channel.env')
+  writeFileSync(envFile, readFileSync(envFile, 'utf8').replace(/^TELEGRAM_WEBHOOK_TOKEN=.*$/m, '')); chmodSync(envFile, 0o644)
+  const r = f.run(); const secret = envToken(f)
+  expect(secret).toBeDefined(); expect(r.stdout.toString() + r.stderr.toString()).not.toContain(secret!)
+  expect(statSync(envFile).mode & 0o777).toBe(0o600)
+  chmodSync(envFile, 0o644); f.run()
+  expect(statSync(envFile).mode & 0o777).toBe(0o600)
+})
+
+test('a password in the .env of the state directory is not overridden', () => {
+  const f = older({}); const envFile = join(f.state, 'channel.env')
+  writeFileSync(envFile, readFileSync(envFile, 'utf8').replace(/^TELEGRAM_WEBHOOK_TOKEN=.*$/m, ''))
+  writeFileSync(join(f.state, '.env'), 'TELEGRAM_WEBHOOK_TOKEN=own_PASSWORD\n')
+  const r = f.run()
+  expect(r.exitCode).toBe(0); expect(readFileSync(envFile, 'utf8')).not.toMatch(/^TELEGRAM_WEBHOOK_TOKEN=/m); expect(r.stdout.toString()).not.toContain('own_PASSWORD')
+})
+
+test('rerun replaces files as a whole and leaves unchanged ones alone', () => {
+  const f = older({}); const envFile = join(f.state, 'channel.env')
+  writeFileSync(envFile, readFileSync(envFile, 'utf8').replace(/^TELEGRAM_WEBHOOK_TOKEN=.*$/m, ''))
+  const held = ['config.json', 'channel.env'].map((n) => ({ fd: openSync(join(f.state, n), 'r'), text: readFileSync(join(f.state, n), 'utf8') }))
+  expect(f.run().exitCode).toBe(0)
+  for (const { fd, text } of held) { expect(readFileSync(fd, 'utf8')).toBe(text); closeSync(fd) }
+  const names = readdirSync(f.state).sort()
+  expect(f.run().exitCode).toBe(0); expect(readdirSync(f.state).sort()).toEqual(names)
+  expect(names.filter((n) => n.includes('.tmp.'))).toEqual([])
+})
+
+test('the lock comes before the reading: a password another step wrote meanwhile stays', async () => {
+  const f = older({}); const envFile = join(f.state, 'channel.env')
+  const bare = readFileSync(envFile, 'utf8').replace(/^TELEGRAM_WEBHOOK_TOKEN=.*$/m, ''); writeFileSync(envFile, bare)
+  const lock = new Database(join(f.state, '.lifecycle.lock'), { create: true }); lock.exec('BEGIN EXCLUSIVE')
+  const p = Bun.spawn([process.execPath, join(repo, 'scripts/render-install.ts')], { env: f.env, stdout: 'ignore', stderr: 'ignore' })
+  await Bun.sleep(500)
+  writeFileSync(envFile, `${bare}TELEGRAM_WEBHOOK_TOKEN=from_the_other_step\n`)
+  lock.close()
+  expect(await p.exited).toBe(0)
+  expect(readFileSync(envFile, 'utf8')).toBe(`${bare}TELEGRAM_WEBHOOK_TOKEN=from_the_other_step\n`)
+})
+
+test('two installers of the same agent at once: one password, a whole env file', async () => {
+  const f = fixture()
+  const runs = await Promise.all([0, 1, 2].map(async () => {
+    const p = Bun.spawn([process.execPath, join(repo, 'scripts/render-install.ts')], { env: f.env, stdout: 'pipe', stderr: 'pipe' })
+    const out = await new Response(p.stdout).text(); return { code: await p.exited, out }
+  }))
+  expect(runs.map((r) => r.code)).toEqual([0, 0, 0])
+  expect(runs.filter((r) => r.out.includes(`Rendered ${join(f.state, 'channel.env')}`))).toHaveLength(1)
+  expect(envToken(f)).toBeDefined(); expect(readFileSync(join(f.state, 'channel.env'), 'utf8')).toContain(token)
+})
+
+test('a port something already listens on is not given to the agent', () => {
+  let busy: { stop(force?: boolean): void } | undefined
+  try { busy = Bun.listen({ hostname: '127.0.0.1', port: 8089, socket: { data() {} } }) } catch { /* taken by something else: just as good */ }
+  try {
+    const f = fixture(); expect(f.run().exitCode).toBe(0)
+    expect((configOf(f).webhook as { port: number }).port).not.toBe(8089)
+  } finally { busy?.stop(true) }
 })

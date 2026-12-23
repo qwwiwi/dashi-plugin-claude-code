@@ -11,7 +11,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --state-dir|--settings) [[ $# -ge 2 && -n "$2" ]] || fail 'Option requires a value'; if [[ "$1" == --state-dir ]]; then STATE_DIR="$2"; else SETTINGS="$2"; fi; shift 2;;
     --restart) RESTART=1; shift;; --dry-run) DRY_RUN=1; shift;;
-    -h|--help) echo 'Usage: ./update.sh [--state-dir PATH --settings PATH] [--dry-run] [--restart]'; echo 'Turns the terminal mirror and the live progress message on only where their keys are absent. Exit codes: 0 updated, doctor has no FAIL; 3 updated, doctor reports FAIL; 1 not updated.'; echo 'Refuses to start if the checkout has any uncommitted change (tracked edits or untracked files). If dependency install or tests fail after the pull, it runs git reset --hard to the recorded commit: tracked files only; untracked and ignored files are never deleted.'; echo 'Refuses to start if the channel has no explicit owner (allowed_user_ids in config.json or TELEGRAM_ALLOWED_USER_IDS); the pulled code is checked again before tests and any restart (rollback on refusal); it never writes the ID itself.'; echo 'Run it as the account that owns the installation (the service user): the owner check executes the channel env file and refuses any other account, root included. Restart with a separate sudo command.'; exit 0;;
+    -h|--help) echo 'Usage: ./update.sh [--state-dir PATH --settings PATH] [--dry-run] [--restart]'; echo 'Turns the terminal mirror and the live progress message on only where their keys are absent. Exit codes: 0 updated, doctor has no FAIL; 3 updated, but a step failed or doctor reports FAIL; 1 not updated.'; echo 'Refuses to start if the checkout has any uncommitted change (tracked edits or untracked files). If dependency install or tests fail after the pull, it runs git reset --hard to the recorded commit: tracked files only; untracked and ignored files are never deleted.'; echo 'Refuses to start if the channel has no explicit owner (allowed_user_ids in config.json or TELEGRAM_ALLOWED_USER_IDS); the pulled code is checked again before tests and any restart (rollback on refusal); it never writes the ID itself.'; echo 'Run it as the account that owns the installation (the service user): the owner check executes the channel env file and refuses any other account, root included. Restart with a separate sudo command.'; exit 0;;
     *) fail 'Unknown option (use --help)';;
   esac
 done
@@ -60,13 +60,16 @@ CLEAR_TELEGRAM=(); while IFS= read -r name; do CLEAR_TELEGRAM+=(-u "$name"); don
 # The pulled code decides whether the channel would start: probe it before tests, hooks and any restart.
 (cd "$REPO/plugin" && bun install && require_file "$PROBE" && bun "$PROBE" --state-dir "$STATE_DIR" && env ${CLEAR_TELEGRAM[@]+"${CLEAR_TELEGRAM[@]}"} bun test) || rollback
 require_file "$REPO/plugin/scripts/install-hooks.sh"
-# Validated code only: absent display keys are switched on (config backup), explicit settings stay.
-bun "$REPO/plugin/scripts/display-defaults.ts" --state-dir "$STATE_DIR" || echo 'Default displays were not checked; the doctor below names what is missing.' >&2
-echo 'Re-registering standard plugin hooks'
-TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
+# Validated code only: absent display keys are switched on (config backup), explicit settings stay,
+# the local password is created if the launcher has none, the standard hooks are registered again.
+echo 'Switching on absent defaults and re-registering standard plugin hooks'
+bun "$REPO/plugin/scripts/display-defaults.ts" --state-dir "$STATE_DIR" --settings "$SETTINGS" --hooks || {
+  FAILED_STEP='default displays and hooks'
+  echo "This step failed: $FAILED_STEP. The reason is printed above; the channel is not restarted." >&2
+}
 run_doctor --check-latest
 restart_hint
-if [[ "$RESTART" == 1 ]]; then
+if [[ "$RESTART" == 1 && -z "$FAILED_STEP" ]]; then
   # Check again after tests: never sever an active conversation.
   if inside_channel; then fail "Refusing restart inside tmux session $SESSION"; fi
   if [[ "$PLATFORM" == Linux ]]; then

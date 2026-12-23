@@ -27,14 +27,22 @@ import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rm
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
-import { configFilePath, loadConfig, resolveOwnerChatIds, type AppConfig } from '../src/config.js'
+import { loadPolicyFromPath, resolveMultichatPaths, shouldLiveProgressForChat, shouldMirrorTmuxForChat, type MultichatPolicy } from '../src/chats/policy-loader.js'
+import { AppConfigSchema, configFilePath, loadConfig, resolveDisplayRecipient, type AppConfig, type DisplayRecipient } from '../src/config.js'
 import { loadEnvFile, prebootEnvFile } from '../src/preboot-env.js'
 
 export type ProbeReason = 'missing' | 'invalid' | 'unreadable' | 'token' | 'probe' | 'account'
 
 export type ProbeResult =
-  | { ok: true, configPath: string, owner: number, chat: string, displayChat: string | null, webhookHost: string, webhookPort: number }
+  | { ok: true, configPath: string, owner: number, chat: string, displays: DisplayFacts, webhookToken: boolean, webhookHost: string, webhookPort: number }
   | { ok: false, configPath: string | null, reason: ProbeReason, detail: string }
+
+/** Who gets the terminal mirror and the live steps, and what the multichat policy says about that chat. */
+export interface DisplayFacts {
+  recipient: DisplayRecipient
+  /** null = multichat is off. `error` = the runtime cannot load the file and runs without multichat. */
+  policy: { path: string, error: boolean, listed: boolean, mirror: boolean, live: boolean } | null
+}
 
 export interface InstallMeta {
   workspace: string
@@ -65,15 +73,20 @@ export function readInstallMeta(stateDir: string): InstallMeta | null {
   }
 }
 
-/**
- * The private chat of the terminal mirror and the live message (the choice of
- * selectMirrorChat with `with_mirror`), or null when that chat is not the first
- * owner's own: then nothing may be switched on without being asked.
- */
-export function ownerDisplayChat(config: Pick<AppConfig, 'allowed_chat_ids' | 'allowed_user_ids' | 'owner_chat_ids'>): string | null {
-  const owners = resolveOwnerChatIds(config as AppConfig).map(String)
-  const chosen = config.allowed_chat_ids.map(String).find((id) => owners.includes(id))
-  return chosen !== undefined && chosen === owners[0] ? chosen : null
+/** The runtime's own answer: its recipient rule, its policy path and its policy loader. */
+export function resolveDisplayFacts(config: AppConfig, env: NodeJS.ProcessEnv, cwd: string): DisplayFacts {
+  const recipient = resolveDisplayRecipient(config)
+  if (!config.multichat.enabled) return { recipient, policy: null }
+  const path = resolve(cwd, resolveMultichatPaths(config.multichat, env, cwd).policyPath)
+  let policy: MultichatPolicy
+  try {
+    policy = loadPolicyFromPath(path)
+  } catch {
+    return { recipient, policy: { path, error: true, listed: false, mirror: true, live: true } }
+  }
+  const chat = recipient.chat
+  return { recipient, policy: { path, error: false, listed: chat !== null && policy.chats[chat] !== undefined,
+    mirror: chat !== null && shouldMirrorTmuxForChat(policy, chat), live: chat !== null && shouldLiveProgressForChat(policy, chat) } }
 }
 
 /** Inner mode: the process env is the launcher env, cwd is the launch workspace. */
@@ -86,11 +99,13 @@ export function probeRuntime(env: NodeJS.ProcessEnv): ProbeResult {
     const config = loadConfig(env)
     const owner = config.allowed_user_ids[0]
     if (owner === undefined) return { ok: false, configPath, reason: 'missing', detail: 'owner ID not configured' }
-    const displayChat = ownerDisplayChat(config)
+    const displays = resolveDisplayFacts(config, env, process.cwd())
     return {
-      ok: true, configPath, owner, displayChat,
+      ok: true, configPath, owner, displays,
       // The hooks belong to the main session, that is the owner's private chat.
-      chat: displayChat ?? String(config.allowed_chat_ids[0] ?? owner),
+      chat: displays.recipient.chat ?? String(config.allowed_chat_ids[0] ?? owner),
+      // Yes or no only: the value never leaves this process.
+      webhookToken: !!env.TELEGRAM_WEBHOOK_TOKEN,
       webhookHost: config.webhook.host || '127.0.0.1',
       webhookPort: config.webhook.port || 8089,
     }
@@ -247,7 +262,10 @@ const couldNotRun = (reason: ProbeReason): boolean => reason === 'probe' || reas
 /**
  * CLI. `--inner`: internal, JSON on fd 3 for the outer process only (exit 2 without that fd).
  * `--state-dir <abs> [--json]`: exit 0 the runtime accepts, 3 refused, 1 check could not run.
- * `--json` prints {ok, reason, configPath} without IDs (doctor).
+ * `--json` prints {ok, reason, configPath} without IDs (doctor); with `--displays`
+ * also the recipient chat, the policy facts and whether the webhook token is set.
+ * `--displays-of <cwd>`: the same facts for a config JSON on stdin (doctor on a
+ * setup without install.json); exit 1 when the runtime rejects that config.
  */
 function main(argv: string[]): number {
   if (argv[0] === '--inner') {
@@ -258,11 +276,21 @@ function main(argv: string[]): number {
     writeSync(RESULT_FD, JSON.stringify(probeRuntime(process.env)) + '\n')
     return 0
   }
+  if (argv[0] === '--displays-of') {
+    try {
+      const input = JSON.parse(readFileSync(0, 'utf8')) as Record<string, unknown>
+      process.stdout.write(JSON.stringify(resolveDisplayFacts(AppConfigSchema.parse({ bot_id: 1, ...input }), process.env, argv[1] ?? '.')) + '\n')
+      return 0
+    } catch {
+      console.error('config-probe: the runtime rejects this config')
+      return 1
+    }
+  }
   const stateDir = argv[0] === '--state-dir' ? argv[1] ?? '' : ''
   if (!isAbsolute(stateDir)) { console.error('config-probe: --state-dir <absolute path> required'); return 1 }
   const result = probeInstallation(stateDir)
   if (argv.includes('--json')) {
-    process.stdout.write(JSON.stringify(result.ok ? { ok: true, configPath: result.configPath } : { ok: false, reason: result.reason, detail: result.detail, configPath: result.configPath }) + '\n')
+    process.stdout.write(JSON.stringify(result.ok ? { ok: true, configPath: result.configPath, ...(argv.includes('--displays') ? { displays: result.displays, webhookToken: result.webhookToken } : {}) } : { ok: false, reason: result.reason, detail: result.detail, configPath: result.configPath }) + '\n')
     return result.ok ? 0 : couldNotRun(result.reason) ? 1 : 3
   }
   if (result.ok) {

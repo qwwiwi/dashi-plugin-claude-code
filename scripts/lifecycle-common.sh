@@ -65,8 +65,14 @@ run_doctor() {
   printf 'Doctor: bun %q --state-dir %q\n' "$REPO/skills/doctor-dashi-plugin/scripts/doctor.ts" "$STATE_DIR"
 }
 # Last line of install/update. Exit codes: 0 done and no FAIL, 3 done but the
-# doctor found a FAIL, 1 the step itself failed (set by fail/set -e).
+# doctor found a FAIL or a later step failed (FAILED_STEP), 1 the step itself
+# failed (set by fail/set -e).
+FAILED_STEP=''
 finish_with_doctor() {
+  if [[ -n "$FAILED_STEP" ]]; then
+    echo "RESULT: $1, but this step failed: $FAILED_STEP (exit code 3; fix the reason above, then run it again)"
+    exit 3
+  fi
   if [[ "$DOCTOR_STATUS" == 0 ]]; then echo "RESULT: $1; doctor: no FAIL"; exit 0; fi
   echo "RESULT: $1; doctor: FAIL (exit code 3; see the \"fix\" lines above)"
   exit 3

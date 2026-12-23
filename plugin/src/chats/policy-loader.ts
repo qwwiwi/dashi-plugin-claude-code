@@ -12,7 +12,7 @@
 //     entry in policy.yaml is interpreted identically across modules.
 
 import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { JSON_SCHEMA, load as parseYaml } from 'js-yaml'
 import { z } from 'zod'
 
@@ -379,4 +379,28 @@ export function shouldLiveProgressForChat(
   const entry = policy.chats[chatId]
   if (entry === undefined) return false
   return entry.live_progress === true
+}
+
+/** Where the multichat files live. */
+export interface MultichatPaths {
+  workspaceDir: string
+  policyPath: string
+}
+
+/**
+ * The one resolution used by server.ts at boot and by scripts/config-probe.ts
+ * for the installer and the doctor. workspace_dir: config, CLAUDE_WORKSPACE_DIR,
+ * parent of cwd. policy_path is an EXACT file path, relative to workspace_dir;
+ * without it `<workspace_dir>/chats/policy.yaml`.
+ */
+export function resolveMultichatPaths(
+  multichat: { workspace_dir?: string | undefined, policy_path?: string | undefined },
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): MultichatPaths {
+  const workspaceDir = multichat.workspace_dir ?? env.CLAUDE_WORKSPACE_DIR ?? join(cwd, '..')
+  const configured = multichat.policy_path
+  const policyPath = configured === undefined || configured === '' ? join(workspaceDir, 'chats', 'policy.yaml')
+    : isAbsolute(configured) ? configured : resolve(workspaceDir, configured)
+  return { workspaceDir, policyPath }
 }
