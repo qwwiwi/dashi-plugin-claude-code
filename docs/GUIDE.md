@@ -172,7 +172,7 @@ After `./install.sh` the settings file is `<workspace>/.claude/settings.json`. G
 Two conditions for the events to arrive:
 
 - `webhook.enabled: true` in `config.json`. The installer's config has it; the default in the code is `false`, and the environment variables set only host and port.
-- `TELEGRAM_WEBHOOK_TOKEN` in `channel.env`. `./install.sh` creates a random one, `./update.sh` and `doctor --fix` add it when it is missing. Nobody has to know it. Without it the plugin answers every event with `503`.
+- `TELEGRAM_WEBHOOK_TOKEN` in `channel.env`. `./install.sh` creates a random one, `./update.sh` and `doctor --fix` add it when it is missing (not while the owner is unclear, see `owner_chat_ids`). A token in the `.env` of the state directory works too: the hooks and the plugin both read it there. Nobody has to know it. Without it the plugin answers every event with `503`.
 
 What a plain run registers:
 
@@ -513,7 +513,7 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 
 **Mirror and live message together.** After `./install.sh` both run in the owner's private chat: the config has `"with_mirror": true` in the `live_progress` block. In the code the default is `false`: the live message then takes the mirror's place. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
 
-**Who receives them.** Only the owner, in a private chat that is in `allowed_chat_ids`; never a group, never another person. The owner is the person in `owner_chat_ids`; without that key it is the only person in `allowed_user_ids`. If several people may write to the bot and `owner_chat_ids` is absent, nothing is sent, and the doctor prints the line to add: `"owner_chat_ids": [<your Telegram user ID>]`. If `policy.yaml` forbids the display for the owner's chat, nothing is sent either: it never moves to another chat.
+**Who receives them.** Only the owner, in a private chat that is in `allowed_chat_ids`; never a group, never another person. The owner is the person in `owner_chat_ids`; without that key it is the only person in `allowed_user_ids`. If several people may write to the bot and `owner_chat_ids` is absent, nothing is sent, the installer and the update create no webhook password and register no hooks (existing ones stay as they are), and the doctor prints the line to add: `"owner_chat_ids": [<your Telegram user ID>]`. If `policy.yaml` forbids the display for the owner's chat, nothing is sent either: it never moves to another chat.
 
 **Which terminal.** The plugin reads the tmux pane it runs in itself. If it cannot tell which pane that is, it takes the pane of the session `channel-<agent>` only when the session has exactly one. With several panes it sends nothing until you name one in `tmux_mirror.pane_target`.
 
@@ -728,7 +728,7 @@ It needs `install.json`. For an older manual installation, first put its private
 bun plugin/scripts/display-defaults.ts --state-dir ~/.claude/channels/<agent> --undo
 ```
 
-It removes only the keys the installer or the update added and you have not changed since, and the hooks of the live message. Do it before the switch: older versions do not know this command. The webhook password stays; older versions work with it.
+It removes only the keys the installer or the update added and you have not changed since, and the hooks of the live message. Do it before the switch: older versions do not know this command. If you updated with `--settings PATH`, give the same `--settings PATH` here. If the command stops with an error, fix the reason and run it again. The webhook password stays; older versions work with it.
 
 ### Start by hand
 

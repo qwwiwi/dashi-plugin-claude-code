@@ -60,13 +60,21 @@ A new installation works at once: nothing to switch on, nothing to edit by hand.
   plugin accepted one built-in agent name only. It now also accepts its own `AGENT_ID`.
 - With several panes in the session the mirror could read whichever was active. It
   reads its own pane, the one you name, or the only one; otherwise it sends nothing.
+- A tmux session is looked up by its exact name everywhere. A bare name also matched a
+  session whose name only starts with it, so the terminal of `channel-ab` could be taken
+  for that of `channel-a`.
+- With several people in `owner_chat_ids` the live message goes to one chat, the same as
+  the mirror; a chat removed from `allowed_chat_ids` gets no more edits of old messages.
+- While the owner is unclear, installer and update create no webhook password and
+  register no hooks; what was there stays as it is.
+- The hooks also find a webhook password that is only in the `.env` of the state directory.
 - Installer, update and doctor take one lock per installation and replace files as a
   whole, so two runs at once cannot create two webhook passwords or leave half a file.
   A password set in the environment or in a sourced file is not replaced.
 - The doctor asks the plugin itself who receives the displays and what `policy.yaml`
   allows; maps written on one line are read correctly.
 - `update.sh` names a failed switch-on in its `RESULT:` line (exit code `3`) and does
-  not restart the channel after it.
+  not restart the channel after it. «Update validated» appears only when every check passed.
 
 ### Upgrading
 - `./update.sh` is enough, also from 1.5.1: the mirror, the live message, the password
