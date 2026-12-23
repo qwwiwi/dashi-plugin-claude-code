@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "$2" ]] || fail 'Option requires a value'
       case "$1" in --agent) AGENT="$2";; --workspace) WORKSPACE="$2";; --state-dir) STATE_DIR="$2";; --settings) SETTINGS="$2";; --owner-id) OWNER_ID="$2";; esac; shift 2;;
     --dry-run) DRY_RUN=1; shift;; --start) START=1; shift;; --non-interactive) NONINTERACTIVE=1; shift;;
-    -h|--help) echo 'Usage: ./install.sh [--agent NAME --workspace PATH --owner-id ID --state-dir PATH --settings PATH] [--non-interactive] [--dry-run] [--start]'; echo 'The bot token is never an argument (visible in ps and shell history): use the TELEGRAM_BOT_TOKEN env or the hidden prompt; TELEGRAM_OWNER_ID supplies the installer owner ID.'; exit 0;;
+    -h|--help) echo 'Usage: ./install.sh [--agent NAME --workspace PATH --owner-id ID --state-dir PATH --settings PATH] [--non-interactive] [--dry-run] [--start]'; echo 'Without a terminal nothing is asked: a missing value is an error. The terminal mirror and the live progress message are on in the private chat of the owner; the webhook token is generated. Exit codes: 0 installed, doctor has no FAIL; 3 installed, doctor reports FAIL; 1 not installed.'; echo 'The bot token is never an argument (visible in ps and shell history): use the TELEGRAM_BOT_TOKEN env or the hidden prompt; TELEGRAM_OWNER_ID supplies the installer owner ID.'; exit 0;;
     --bot-token|--bot-token=*) fail 'The bot token is not accepted as an argument (visible in ps and shell history): set TELEGRAM_BOT_TOKEN or use the hidden prompt';;
     *) fail 'Unknown option (use --help)';;
   esac
@@ -55,6 +55,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo 'DRY RUN: render config and private mode-600 channel.env from examples; preserve existing config/env; timestamp backups before rewriting settings/service/wrapper/metadata'
   echo "DRY RUN: (cd $REPO/plugin && bun install)"
   echo "DRY RUN: plugin/scripts/install-hooks.sh --settings $SETTINGS --chat-id $OWNER_ID --agent-id $AGENT (standard plugin hooks only)"
+  echo 'DRY RUN: terminal mirror and live progress on in the private chat of the owner (absent keys only); generate TELEGRAM_WEBHOOK_TOKEN when missing'
   echo 'DRY RUN: render autonomous foreground tmux service (boot and crash recovery)'
 else
   echo "Installing dependencies in $REPO/plugin"
@@ -67,6 +68,7 @@ else
   echo 'Registering standard plugin hooks'
   TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
 fi
+STARTED=0
 if [[ "$PLATFORM" == Linux ]]; then
   echo 'Register the staged service and enable boot startup (requires sudo):'
   printf 'sudo install -m 644 %q %q\n' "$STATE_DIR/channel-$AGENT.service" "/etc/systemd/system/channel-$AGENT.service"
@@ -80,10 +82,13 @@ else
     if inside_channel; then fail "Cannot start/restart own tmux session $SESSION; use an external terminal"; fi
     if launchctl print "gui/$(id -u)/com.dashi-plugin.channel-$AGENT" >/dev/null 2>&1; then launchctl kickstart -k "gui/$(id -u)/com.dashi-plugin.channel-$AGENT"
     else launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.dashi-plugin.channel-$AGENT.plist"; fi
+    STARTED=1
   fi
 fi
 if [[ "$DRY_RUN" == 1 ]]; then echo 'DRY RUN: run doctor with explicit config/env/settings/session and print summary'
-else run_doctor; fi
+elif [[ "$STARTED" == 1 ]]; then wait_for_session; run_doctor
+else run_doctor --not-started; fi
 echo 'Next: authenticate Claude with claude /login if needed; start the service externally and verify a real Telegram DM.'
 printf 'Inspect session: tmux attach -t %q\n' "$SESSION"
 printf 'Update later: %q/update.sh --state-dir %q\n' "$REPO" "$STATE_DIR"
+[[ "$DRY_RUN" == 1 ]] || finish_with_doctor installed

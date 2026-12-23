@@ -1,8 +1,11 @@
 #!/usr/bin/env bun
 // Render installation artifacts without starting a process or invoking a service.
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+
+import { ownerDisplayChat } from '../plugin/scripts/config-probe.js'
+import { fillDisplayDefaults, withWebhookToken } from '../plugin/scripts/display-defaults.js'
 
 function required(key: string): string {
   const value = process.env[key]
@@ -48,6 +51,25 @@ function render(template: string, values: Record<string, string>): string {
   }
   return result
 }
+/** The first port from 8089 up that no sibling agent has in its env file and nothing listens on. */
+function freeWebhookPort(stateDir: string): number {
+  const channels = dirname(stateDir)
+  const taken = new Set<number>()
+  for (const name of existsSync(channels) ? readdirSync(channels) : []) {
+    const file = join(channels, name, 'channel.env')
+    if (!existsSync(file)) continue
+    const port = /^\s*(?:export\s+)?TELEGRAM_WEBHOOK_PORT=['"]?(\d+)/m.exec(readFileSync(file, 'utf8'))?.[1]
+    if (port !== undefined) taken.add(Number(port))
+  }
+  for (let port = 8089; port < 8189; port += 1) {
+    if (taken.has(port)) continue
+    try {
+      Bun.listen({ hostname: '127.0.0.1', port, socket: { data() {} } }).stop(true)
+      return port
+    } catch { /* in use */ }
+  }
+  throw new Error('No free local port between 8089 and 8188 for the webhook')
+}
 
 try {
   const agent = required('INSTALL_AGENT')
@@ -91,15 +113,25 @@ try {
   const effectiveUsers = env.has('TELEGRAM_ALLOWED_USER_IDS') ? env.get('TELEGRAM_ALLOWED_USER_IDS')!.split(',').map(Number) : config.allowed_user_ids
   const effectiveChats = env.has('TELEGRAM_ALLOWED_CHAT_IDS') ? env.get('TELEGRAM_ALLOWED_CHAT_IDS')!.split(',').map(Number) : config.allowed_chat_ids ?? effectiveUsers
   if (!Array.isArray(effectiveUsers) || !effectiveUsers.includes(owner) || !Array.isArray(effectiveChats) || !effectiveChats.includes(owner) || !(config.permission_relay?.allowed_user_ids ?? effectiveUsers).includes(owner)) throw new Error('Existing owner configuration does not allow TELEGRAM_OWNER_ID; review config.json and channel.env before retrying')
+  const webhookPort = existingEnv === null && !existsSync(configFile) ? freeWebhookPort(stateDir) : Number(config.webhook?.port) || 8089
+  let addedKeys: string[] = []
+  if (!existsSync(configFile)) config.webhook = { ...config.webhook, port: webhookPort }
+  else if (ownerDisplayChat({ allowed_chat_ids: effectiveChats, allowed_user_ids: effectiveUsers, owner_chat_ids: config.owner_chat_ids }) !== null) {
+    // Rerun: only absent keys are added; an explicit setting stays.
+    ({ config, added: addedKeys } = fillDisplayDefaults(config))
+  }
   const token = existingEnv === null ? required('TELEGRAM_BOT_TOKEN') : env.get('TELEGRAM_BOT_TOKEN') ?? ''
   if (!/^[1-9]\d*:[A-Za-z0-9_-]+$/.test(token)) throw new Error('Invalid or missing TELEGRAM_BOT_TOKEN; set it in the private channel.env')
   const template = (name: string) => readFileSync(join(repo, 'examples', name), 'utf8')
   // Render all content before mutations, including validation of dotenv-compatible paths.
   let envText = template('channel.env.example')
   const envValues: Record<string, string> = { TELEGRAM_BOT_TOKEN: token, TELEGRAM_EXPECTED_BOT_ID: token.split(':')[0]!, TELEGRAM_ALLOWED_USER_IDS: ownerText, TELEGRAM_ALLOWED_CHAT_IDS: ownerText,
-    TELEGRAM_WORKSPACE_ROOT: envLiteral(workspace), AGENT_ID: agent, TELEGRAM_STATE_DIR: envLiteral(stateDir), TELEGRAM_MEMORY_WORKSPACE: envLiteral(workspace), TELEGRAM_MEMORY_AGENT_LABEL: agent }
+    TELEGRAM_WORKSPACE_ROOT: envLiteral(workspace), AGENT_ID: agent, TELEGRAM_STATE_DIR: envLiteral(stateDir), TELEGRAM_MEMORY_WORKSPACE: envLiteral(workspace), TELEGRAM_MEMORY_AGENT_LABEL: agent, TELEGRAM_WEBHOOK_PORT: String(webhookPort) }
   for (const [key, value] of Object.entries(envValues)) envText = envText.replace(new RegExp(`^${key}=.*$`, 'm'), () => `${key}=${value}`)
   envText += `\nTELEGRAM_CONFIG_FILE=${envLiteral(configFile)}\n`
+  // Without this token the plugin refuses every hook event.
+  envText = withWebhookToken(envText) ?? envText
+  const envWithToken = existingEnv === null ? null : withWebhookToken(existingEnv)
   const claudeCommand = [claude, '--settings', settings, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions', '--dangerously-load-development-channels', 'server:dashi-channel'].map(shell).join(' ')
   // An already-running tmux server retains an older environment. Load the
   // private file inside the actual pane, without passing secrets in argv.
@@ -127,9 +159,14 @@ try {
     console.log(`Rendered ${file}`)
   }
   mkdirSync(workspace, { recursive: true })
-  if (!existsSync(configFile)) write(configFile, JSON.stringify(config, null, 2) + '\n')
+  if (!existsSync(configFile) || addedKeys.length > 0) write(configFile, JSON.stringify(config, null, 2) + '\n')
+  if (addedKeys.length > 0) console.log(`Switched on by default in ${configFile}: ${addedKeys.join(', ')}`)
   if (existingEnv === null) write(envFile, envText)
-  else chmodSync(envFile, 0o600)
+  else {
+    // No backup: a copy would hold the bot token once more.
+    if (envWithToken !== null) { writeFileSync(envFile, envWithToken); console.log(`Created TELEGRAM_WEBHOOK_TOKEN in ${envFile} (not shown)`) }
+    chmodSync(envFile, 0o600)
+  }
   write(mcp, JSON.stringify({ mcpServers: { 'dashi-channel': { command: bun, args: [join(pluginDir, 'src/server.ts')] } } }, null, 2) + '\n')
   write(wrapper, wrapperText, 0o700)
   write(serviceFile, serviceText, 0o644)

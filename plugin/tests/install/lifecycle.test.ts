@@ -28,7 +28,7 @@ function fixture() {
   command('bun', `if [[ "\${1:-}" == "--version" ]]; then echo 1.3.14
 elif [[ "\${1:-}" == "install" ]]; then ${leakProbe}; echo 'bun install' >> "$TEST_LOG"; echo "bun-install token=\${TELEGRAM_BOT_TOKEN:+SET}" >> "$TEST_ENVLOG"
 elif [[ "\${1:-}" == "test" ]]; then echo 'bun test' >> "$TEST_LOG"; { echo 'bun-test begin'; env | grep '^TELEGRAM_' | cut -d= -f1 || true; echo 'bun-test end'; } >> "$TEST_ENVLOG"; exit "\${TEST_FAIL_TESTS:-0}"
-elif [[ "\${1:-}" == *doctor.ts ]]; then echo 'doctor summary (stub)'; echo "doctor $*" >> "$TEST_LOG"
+elif [[ "\${1:-}" == *doctor.ts ]]; then echo 'doctor summary (stub)'; echo "doctor $*" >> "$TEST_LOG"; exit "\${TEST_DOCTOR_EXIT:-0}"
 else exec '${realBun.replace(/'/g, "'\\''")}' "$@"; fi`)
   command('git', `echo "git $*" >> "$TEST_LOG"
 case "\${1:-}" in
@@ -369,5 +369,63 @@ describe('N8: the bot token never reaches a child process under any variable nam
     const f = fixture(); expect(f.run('install.sh', f.installArgs).code).toBe(0); writeFileSync(f.leaklog, '')
     expect(f.run('update.sh', ['--state-dir', f.state], { TOKEN: 'caller-exported-placeholder' }).code).toBe(0)
     expect(leaks(f)).toEqual([])
+  })
+})
+
+describe('mirror and live progress work without extra steps (1.6.0)', () => {
+  const read = (f: ReturnType<typeof fixture>) => JSON.parse(readFileSync(join(f.state, 'config.json'), 'utf8'))
+  const events = (f: ReturnType<typeof fixture>) => {
+    const hooks = JSON.parse(readFileSync(join(f.dir, 'workspace/.claude/settings.json'), 'utf8')).hooks as Record<string, Array<{ marker?: string }>>
+    return Object.keys(hooks).filter((e) => hooks[e]!.some((h) => h.marker === 'dashi-live-progress-hook')).sort()
+  }
+  test('one unattended install: config, hooks and token are all in place', () => {
+    const f = fixture(); const r = f.run('install.sh', f.installArgs)
+    expect(r.code).toBe(0)
+    expect(read(f)).toMatchObject({ tmux_mirror: { enabled: true }, live_progress: { enabled: true, with_mirror: true } })
+    expect(events(f)).toEqual(['PostToolUse', 'PreCompact', 'PreToolUse'])
+    expect(readFileSync(join(f.state, 'channel.env'), 'utf8')).toMatch(/^TELEGRAM_WEBHOOK_TOKEN=[0-9a-f]{64}$/m)
+  })
+  test('the doctor runs by itself, knows nothing was started yet, and its verdict is the exit code', () => {
+    const f = fixture(); const ok = f.run('install.sh', f.installArgs)
+    expect(readFileSync(f.log, 'utf8')).toContain('--not-started')
+    expect(ok.out).toContain('RESULT: installed; doctor: no FAIL')
+    const bad = f.run('install.sh', f.installArgs, { TEST_DOCTOR_EXIT: '1' })
+    expect(bad.code).toBe(3); expect(bad.out).toContain('RESULT: installed; doctor: FAIL')
+    // The remaining steps are still printed.
+    expect(bad.out).toContain('systemctl enable')
+  })
+  test('update: absent keys are switched on with a backup, the token appears, the doctor verdict is the exit code', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); delete cfg.tmux_mirror; delete cfg.live_progress; writeFileSync(join(f.state, 'config.json'), JSON.stringify(cfg))
+    const envPath = join(f.state, 'channel.env')
+    writeFileSync(envPath, readFileSync(envPath, 'utf8').split('\n').filter((l) => !l.startsWith('TELEGRAM_WEBHOOK_TOKEN=')).join('\n'))
+    const r = f.run('update.sh', ['--state-dir', f.state], { TEST_DOCTOR_EXIT: '1' })
+    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated; doctor: FAIL')
+    expect(read(f)).toMatchObject({ tmux_mirror: { enabled: true }, live_progress: { enabled: true, with_mirror: true } })
+    expect(events(f)).toHaveLength(3)
+    expect(readdirSync(f.state).filter((n) => n.startsWith('config.json.bak.'))).toHaveLength(1)
+    const token = /^TELEGRAM_WEBHOOK_TOKEN=(\w{64})$/m.exec(readFileSync(envPath, 'utf8'))?.[1]
+    expect(token).toBeDefined(); expect(r.out).not.toContain(token!)
+  })
+  test('update never turns on what the owner turned off', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); cfg.tmux_mirror = { enabled: false }; cfg.live_progress = { enabled: false, with_mirror: false }
+    const text = JSON.stringify(cfg); writeFileSync(join(f.state, 'config.json'), text)
+    expect(f.run('update.sh', ['--state-dir', f.state]).code).toBe(0)
+    expect(readFileSync(join(f.state, 'config.json'), 'utf8')).toBe(text)
+    expect(events(f)).toEqual([])
+  })
+  test('a failed update leaves config and env alone', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); delete cfg.live_progress; const text = JSON.stringify(cfg); writeFileSync(join(f.state, 'config.json'), text)
+    expect(f.run('update.sh', ['--state-dir', f.state], { TEST_FAIL_TESTS: '1' }).code).toBe(1)
+    expect(readFileSync(join(f.state, 'config.json'), 'utf8')).toBe(text)
+  })
+  test('macOS --start waits for the session before the doctor, and the wait is bounded', () => {
+    const f = fixture()
+    const r = f.run('install.sh', [...f.installArgs, '--start'], { TEST_PLATFORM: 'Darwin', INSTALL_START_WAIT_SEC: '1', TMUX: '' })
+    expect(r.code).toBe(0); expect(readFileSync(f.log, 'utf8')).toContain('launchctl')
+    const doctor = readFileSync(f.log, 'utf8').split('\n').find((l) => l.startsWith('doctor '))!
+    expect(doctor).not.toContain('--not-started')
   })
 })

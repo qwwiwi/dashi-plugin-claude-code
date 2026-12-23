@@ -11,7 +11,14 @@
     "source_tag": "tg"
   },
   "status": {
+    "enabled": false
+  },
+  "tmux_mirror": {
     "enabled": true
+  },
+  "live_progress": {
+    "enabled": true,
+    "with_mirror": true
   },
   "voice": {
     "provider": "auto",

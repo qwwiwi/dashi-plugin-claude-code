@@ -51,12 +51,37 @@ read_context() {
   context="$(bun "$REPO/scripts/lifecycle-context.ts" "$STATE_DIR" "$SETTINGS")" || fail 'Cannot read installation context; rerun install.sh with explicit inputs'
   { IFS= read -r AGENT; IFS= read -r WORKSPACE; IFS= read -r SETTINGS; IFS= read -r ENV_FILE; IFS= read -r SERVICE; IFS= read -r SESSION; IFS= read -r OWNER_ID; IFS= read -r WEBHOOK_URL; IFS= read -r CONFIG_FILE; IFS= read -r CHAT_ID; } <<< "$context"
 }
+# run_doctor [doctor flags]. The verdict goes to DOCTOR_STATUS
+# (0 no FAIL, else the doctor's exit code); finish_with_doctor turns it into the
+# exit code of the script, so an unattended agent cannot miss it.
+DOCTOR_STATUS=0
 run_doctor() {
-  local latest="${1:-}"
   local args=("$REPO/skills/doctor-dashi-plugin/scripts/doctor.ts" --plugin-dir "$REPO/plugin" --settings "$SETTINGS" --mcp "$STATE_DIR/channel.mcp.json" --env "$ENV_FILE" --env-loader shell --user "$OWNER_ID" --chat "$CHAT_ID" --session "$SESSION" --no-autodetect)
-  [[ -z "$latest" ]] || args+=(--check-latest)
+  args+=("$@")
   echo 'Running doctor (read-only; readiness may require starting/authenticating the channel)'
-  if ! bun "${args[@]}"; then echo 'Doctor reported FAIL or incomplete coverage. Follow the summary actions, then rerun doctor after starting the channel.'; fi
+  DOCTOR_STATUS=0
+  bun "${args[@]}" || DOCTOR_STATUS=$?
+  if [[ "$DOCTOR_STATUS" != 0 ]]; then echo 'Doctor reported FAIL. Follow the "fix" lines above, then rerun it:'; fi
+  printf 'Doctor: bun %q --state-dir %q\n' "$REPO/skills/doctor-dashi-plugin/scripts/doctor.ts" "$STATE_DIR"
+}
+# Last line of install/update. Exit codes: 0 done and no FAIL, 3 done but the
+# doctor found a FAIL, 1 the step itself failed (set by fail/set -e).
+finish_with_doctor() {
+  if [[ "$DOCTOR_STATUS" == 0 ]]; then echo "RESULT: $1; doctor: no FAIL"; exit 0; fi
+  echo "RESULT: $1; doctor: FAIL (exit code 3; see the \"fix\" lines above)"
+  exit 3
+}
+# After a start on this machine: wait until the session shows a known screen, so
+# the doctor judges a started session and not one that is still loading.
+wait_for_session() {
+  local limit="${INSTALL_START_WAIT_SEC:-60}" waited=0 screen=''
+  echo "Waiting up to ${limit}s for the session $SESSION"
+  while (( waited < limit )); do
+    screen="$(bash "$REPO/scripts/confirm-startup-screen.sh" --classify "$SESSION" 2>/dev/null || true)"
+    case "$screen" in ''|unknown|no-session|dev-channels) ;; *) break;; esac
+    sleep 1; waited=$((waited + 1))
+  done
+  echo "Session screen: ${screen:-unknown}"
 }
 restart_hint() {
   if [[ "$PLATFORM" == Linux ]]; then printf 'Restart from an external terminal: sudo systemctl restart %q\n' "channel-$AGENT.service"

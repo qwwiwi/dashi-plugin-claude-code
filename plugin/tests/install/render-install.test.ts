@@ -296,3 +296,51 @@ for (const screen of ['dev-channels', 'trust-folder'] as const) {
     }
   })
 }
+
+const envToken = (f: { state: string }) => /^TELEGRAM_WEBHOOK_TOKEN=([0-9a-f]{64})$/m.exec(readFileSync(join(f.state, 'channel.env'), 'utf8'))?.[1]
+
+test('a new installation has the mirror and the live message on, explicitly, and one progress surface each', () => {
+  const f = fixture()
+  expect(f.run().exitCode).toBe(0)
+  const config = JSON.parse(readFileSync(join(f.state, 'config.json'), 'utf8'))
+  expect(config.tmux_mirror).toEqual({ enabled: true })
+  expect(config.live_progress).toEqual({ enabled: true, with_mirror: true })
+  // The classic status bubble would be a third moving message in the chat.
+  expect(config.status.enabled).toBe(false)
+  expect(config.webhook.enabled).toBe(true)
+})
+
+test('a new installation gets a webhook token: private, random, never printed or copied elsewhere', () => {
+  const f = fixture(); const r = f.run(); const other = fixture(); other.run()
+  const secret = envToken(f)
+  expect(secret).toBeDefined(); expect(envToken(other)).not.toBe(secret)
+  expect(statSync(join(f.state, 'channel.env')).mode & 0o777).toBe(0o600)
+  expect(r.stdout.toString() + r.stderr.toString()).not.toContain(secret!)
+  for (const file of readdirSync(f.state).filter((n) => n !== 'channel.env')) expect(readFileSync(join(f.state, file), 'utf8')).not.toContain(secret!)
+})
+
+test('a rerun over an older installation adds only what is absent and keeps an explicit off', () => {
+  const f = fixture(); f.run()
+  const configFile = join(f.state, 'config.json'); const envFile = join(f.state, 'channel.env')
+  const old = JSON.parse(readFileSync(configFile, 'utf8')); delete old.live_progress; old.tmux_mirror = { enabled: false }
+  writeFileSync(configFile, JSON.stringify(old))
+  writeFileSync(envFile, readFileSync(envFile, 'utf8').split('\n').filter((l) => !l.startsWith('TELEGRAM_WEBHOOK_TOKEN=')).join('\n'))
+  expect(f.run().exitCode).toBe(0)
+  const now = JSON.parse(readFileSync(configFile, 'utf8'))
+  expect(now.tmux_mirror).toEqual({ enabled: false })
+  expect(now.live_progress).toEqual({ enabled: true, with_mirror: true })
+  expect(envToken(f)).toBeDefined()
+  expect(readdirSync(f.state).filter((n) => n.startsWith('config.json.bak.'))).toHaveLength(1)
+  expect(readdirSync(f.state).filter((n) => n.startsWith('channel.env.bak'))).toEqual([])
+})
+
+test('a second agent gets its own webhook port, in the config and in the env file', () => {
+  const f = fixture(); f.run()
+  const port = (state: string) => [JSON.parse(readFileSync(join(state, 'config.json'), 'utf8')).webhook.port, Number(/^TELEGRAM_WEBHOOK_PORT=(\d+)$/m.exec(readFileSync(join(state, 'channel.env'), 'utf8'))![1])]
+  const first = port(f.state)
+  expect(first[0]).toBe(first[1])
+  f.env.INSTALL_AGENT = 'second'; f.env.INSTALL_STATE_DIR = join(f.root, 'second'); f.env.INSTALL_WORKSPACE = join(f.root, 'workspace2')
+  expect(f.run().exitCode).toBe(0)
+  const second = port(join(f.root, 'second'))
+  expect(second[0]).toBe(second[1]); expect(second[0]).not.toBe(first[0])
+})

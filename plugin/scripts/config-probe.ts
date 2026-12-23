@@ -27,13 +27,13 @@ import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rm
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
-import { configFilePath, loadConfig } from '../src/config.js'
+import { configFilePath, loadConfig, resolveOwnerChatIds, type AppConfig } from '../src/config.js'
 import { loadEnvFile, prebootEnvFile } from '../src/preboot-env.js'
 
 export type ProbeReason = 'missing' | 'invalid' | 'unreadable' | 'token' | 'probe' | 'account'
 
 export type ProbeResult =
-  | { ok: true, configPath: string, owner: number, chat: string, webhookHost: string, webhookPort: number }
+  | { ok: true, configPath: string, owner: number, chat: string, displayChat: string | null, webhookHost: string, webhookPort: number }
   | { ok: false, configPath: string | null, reason: ProbeReason, detail: string }
 
 export interface InstallMeta {
@@ -65,6 +65,17 @@ export function readInstallMeta(stateDir: string): InstallMeta | null {
   }
 }
 
+/**
+ * The private chat of the terminal mirror and the live message (the choice of
+ * selectMirrorChat with `with_mirror`), or null when that chat is not the first
+ * owner's own: then nothing may be switched on without being asked.
+ */
+export function ownerDisplayChat(config: Pick<AppConfig, 'allowed_chat_ids' | 'allowed_user_ids' | 'owner_chat_ids'>): string | null {
+  const owners = resolveOwnerChatIds(config as AppConfig).map(String)
+  const chosen = config.allowed_chat_ids.map(String).find((id) => owners.includes(id))
+  return chosen !== undefined && chosen === owners[0] ? chosen : null
+}
+
 /** Inner mode: the process env is the launcher env, cwd is the launch workspace. */
 export function probeRuntime(env: NodeJS.ProcessEnv): ProbeResult {
   // server.ts boot order: preboot <state>/.env fills unset keys, token check, loadConfig.
@@ -75,9 +86,11 @@ export function probeRuntime(env: NodeJS.ProcessEnv): ProbeResult {
     const config = loadConfig(env)
     const owner = config.allowed_user_ids[0]
     if (owner === undefined) return { ok: false, configPath, reason: 'missing', detail: 'owner ID not configured' }
+    const displayChat = ownerDisplayChat(config)
     return {
-      ok: true, configPath, owner,
-      chat: String(config.allowed_chat_ids[0] ?? owner),
+      ok: true, configPath, owner, displayChat,
+      // The hooks belong to the main session, that is the owner's private chat.
+      chat: displayChat ?? String(config.allowed_chat_ids[0] ?? owner),
       webhookHost: config.webhook.host || '127.0.0.1',
       webhookPort: config.webhook.port || 8089,
     }
