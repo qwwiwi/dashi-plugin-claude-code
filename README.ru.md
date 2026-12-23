@@ -91,6 +91,14 @@ tmux attach -t channel-myagent
 
 Чтобы дать агенту роль и правила, опишите их обычными словами в файле `~/.claude-lab/myagent/.claude/CLAUDE.md`: Claude Code читает его при старте сессии.
 
+Чтобы агент работал самостоятельно, возьмите за основу шаблон [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md): полномочия, проверка перед «готово», память. Для долгой фоновой работы добавьте [agent-jobs](https://github.com/qwwiwi/agent-jobs).
+
+**Держите контекст небольшим.** Длинная сессия на каждом шаге перечитывает весь контекст. Свежие версии Claude Code и так сжимают актуальные модели с окном 1M [около 400 тысяч токенов](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), но есть исключения. Чтобы закрепить значение, введите в сессии `/autocompact 400k` или добавьте в `.claude/settings.json` агента строку ниже и перезапустите сессию. Наш агент работает с этим значением, сжатие начинается примерно на 368 000 токенов.
+
+```json
+{ "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000" } }
+```
+
 ---
 
 ## Зачем нужен плагин
