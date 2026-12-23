@@ -90,6 +90,6 @@ if [[ "$DRY_RUN" == 1 ]]; then echo 'DRY RUN: run doctor with explicit config/en
 elif [[ "$STARTED" == 1 ]]; then wait_for_session; run_doctor
 else run_doctor --not-started; fi
 echo 'Next: authenticate Claude with claude /login if needed; start the service externally and verify a real Telegram DM.'
-printf 'Inspect session: tmux attach -t %q\n' "$SESSION"
+printf "Inspect session: tmux attach -t '=%s:'\n" "$SESSION"
 printf 'Update later: %q/update.sh --state-dir %q\n' "$REPO" "$STATE_DIR"
 [[ "$DRY_RUN" == 1 ]] || finish_with_doctor installed

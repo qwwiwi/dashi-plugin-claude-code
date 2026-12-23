@@ -23,7 +23,7 @@ describe('resolvePaneTarget', () => {
       .toEqual({ paneTarget: 'x:0.0', socketName: 's', via: 'env' })
   })
   test('no tmux environment: the exact session name the installer gives this agent', () => {
-    expect(resolvePaneTarget(none, { AGENT_ID: 'student' })).toEqual({ paneTarget: '=channel-student', via: 'agent-session' })
+    expect(resolvePaneTarget(none, { AGENT_ID: 'student' })).toEqual({ paneTarget: '=channel-student:', via: 'agent-session' })
   })
   test('nothing to go by: undefined, never the session of some other host', () => {
     expect(resolvePaneTarget(none, {})).toBeUndefined()
@@ -41,7 +41,7 @@ describe('verifyPaneTarget: a session name is not a pane', () => {
   test('exactly one pane in the session: that pane, by its id', async () => {
     const t = tmux('%4\n')
     expect(await verifyPaneTarget(session, t.exec)).toEqual({ paneTarget: '%4', socketName: 'sock', via: 'agent-session' })
-    expect(t.seen).toEqual([['-L', 'sock', 'list-panes', '-s', '-t', '=channel-student', '-F', '#{pane_id}']])
+    expect(t.seen).toEqual([['-L', 'sock', 'list-panes', '-s', '-t', '=channel-student:', '-F', '#{pane_id}']])
   })
   test('several panes: none, the active one may belong to something else', async () => {
     expect(await verifyPaneTarget(session, tmux('%4\n%9\n').exec)).toBeUndefined()

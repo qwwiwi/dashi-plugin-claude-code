@@ -751,7 +751,7 @@ export function checkDisplays(input: DisplayInput): Check[] {
     const P = { id: 'mirror-pane', title: 'Terminal the mirror reads' }
     if (input.pane === null) out.push({ ...P, status: 'skip', detail: 'not checked: the tmux session is unknown or tmux is not available to the doctor' })
     else if (input.pane.state === 'missing') out.push({ ...P, status: 'fail', detail: `tmux has no pane "${input.pane.target}", so the mirror stays empty`, fix: `remove tmux_mirror.pane_target and tmux_mirror.socket_name from config.json (and JARVIS_PANE_TARGET from channel.env): the pane is then found automatically; ${RESTART}` })
-    else if (input.pane.state === 'several') out.push({ ...P, status: 'warn', detail: `the session ${input.pane.target} has several panes: the mirror reads only the pane the plugin itself runs in, and when it cannot tell which one that is, nothing is sent`, fix: `keep one pane in this session, or name the right one in tmux_mirror.pane_target in config.json (find it with: tmux list-panes -s -t ${input.pane.target} -F '#{pane_id} #{pane_current_command}'), ${RESTART}` })
+    else if (input.pane.state === 'several') out.push({ ...P, status: 'warn', detail: `the session ${input.pane.target} has several panes: the mirror reads only the pane the plugin itself runs in, and when it cannot tell which one that is, nothing is sent`, fix: `keep one pane in this session, or name the right one in tmux_mirror.pane_target in config.json (find it with: tmux list-panes -s -t '${exactSession(input.pane.target)}' -F '#{pane_id} #{pane_current_command}'), ${RESTART}` })
     else if (input.pane.state === 'not-started') out.push({ ...P, status: 'info', detail: 'the session is not running; the pane is found when it starts' })
     else out.push({ ...P, status: 'pass', detail: `found (${input.pane.target})` })
   }
@@ -2804,6 +2804,11 @@ Read-only without --fix. Never restarts a service, never prints a secret.
 INFO = your own choice or an expected state, not a problem.
 Exit 0 = no FAIL, 1 = at least one FAIL, 2 = usage error.`
 
+/** tmux target of exactly this session: a bare name also matches a sibling whose name starts with it. */
+function exactSession(name: string): string {
+  return /^[\w-]+$/.test(name) ? `=${name}:` : name
+}
+
 interface SessionProbe {
   cap: ProbeResult
   /** Socket that answered ('' = default, null = none). */
@@ -2822,7 +2827,7 @@ interface SessionProbe {
  * socket of the matched unit goes first, its name can differ from the session.
  */
 function probeSession(session: string, sockets: (string | undefined)[]): SessionProbe {
-  const args = ['capture-pane', '-t', session, '-p', '-S', '-200']
+  const args = ['capture-pane', '-t', exactSession(session), '-p', '-S', '-200']
   const cap = probe('tmux', args)
   if (cap.code === 0) return { cap, socket: '', unavailable: false }
   if (cap.code === -1) return { cap, socket: null, unavailable: true }
@@ -2843,7 +2848,7 @@ function probeMirrorPane(config: Record<string, unknown> | null, envText: string
   if (session.socket === null) return { state: 'not-started', target }
   if (!explicit) {
     const socketArgs = session.socket ? ['-L', session.socket] : []
-    const panes = probe('tmux', [...socketArgs, 'list-panes', '-s', '-t', name, '-F', '#{pane_id}'])
+    const panes = probe('tmux', [...socketArgs, 'list-panes', '-s', '-t', exactSession(name), '-F', '#{pane_id}'])
     const count = panes.code === 0 ? panes.stdout.split('\n').filter((line) => /^%\d+$/.test(line.trim())).length : 0
     return count === 0 ? null : count === 1 ? { state: 'ok', target } : { state: 'several', target: name }
   }

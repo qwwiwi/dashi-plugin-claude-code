@@ -36,9 +36,10 @@ export function resolvePaneTarget(
   const socketPath = env.TMUX?.split(',')[0] // "socketPath,pid,sessionIdx"
   if (socketPath && env.TMUX_PANE && PANE_ID_RE.test(env.TMUX_PANE)) return { paneTarget: env.TMUX_PANE, socketPath, via: 'own-pane' }
   const agent = env.AGENT_ID ?? ''
-  // `=` asks tmux for the exact name: without it `channel-a` also matches `channel-ab`.
+  // The exact name takes both `=` and the trailing `:`. Without either of them
+  // tmux falls back to a prefix and `channel-a` also finds `channel-ab`.
   // Not to be captured before verifyPaneTarget has turned it into a pane id.
-  if (/^[a-z][a-z0-9_-]*$/.test(agent)) return { paneTarget: `=channel-${agent}`, ...socket, via: 'agent-session' }
+  if (/^[a-z][a-z0-9_-]*$/.test(agent)) return { paneTarget: `=channel-${agent}:`, ...socket, via: 'agent-session' }
   return undefined
 }
 

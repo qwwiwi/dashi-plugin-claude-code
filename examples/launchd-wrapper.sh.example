@@ -4,6 +4,8 @@
 set -euo pipefail
 ENV_FILE='<env-file-shell>'
 TMUX_SESSION='<session-shell>'
+# Exactly this session: a bare name also matches a longer one (channel-a, channel-ab).
+TMUX_TARGET="=$TMUX_SESSION:"
 TMUX_BIN='<tmux-shell>'
 WORKSPACE='<workspace-shell>'
 CLAUDE_CMD='<claude-command-shell>'
@@ -18,7 +20,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "Missing private channel environment: $ENV_FILE" >&2
   exit 78
 fi
-if "$TMUX_BIN" has-session -t "$TMUX_SESSION" 2>/dev/null; then
+if "$TMUX_BIN" has-session -t "$TMUX_TARGET" 2>/dev/null; then
   echo "Session $TMUX_SESSION already exists; stop it externally before starting the service." >&2
   exit 1
 fi
@@ -27,7 +29,7 @@ CONFIRM_PID=''
 cleanup() {
   trap - TERM INT
   if [[ -n "$CONFIRM_PID" ]]; then kill "$CONFIRM_PID" 2>/dev/null || true; fi
-  if [[ "$STARTED" == 1 ]]; then "$TMUX_BIN" kill-session -t "$TMUX_SESSION" 2>/dev/null || true; fi
+  if [[ "$STARTED" == 1 ]]; then "$TMUX_BIN" kill-session -t "$TMUX_TARGET" 2>/dev/null || true; fi
   exit 0
 }
 trap cleanup TERM INT
@@ -38,10 +40,10 @@ trap cleanup TERM INT
 echo "Starting $TMUX_SESSION"
 "$TMUX_BIN" new-session -d -s "$TMUX_SESSION" -c "$WORKSPACE" /bin/bash
 STARTED=1
-if ! "$TMUX_BIN" send-keys -t "$TMUX_SESSION" -l "exec ${CLAUDE_CMD}" \
-  || ! "$TMUX_BIN" send-keys -t "$TMUX_SESSION" C-m; then
+if ! "$TMUX_BIN" send-keys -t "$TMUX_TARGET" -l "exec ${CLAUDE_CMD}" \
+  || ! "$TMUX_BIN" send-keys -t "$TMUX_TARGET" C-m; then
   echo "Could not type the start command into $TMUX_SESSION" >&2
-  "$TMUX_BIN" kill-session -t "$TMUX_SESSION" 2>/dev/null || true
+  "$TMUX_BIN" kill-session -t "$TMUX_TARGET" 2>/dev/null || true
   exit 1
 fi
 # Startup dialogs. Never send blind input: no timed Enter, no key "just in
@@ -60,7 +62,7 @@ if [[ -f "$CONFIRM_SCRIPT" ]]; then
 else
   echo "Confirm script not found: $CONFIRM_SCRIPT; startup dialogs need an operator." >&2
 fi
-while "$TMUX_BIN" has-session -t "$TMUX_SESSION" 2>/dev/null; do sleep 1; done
+while "$TMUX_BIN" has-session -t "$TMUX_TARGET" 2>/dev/null; do sleep 1; done
 if [[ -n "$CONFIRM_PID" ]]; then
   kill "$CONFIRM_PID" 2>/dev/null || true
   wait "$CONFIRM_PID" 2>/dev/null || true

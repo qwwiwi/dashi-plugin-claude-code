@@ -23,7 +23,7 @@
 #   * Takes effect immediately for Stop/PreToolUse (hooks exec from disk per
 #     event). SessionStart context (e.g. the file-marker capability note) only
 #     reaches a session at spawn — restart long-lived per-chat tmux sessions
-#     (tmux kill-session -t multichat-<chat_id>; the router respawns on the
+#     (tmux kill-session -t '=multichat-<chat_id>:'; the router respawns on the
 #     next inbound message).
 #
 # Task-feeder note (2026-07-09): child multichat sessions deliberately carry

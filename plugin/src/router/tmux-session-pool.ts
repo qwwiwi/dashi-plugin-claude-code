@@ -420,7 +420,7 @@ export class TmuxSessionPool {
     const handle = this.sessions.get(chatId)
     if (handle === undefined) return
     try {
-      await runTmux(['kill-session', '-t', handle.sessionName])
+      await runTmux(['kill-session', '-t', exactSession(handle.sessionName)])
     } catch (err) {
       this.logger.warn('tmux kill-session failed', {
         chatId,
@@ -528,10 +528,10 @@ export class TmuxSessionPool {
     // dead-letter/, mismatched/, albums/ deliberately untouched.
   }
 
-  /** True iff `tmux has-session -t {sessionName}` exits 0. */
+  /** True iff `tmux has-session` finds a session of exactly this name. */
   async isAlive(sessionName: string): Promise<boolean> {
     try {
-      await runTmux(['has-session', '-t', sessionName])
+      await runTmux(['has-session', '-t', exactSession(sessionName)])
       return true
     } catch {
       return false
@@ -825,6 +825,11 @@ function buildSessionName(chatId: string): string {
   // (group ids may start with `-`). The plain `multichat-{chatId}`
   // shape is safe for all current allowed chat ids.
   return `multichat-${chatId}`
+}
+
+/** tmux target of exactly this session: a bare name also matches `multichat-123` for `multichat-12`. */
+function exactSession(sessionName: string): string {
+  return `=${sessionName}:`
 }
 
 /**

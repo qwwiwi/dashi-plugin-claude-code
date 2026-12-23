@@ -146,7 +146,7 @@ def log_paths(profile: CanaryProfile) -> dict[str, str]:
 
 
 def tmux_session_exists(profile: CanaryProfile, runner: SubprocessRunner) -> tuple[bool, str | None]:
-    result = runner.run(["tmux", "has-session", "-t", profile.session])
+    result = runner.run(["tmux", "has-session", "-t", f"={profile.session}:"])
     if result.returncode == 0:
         return True, None
     if result.returncode == 127:
@@ -243,7 +243,7 @@ def handle_attach(args: argparse.Namespace, env: dict[str, str], runner: Subproc
         return 2
     stdout.write("Detach with Ctrl-b d\n")
     stdout.flush()
-    result = runner.run(["tmux", "attach-session", "-t", profile.session], capture=False)
+    result = runner.run(["tmux", "attach-session", "-t", f"={profile.session}:"], capture=False)
     return result.returncode
 
 

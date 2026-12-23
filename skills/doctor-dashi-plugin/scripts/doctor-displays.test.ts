@@ -231,6 +231,23 @@ describe('doctor --state-dir / --not-started / --fix', () => {
     expect(by(f.report(['--state-dir', f.state]), 'mirror-pane')?.status).toBe('warn')
   })
 
+  test.skipIf(Bun.which('tmux') === null)('a sibling whose name starts with this one is not this session (real tmux, private socket)', () => {
+    const dir = mkdtempSync('/tmp/doctor-tmux-'); roots.push(dir)
+    const real = `env -u TMUX TMUX_TMPDIR='${dir}' '${Bun.which('tmux')}'`
+    const tmux = (line: string) => spawnSync('bash', ['-c', `${real} ${line}`], { encoding: 'utf8' })
+    const f = installed(ON, `exec ${real} "$@"`)
+    try {
+      expect(tmux("-f /dev/null new-session -d -s channel-student2 'echo Listening for channel messages from: server:dashi-channel; exec sleep 60'").status).toBe(0)
+      const alone = f.report(['--state-dir', f.state])
+      expect(by(alone, 'live-session')).toMatchObject({ status: 'fail', detail: 'tmux session not found' })
+      expect(by(alone, 'mirror-pane')?.status).toBe('info')
+      tmux("new-session -d -s channel-student 'exec sleep 60'"); tmux("split-window -t '=channel-student:' 'exec sleep 60'")
+      const both = f.report(['--state-dir', f.state])
+      expect(by(both, 'live-session')?.status).not.toBe('fail')
+      expect(by(both, 'mirror-pane')).toMatchObject({ status: 'warn', fix: expect.stringContaining("tmux list-panes -s -t '=channel-student:' ") })
+    } finally { tmux('kill-server') }
+  })
+
   // ── the answer comes from the runtime itself, not from a second reading ──
   const policyText = (chat: string): string => `version: 1\nallowlist: {chats: ["42"], users: ["42"]}\nmention_allowlist: []\nchats:\n  "42": ${chat}\n`
   const CHAT = 'mode: private, streaming: progress, edit_message_progress: false, delivery: streamed, persona_file: p.md, handoff_file: h.md, system_reminder: ""'

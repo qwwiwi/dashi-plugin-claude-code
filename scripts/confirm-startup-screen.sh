@@ -621,7 +621,11 @@ PANE_ID=''
 resolve_pane() {
   local id
   [ -z "$PANE_ID" ] || return 0
-  id="$(tmux_cmd display-message -p -t "$TARGET" '#{pane_id}' 2>/dev/null)" || return 1
+  # A bare session name is asked for exactly: tmux would otherwise fall back to a
+  # prefix and find channel-ab for channel-a. Any other target is taken as given.
+  local exact="$TARGET"
+  case "$TARGET" in *[!A-Za-z0-9_-]*) ;; *) exact="=$TARGET:" ;; esac
+  id="$(tmux_cmd display-message -p -t "$exact" '#{pane_id}' 2>/dev/null)" || return 1
   case "$id" in
     %*) ;;
     *) return 1 ;;
