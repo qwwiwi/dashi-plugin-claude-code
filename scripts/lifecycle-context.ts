@@ -26,7 +26,9 @@ try {
   const host = probe.webhookHost
   const port = probe.webhookPort
   if (!['127.0.0.1', 'localhost', '::1'].includes(host) || !/^\d+$/.test(String(port))) throw new Error('webhook address')
-  const values = [meta.agent, meta.workspace, settingsOverride || meta.settings, envFile, meta.serviceFile, meta.session, owner, `http://${host === '::1' ? '[::1]' : host}:${port}/hooks/agent`, probe.configPath, chat]
+  // Without a verified owner install.sh registers no hooks.
+  const recipient = probe.displays.recipient.chat === null ? 'none' : 'verified'
+  const values = [meta.agent, meta.workspace, settingsOverride || meta.settings, envFile, meta.serviceFile, meta.session, owner, `http://${host === '::1' ? '[::1]' : host}:${port}/hooks/agent`, probe.configPath, chat, recipient]
   if (values.some(v => typeof v !== 'string' || !v || /[\r\n\0]/.test(v))) throw new Error('metadata')
   if (!/^[a-z][a-z0-9_-]*$/.test(meta.agent) || meta.session !== `channel-${meta.agent}`) throw new Error('agent/session')
   process.stdout.write(values.join('\n') + '\n')

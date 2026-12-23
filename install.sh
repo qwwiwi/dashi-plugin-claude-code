@@ -64,10 +64,14 @@ else
   INSTALL_AGENT="$AGENT" INSTALL_WORKSPACE="$WORKSPACE" INSTALL_STATE_DIR="$STATE_DIR" INSTALL_SETTINGS="$SETTINGS" INSTALL_PLATFORM="$PLATFORM" INSTALL_REPO="$REPO" INSTALL_HOME="$HOME" INSTALL_CLAUDE="$(command -v claude)" INSTALL_TMUX="$(command -v tmux)" INSTALL_BUN="$(command -v bun)" TELEGRAM_BOT_TOKEN="$TOKEN" TELEGRAM_OWNER_ID="$OWNER_ID" bun "$REPO/scripts/render-install.ts"
   unset TOKEN TELEGRAM_BOT_TOKEN
   read_context
-  backup "$SETTINGS"
-  echo 'Registering standard plugin hooks'
-  # `skip`: the renderer has already decided about the displays, with --owner-id in hand.
-  DASHI_DISPLAY_DEFAULTS=skip TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
+  if [[ "$RECIPIENT" == none ]]; then
+    echo 'Plugin hooks not registered, existing ones stay as they are: the owner is not clear, see the line to add above.'
+  else
+    backup "$SETTINGS"
+    echo 'Registering standard plugin hooks'
+    # `skip`: the renderer has already decided about the displays, with --owner-id in hand.
+    DASHI_DISPLAY_DEFAULTS=skip TELEGRAM_STATE_DIR="$STATE_DIR" bash "$REPO/plugin/scripts/install-hooks.sh" --settings "$SETTINGS" --chat-id "$CHAT_ID" --webhook-url "$WEBHOOK_URL" --agent-id "$AGENT"
+  fi
 fi
 STARTED=0
 if [[ "$PLATFORM" == Linux ]]; then

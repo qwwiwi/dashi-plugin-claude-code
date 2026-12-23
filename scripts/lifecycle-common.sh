@@ -49,7 +49,7 @@ read_context() {
   local context
   require_file "$STATE_DIR/install.json"
   context="$(bun "$REPO/scripts/lifecycle-context.ts" "$STATE_DIR" "$SETTINGS")" || fail 'Cannot read installation context; rerun install.sh with explicit inputs'
-  { IFS= read -r AGENT; IFS= read -r WORKSPACE; IFS= read -r SETTINGS; IFS= read -r ENV_FILE; IFS= read -r SERVICE; IFS= read -r SESSION; IFS= read -r OWNER_ID; IFS= read -r WEBHOOK_URL; IFS= read -r CONFIG_FILE; IFS= read -r CHAT_ID; } <<< "$context"
+  { IFS= read -r AGENT; IFS= read -r WORKSPACE; IFS= read -r SETTINGS; IFS= read -r ENV_FILE; IFS= read -r SERVICE; IFS= read -r SESSION; IFS= read -r OWNER_ID; IFS= read -r WEBHOOK_URL; IFS= read -r CONFIG_FILE; IFS= read -r CHAT_ID; IFS= read -r RECIPIENT; } <<< "$context"
 }
 # run_doctor [doctor flags]. The verdict goes to DOCTOR_STATUS
 # (0 no FAIL, else the doctor's exit code); finish_with_doctor turns it into the

@@ -130,6 +130,20 @@ describe('display-defaults CLI on an existing installation', () => {
     const reversed = installation({ ...base, allowed_user_ids: [42, 7], allowed_chat_ids: [42, 7] })
     expect(reversed.run().code).toBe(0); expect(reversed.json().tmux_mirror).toBeUndefined()
   })
+  test('an unclear owner gets no password and no hooks, only the line to add', () => {
+    for (const ids of [{ allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] }, { allowed_user_ids: [42], allowed_chat_ids: [7] }]) {
+      const f = installation({ ...base, ...ids }); const env = readFileSync(f.envPath, 'utf8'); const r = f.run('--hooks')
+      expect(r.code).toBe(0); expect(readFileSync(f.envPath, 'utf8')).toBe(env); expect(existsSync(f.settings)).toBe(false)
+      expect(r.out).toContain(f.configPath); expect(r.out).toContain('add ')
+    }
+  })
+  test('an unclear owner: the password and the hooks that were there stay byte for byte', () => {
+    const f = installation(base); f.run('--hooks')
+    writeFileSync(f.configPath, JSON.stringify({ ...f.json(), allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] }))
+    const before = [f.configPath, f.envPath, f.settings].map((p) => readFileSync(p, 'utf8'))
+    expect(f.run('--hooks').code).toBe(0)
+    expect([f.configPath, f.envPath, f.settings].map((p) => readFileSync(p, 'utf8'))).toEqual(before)
+  })
   test('owner_chat_ids settles it', () => {
     const f = installation({ ...base, allowed_user_ids: [42, 7], allowed_chat_ids: [7, 42], owner_chat_ids: [42] })
     expect(f.run().code).toBe(0); expect(f.json()).toMatchObject(ON)
@@ -211,6 +225,23 @@ describe('private, atomic and serialized writes', () => {
     for (const { fd, text } of before) { expect(readFileSync(fd, 'utf8')).toBe(text); closeSync(fd) }
     expect(readdirSync(f.state).filter((n) => n.includes('.tmp.'))).toEqual([])
   })
+  test('what a killed run left half-written is removed under the lock; files of others stay', () => {
+    const f = installation(base); const real = join(f.root, 'elsewhere'); mkdirSync(real)
+    renameSync(f.configPath, join(real, 'my.json')); symlinkSync(join(real, 'my.json'), f.configPath)
+    const stale = [join(f.state, 'channel.env.tmp.99.0a1b2c3d'), join(f.state, 'install.json.tmp.99.0a1b2c3d'), join(f.state, 'channel-student.service.tmp.99.0a1b2c3d'), join(real, 'my.json.tmp.99.0a1b2c3d')]
+    // The running plugin and the owner have temporary files of their own.
+    const others = [join(f.state, 'update-offset.tmp.99.1766486400000'), join(f.state, 'channel.env.tmp.mine'), join(f.state, 'notes.tmp.99.0a1b2c3d'), join(real, 'other.json.tmp.99.0a1b2c3d')]
+    for (const path of [...stale, ...others]) writeFileSync(path, 'TELEGRAM_BOT_TOKEN=x')
+    expect(f.run().code).toBe(0)
+    expect(stale.filter((p) => existsSync(p))).toEqual([]); expect(others.filter((p) => existsSync(p))).toEqual(others)
+  })
+  test('a half-written file is not touched while another step holds the lock', async () => {
+    const f = installation(base); const lock = new Database(join(f.state, '.lifecycle.lock'), { create: true }); lock.exec('BEGIN EXCLUSIVE')
+    const busy = join(f.state, 'channel.env.tmp.99.0a1b2c3d'); writeFileSync(busy, 'x')
+    const waiting = f.start(); await Bun.sleep(700)
+    expect(existsSync(busy)).toBe(true)
+    lock.close(); expect((await waiting).code).toBe(0); expect(existsSync(busy)).toBe(false)
+  })
   test('the backup is private even when the config was readable by everyone; its own mode stays', () => {
     const f = installation(base); chmodSync(f.configPath, 0o644); f.run()
     expect(statSync(join(f.state, f.backups()[0]!)).mode & 0o777).toBe(0o600)
@@ -245,6 +276,25 @@ describe('--undo before going back to an older version', () => {
     expect(f.run('--undo').code).toBe(0)
     expect(f.json()).toEqual({ ...base, tmux_mirror: { enabled: true }, live_progress: { enabled: false } })
   })
+  test('a run that could not clean the hooks can be repeated, and the repeat finishes the job', () => {
+    const f = installation({ ...base, custom: 'keep' }); f.run('--hooks')
+    const settings = readFileSync(f.settings, 'utf8'); writeFileSync(f.settings, '{ nope')
+    expect(f.run('--undo').code).toBe(1); expect(f.json()).toEqual({ ...base, custom: 'keep' })
+    const backups = f.backups().length
+    writeFileSync(f.settings, settings)
+    expect(f.run('--undo').code).toBe(0)
+    expect(readFileSync(f.settings, 'utf8')).not.toContain('dashi-live-progress-hook'); expect(f.json()).toEqual({ ...base, custom: 'keep' })
+    expect(f.backups()).toHaveLength(backups) // the config was already restored
+    expect(f.run('--undo').out).toContain('Nothing to undo')
+  })
+  test('the owner became unclear since: the hooks keep the chat they had', () => {
+    const f = installation(base); f.run('--hooks')
+    writeFileSync(f.configPath, JSON.stringify({ ...f.json(), allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] }))
+    expect(f.run('--undo').code).toBe(0)
+    const settings = readFileSync(f.settings, 'utf8')
+    expect(settings).not.toContain('dashi-live-progress-hook')
+    expect(settings).toContain("TELEGRAM_HOOK_CHAT_ID='42'"); expect(settings).not.toContain("TELEGRAM_HOOK_CHAT_ID='7'")
+  })
   test('two switch-ons add up; nothing recorded means nothing to undo', () => {
     const f = installation(base); expect(f.run('--undo').code).toBe(0); expect(f.json()).toEqual(base)
     f.run(); const cfg = f.json(); delete cfg.tmux_mirror; writeFileSync(f.configPath, JSON.stringify(cfg)); f.run()
@@ -256,7 +306,7 @@ describe('install-hooks.sh called by the updater of 1.5.1', () => {
   // The old update.sh stays in memory and calls the new script with these arguments.
   const old = (f: ReturnType<typeof installation>, extra: string[] = [], settings = f.settings) => {
     const p = Bun.spawnSync(['bash', join(pluginDir, 'scripts/install-hooks.sh'), '--settings', settings, '--chat-id', '42', '--webhook-url', 'http://127.0.0.1:8089/hooks/agent', '--agent-id', 'student', ...extra],
-      { env: { ...f.env, HOME: f.root, TELEGRAM_STATE_DIR: f.state } })
+      { cwd: f.root, env: { ...f.env, HOME: f.root, TELEGRAM_STATE_DIR: f.state } })
     return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString() }
   }
   test('switches the displays on, creates the password, registers the step feeders', () => {
@@ -269,9 +319,20 @@ describe('install-hooks.sh called by the updater of 1.5.1', () => {
     const f = installation(base); old(f); const cfg = f.json(); delete cfg.tmux_mirror; writeFileSync(f.configPath, JSON.stringify(cfg))
     expect(old(f).code).toBe(0); expect(f.json().tmux_mirror).toBeUndefined()
   })
-  test('settings of something else, or an explicit choice of feeders, never touch the installation', () => {
+  test('update.sh --settings with another path than install.json: switched over, hooks in that file', () => {
+    const f = installation(base); const other = join(f.root, 'other.json'); const r = old(f, [], other)
+    expect(r.code).toBe(0); expect(f.json()).toMatchObject(ON)
+    expect(readFileSync(f.envPath, 'utf8')).toMatch(/^TELEGRAM_WEBHOOK_TOKEN=\w{64}$/m)
+    expect(readFileSync(other, 'utf8')).toContain('dashi-live-progress-hook'); expect(existsSync(f.settings)).toBe(false)
+  })
+  test('a relative --settings path means what it meant to the old updater', () => {
+    const f = installation(base); const r = old(f, [], 'relative.json')
+    expect(r.code).toBe(0); expect(f.json()).toMatchObject(ON)
+    expect(readFileSync(join(f.root, 'relative.json'), 'utf8')).toContain('dashi-live-progress-hook')
+  })
+  test('settings of another agent, or an explicit choice of feeders, never touch the installation', () => {
     const f = installation(base)
-    expect(old(f, [], join(f.root, 'other.json')).code).toBe(0); expect(old(f, ['--no-live-progress']).code).toBe(0)
+    expect(old(f, ['--agent-id', 'somebody'], join(f.root, 'other.json')).code).toBe(0); expect(old(f, ['--no-live-progress']).code).toBe(0)
     expect(f.json()).toEqual(base); expect(existsSync(join(f.root, 'other.json'))).toBe(true)
   })
   test('a failure is the failure of the updater step', () => {

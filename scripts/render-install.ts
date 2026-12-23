@@ -122,7 +122,8 @@ try {
   let addedKeys: string[] = []
   let recorded: string[] | null = null
   let displayHint = ''
-  const recipient = resolveDisplayRecipient({ allowed_chat_ids: effectiveChats, allowed_user_ids: effectiveUsers, owner_chat_ids: config.owner_chat_ids })
+  // A new channel.env allows --owner-id alone, whatever the config lists.
+  const recipient = resolveDisplayRecipient({ allowed_chat_ids: existingEnv === null ? [owner] : effectiveChats, allowed_user_ids: existingEnv === null ? [owner] : effectiveUsers, owner_chat_ids: config.owner_chat_ids })
   if (!existsSync(configFile)) {
     config.webhook = { ...config.webhook, port: webhookPort }
     recorded = fillDisplayDefaults({}).added // the example has them on: an older version did not
@@ -130,7 +131,7 @@ try {
     // Rerun: only absent keys are added; an explicit setting stays.
     ({ config, added: addedKeys } = fillDisplayDefaults(config))
     recorded = addedKeys
-  } else if (fillDisplayDefaults(config).added.length > 0) {
+  } else if (recipient.chat === null || fillDisplayDefaults(config).added.length > 0) {
     // The terminal goes to --owner-id or to nobody.
     displayHint = recipient.chat === null ? ownerChatHint(configFile, recipient.reason, ownerText)
       : `the config names another owner than --owner-id: if this terminal is yours, set "owner_chat_ids": [${ownerText}] in ${configFile}`
@@ -148,8 +149,10 @@ try {
   // <state>/.env for what channel.env leaves unset: a token there stays the one.
   const fallback: NodeJS.ProcessEnv = Object.fromEntries(env)
   loadEnvFile(join(stateDir, '.env'), fallback)
-  if (!fallback.TELEGRAM_WEBHOOK_TOKEN) envText = withWebhookToken(envText) ?? envText
-  const envWithToken = existingEnv === null || fallback.TELEGRAM_WEBHOOK_TOKEN ? null : withWebhookToken(existingEnv)
+  // Without a verified owner there are no hooks, so no password is created.
+  const createToken = !fallback.TELEGRAM_WEBHOOK_TOKEN && recipient.chat !== null
+  if (createToken) envText = withWebhookToken(envText) ?? envText
+  const envWithToken = existingEnv !== null && createToken ? withWebhookToken(existingEnv) : null
   const claudeCommand = [claude, '--settings', settings, '--mcp-config', mcp, '--permission-mode', 'bypassPermissions', '--dangerously-load-development-channels', 'server:dashi-channel'].map(shell).join(' ')
   // An already-running tmux server retains an older environment. Load the
   // private file inside the actual pane, without passing secrets in argv.
@@ -174,7 +177,7 @@ try {
   if (recorded !== null) recordDisplayDefaults(stateDir, recorded)
   if (!existsSync(configFile) || addedKeys.length > 0) write(configFile, JSON.stringify(config, null, 2) + '\n')
   if (addedKeys.length > 0) console.log(`Switched on by default in ${configFile}: ${addedKeys.join(', ')}`)
-  if (displayHint !== '') console.log(`Terminal mirror and live progress not switched on: ${displayHint}, then run install.sh again.`)
+  if (displayHint !== '') console.log(`Terminal mirror and live progress not switched on, what is there stays as it is: ${displayHint}, then run install.sh again.`)
   if (existingEnv === null) write(envFile, envText)
   else {
     // No backup: a copy would hold the bot token once more.

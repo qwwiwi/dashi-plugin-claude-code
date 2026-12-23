@@ -77,5 +77,5 @@ if [[ "$RESTART" == 1 && -z "$FAILED_STEP" ]]; then
     else echo 'Run the printed sudo restart command externally; no automatic privilege escalation.'; fi
   else launchctl kickstart -k "gui/$(id -u)/com.dashi-plugin.channel-$AGENT"; fi
 fi
-echo 'Update validated. Verify a real Telegram DM after the external restart.'
+if [[ -z "$FAILED_STEP" && "$DOCTOR_STATUS" == 0 ]]; then echo 'Update validated. Verify a real Telegram DM after the external restart.'; fi
 finish_with_doctor updated

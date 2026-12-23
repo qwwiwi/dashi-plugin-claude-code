@@ -118,12 +118,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # First update from 1.5.1: the old update.sh is still in memory and calls only
-# this script. For the settings of an installed agent that has not been switched
-# over yet, the whole step (config keys, local password, hooks) is done here
-# once. Our own scripts say `skip`; explicit feeder flags mean a manual run.
+# this script. For an installed agent that has not been switched over yet, the
+# whole step (config keys, local password, hooks) is done here once. The agent
+# is recognised by its settings or by its name: `update.sh --settings` may give
+# another file than install.json, and the hooks then go into that one.
+# Our own scripts say `skip`; explicit feeder flags mean a manual run.
 if [ "${DASHI_DISPLAY_DEFAULTS:-}" != skip ] && [ -n "${TELEGRAM_STATE_DIR:-}" ] && [ "$PLAIN" = 1 ] \
   && [ ! -e "$TELEGRAM_STATE_DIR/display-defaults.json" ] \
-  && grep -qF -e "\"settings\": \"$SETTINGS\"" -e "\"settings\":\"$SETTINGS\"" "$TELEGRAM_STATE_DIR/install.json" 2>/dev/null; then
+  && grep -qF -e "\"settings\": \"$SETTINGS\"" -e "\"settings\":\"$SETTINGS\"" -e "\"agent\": \"$AGENT_ID\"" -e "\"agent\":\"$AGENT_ID\"" "$TELEGRAM_STATE_DIR/install.json" 2>/dev/null; then
+  case "$SETTINGS" in /*) ;; *) SETTINGS="$PWD/$SETTINGS";; esac
   exec bun "$SCRIPT_DIR/display-defaults.ts" --state-dir "$TELEGRAM_STATE_DIR" --settings "$SETTINGS" --hooks
 fi
 PATCH_TS="$SCRIPT_DIR/patch-claude-settings.ts"

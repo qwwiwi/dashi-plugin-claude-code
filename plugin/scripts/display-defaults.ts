@@ -23,6 +23,7 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import { probeInstallation } from './config-probe.js'
 import { backupPrivately, withStateLock, writeAtomic } from './private-files.js'
@@ -124,6 +125,14 @@ function saveConfig(path: string, config: Block): string {
   return backup
 }
 
+/** The chat our hooks in this settings file report to; null when there are none. Throws on broken JSON. */
+function registeredChat(settings: string): string | null {
+  const text = existsSync(settings) ? readFileSync(settings, 'utf8') : ''
+  if (text.trim() === '') return null
+  JSON.parse(text)
+  return /TELEGRAM_HOOK_CHAT_ID='(-?\d+)'/.exec(text)?.[1] ?? null
+}
+
 /** Everything below runs under the lock of the state directory. */
 function apply(run: Run): number {
   // The runtime's own verdict on this installation; it also refuses to touch
@@ -132,21 +141,30 @@ function apply(run: Run): number {
   if (!probe.ok) { console.error(`display-defaults: ${probe.detail}; nothing changed`); return 1 }
   const meta = JSON.parse(readFileSync(join(run.stateDir, 'install.json'), 'utf8')) as { agent: string, settings: string, stateDir: string, envFile: string }
   const recipient = probe.displays.recipient
+  const settings = run.settings ?? meta.settings
+  let chat = recipient.chat
   let hooks = run.hooks
 
   if (run.undo) {
+    // The record goes last: a run that failed half-way can be repeated.
     const added = recordedKeys(run.stateDir)
     if (!existsSync(join(run.stateDir, RECORD_FILE))) { console.log('Nothing to undo: this installation has no record of settings switched on automatically'); return 0 }
-    if (added.length > 0 && existsSync(probe.configPath)) {
-      const backup = saveConfig(probe.configPath, removeDisplayDefaults(JSON.parse(readFileSync(probe.configPath, 'utf8')) as Block, added))
+    const current = existsSync(probe.configPath) ? JSON.parse(readFileSync(probe.configPath, 'utf8')) as Block : {}
+    const restored = removeDisplayDefaults(current, added)
+    if (!isDeepStrictEqual(restored, current)) {
+      const backup = saveConfig(probe.configPath, restored)
       console.log(`Taken out of ${probe.configPath}: ${added.join(', ')} (backup: ${backup})`)
     }
-    unlinkSync(join(run.stateDir, RECORD_FILE))
-    hooks = existsSync(run.settings ?? meta.settings)
+    // With an unclear owner the hooks keep the chat they already report to.
+    chat ??= registeredChat(settings)
+    hooks = chat !== null && existsSync(settings)
   } else {
     if (recipient.chat === null) {
-      console.log(`Terminal mirror and live progress not switched on: ${ownerChatHint(probe.configPath, recipient.reason)}, then run this again.`)
-    } else if (existsSync(probe.configPath)) {
+      // No password and no hooks either: they would report to whoever comes first in the list.
+      console.log(`Terminal mirror, live progress and hooks not switched on, what is there stays as it is: ${ownerChatHint(probe.configPath, recipient.reason)}, then run this again.`)
+      return 0
+    }
+    if (existsSync(probe.configPath)) {
       const { config, added } = fillDisplayDefaults(JSON.parse(readFileSync(probe.configPath, 'utf8')) as Block)
       recordDisplayDefaults(run.stateDir, added)
       if (added.length > 0) {
@@ -163,17 +181,17 @@ function apply(run: Run): number {
     }
   }
 
-  if (hooks) {
-    const settings = run.settings ?? meta.settings
+  if (hooks && chat !== null) {
     const backup = existsSync(settings) ? backupPrivately(settings) : null
     const host = probe.webhookHost === '::1' ? '[::1]' : probe.webhookHost
-    const child = spawnSync('bash', [join(import.meta.dir, 'install-hooks.sh'), '--settings', settings, '--chat-id', probe.chat,
+    const child = spawnSync('bash', [join(import.meta.dir, 'install-hooks.sh'), '--settings', settings, '--chat-id', chat,
       '--webhook-url', `http://${host}:${probe.webhookPort}/hooks/agent`, '--agent-id', meta.agent],
     { env: { ...process.env, DASHI_DISPLAY_DEFAULTS: 'skip', TELEGRAM_STATE_DIR: meta.stateDir, TELEGRAM_CONFIG_FILE: probe.configPath }, stdio: ['ignore', 'inherit', 'inherit'] })
     if (child.status !== 0) { console.error('display-defaults: hook registration failed'); return 1 }
     // A second run changes nothing: do not pile up identical backups of our own.
     if (backup !== null && readFileSync(backup).equals(readFileSync(settings))) unlinkSync(backup)
   }
+  if (run.undo) unlinkSync(join(run.stateDir, RECORD_FILE))
   return 0
 }
 

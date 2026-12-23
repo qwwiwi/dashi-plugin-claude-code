@@ -400,6 +400,7 @@ describe('mirror and live progress work without extra steps (1.6.0)', () => {
     writeFileSync(envPath, readFileSync(envPath, 'utf8').split('\n').filter((l) => !l.startsWith('TELEGRAM_WEBHOOK_TOKEN=')).join('\n'))
     const r = f.run('update.sh', ['--state-dir', f.state], { TEST_DOCTOR_EXIT: '1' })
     expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated; doctor: FAIL')
+    expect(r.out).not.toContain('Update validated')
     expect(read(f)).toMatchObject({ tmux_mirror: { enabled: true }, live_progress: { enabled: true, with_mirror: true } })
     expect(events(f)).toHaveLength(3)
     expect(readdirSync(f.state).filter((n) => n.startsWith('config.json.bak.'))).toHaveLength(1)
@@ -411,14 +412,14 @@ describe('mirror and live progress work without extra steps (1.6.0)', () => {
     // Unreadable settings: the hooks cannot be registered.
     writeFileSync(join(f.dir, 'workspace/.claude/settings.json'), '{ nope'); writeFileSync(f.log, '')
     const r = f.run('update.sh', ['--restart', '--state-dir', f.state], { TEST_PLATFORM: 'Darwin', TMUX: '' })
-    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL')
+    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL'); expect(r.out).not.toContain('Update validated')
     const calls = readFileSync(f.log, 'utf8')
     expect(calls).toContain('doctor '); expect(calls).not.toContain('launchctl kickstart')
   })
   test('the switch-on step fails and the doctor finds nothing: still not a success', () => {
     const f = fixture(); f.run('install.sh', f.installArgs)
     const r = f.run('update.sh', ['--state-dir', f.state], { TEST_ON_PULL: `echo 'process.exit(1)' > '${join(f.repo, 'plugin/scripts/display-defaults.ts')}'` })
-    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL')
+    expect(r.code).toBe(3); expect(r.out).toContain('RESULT: updated, but'); expect(r.out).not.toContain('no FAIL'); expect(r.out).not.toContain('Update validated')
   })
   test('install.sh for another owner than the config names switches nothing on, in no step', () => {
     const f = fixture(); f.run('install.sh', f.installArgs)
@@ -429,11 +430,33 @@ describe('mirror and live progress work without extra steps (1.6.0)', () => {
     expect(f.run('install.sh', f.installArgs).code).toBe(0)
     expect(read(f).tmux_mirror).toBeUndefined(); expect(read(f).live_progress).toBeUndefined()
   })
+  test('an unclear owner: install.sh and update.sh create no password and register no hooks, and name the line', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); delete cfg.tmux_mirror; delete cfg.live_progress; delete cfg.owner_chat_ids; cfg.allowed_user_ids = [7, 987654321]; cfg.allowed_chat_ids = [7, 987654321]
+    writeFileSync(join(f.state, 'config.json'), JSON.stringify(cfg)); rmSync(join(f.state, 'display-defaults.json'), { force: true })
+    const envPath = join(f.state, 'channel.env'); const settings = join(f.dir, 'workspace/.claude/settings.json'); rmSync(settings)
+    const bare = readFileSync(envPath, 'utf8').split('\n').filter((l) => !/^TELEGRAM_(ALLOWED_|WEBHOOK_TOKEN)/.test(l)).join('\n'); writeFileSync(envPath, bare)
+    for (const args of [['install.sh', ...f.installArgs], ['update.sh', '--state-dir', f.state]]) {
+      const r = f.run(args[0]!, args.slice(1))
+      expect([args[0], r.code]).toEqual([args[0], 0]); expect(r.out).toContain('"owner_chat_ids": [')
+      expect(readFileSync(envPath, 'utf8')).toBe(bare); expect(existsSync(settings)).toBe(false)
+    }
+  })
+  test('an unclear owner: install.sh leaves the hooks that were there alone', () => {
+    const f = fixture(); f.run('install.sh', f.installArgs)
+    const cfg = read(f); delete cfg.owner_chat_ids; cfg.allowed_user_ids = [7, 987654321]; cfg.allowed_chat_ids = [7, 987654321]
+    writeFileSync(join(f.state, 'config.json'), JSON.stringify(cfg))
+    const envPath = join(f.state, 'channel.env'); writeFileSync(envPath, readFileSync(envPath, 'utf8').split('\n').filter((l) => !l.startsWith('TELEGRAM_ALLOWED_')).join('\n'))
+    const files = [envPath, join(f.dir, 'workspace/.claude/settings.json')]; const before = files.map((p) => readFileSync(p, 'utf8'))
+    const r = f.run('install.sh', f.installArgs)
+    expect(r.code).toBe(0); expect(files.map((p) => readFileSync(p, 'utf8'))).toEqual(before); expect(r.out).toContain('"owner_chat_ids": [')
+  })
   test('update never turns on what the owner turned off', () => {
     const f = fixture(); f.run('install.sh', f.installArgs)
     const cfg = read(f); cfg.tmux_mirror = { enabled: false }; cfg.live_progress = { enabled: false, with_mirror: false }
     const text = JSON.stringify(cfg); writeFileSync(join(f.state, 'config.json'), text)
-    expect(f.run('update.sh', ['--state-dir', f.state]).code).toBe(0)
+    const r = f.run('update.sh', ['--state-dir', f.state])
+    expect(r.code).toBe(0); expect(r.out).toContain('Update validated')
     expect(readFileSync(join(f.state, 'config.json'), 'utf8')).toBe(text)
     expect(events(f)).toEqual([])
   })
