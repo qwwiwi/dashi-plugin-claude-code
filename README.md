@@ -18,7 +18,7 @@
 - **One conversation that continues.** The plugin keeps one Claude Code session open and passes your messages into it, so the agent remembers what you discussed before. It does not start a new process for every message.
 - **You see what is going on.** A pinned card shows how full the agent's memory of the conversation is and which tasks it has. If you switch it on, a live message lists the steps while the agent works.
 - **You can steer it from the phone.** Stop the current task, shorten or clear the conversation, press keys in the session, answer its questions with buttons.
-- **It answers only you.** The bot ignores everyone who is not on your list, and hides strings that look like keys and tokens before a message goes to Telegram.
+- **It answers only the people you allow.** The bot drops messages from everyone else and hides strings that look like keys and tokens before a message goes to Telegram.
 
 The bot's own buttons, cards and command descriptions are in Russian. The agent answers in whatever language you write to it.
 
@@ -44,7 +44,7 @@ On macOS replace the first line with `xcode-select --install` and `brew install 
 
 **2. Create a bot.** In Telegram, write `/newbot` to [@BotFather](https://t.me/BotFather) and follow its questions. It gives you a *token*, the bot's password: do not show it to anyone. Then write to [@userinfobot](https://t.me/userinfobot): it replies with your numeric ID. Open your new bot and press Start.
 
-**3. Download the plugin and sign in to Claude.** The folder `myagent` is the agent's home; the plugin must be inside it.
+**3. Download the plugin and sign in to Claude.** The folder `myagent` is the agent's workspace; the plugin must be inside it.
 
 ```bash
 mkdir -p ~/.claude-lab/myagent/.claude
@@ -203,7 +203,7 @@ After a network failure the plugin reconnects by itself. If the session crashes,
 ## Safety
 
 - **Who can write.** Only the Telegram IDs in `allowed_user_ids`; the installer puts yours there. Without at least one ID the plugin refuses to start. Change the list in the file on the computer, never because a chat message asked for it.
-- **What the agent may do.** By default it asks nothing. To get confirmations, remove `--permission-mode bypassPermissions` from the start command in `~/.claude/channels/myagent/channel-wrapper.sh`: Claude Code's permission questions then come to the chat with buttons. You can also keep the mode and add the plugin's own check of risky commands: [permission gate](docs/GUIDE.md#the-permission-gate-is-optional).
+- **What the agent may do.** By default it asks nothing. To get confirmations, remove `--permission-mode bypassPermissions` from the start command in `~/.claude/channels/myagent/channel-wrapper.sh`: Claude Code will then ask for permission. To get its questions in the chat with buttons, switch them on in [Live progress and buttons](#live-progress-and-buttons). You can also keep the mode and add the plugin's own check of risky commands: [permission gate](docs/GUIDE.md#the-permission-gate-is-optional).
 - **Secrets.** The bot token is stored in `channel.env`, readable only by your user. Before sending, the plugin hides known key formats and long random strings. This is a safety net, not a guarantee: a secret written in ordinary words is not recognised.
 - **What leaves your computer.** Messages go through Telegram, the conversation goes to Anthropic as in any Claude Code session, and voice recordings go to the recognition service you chose.
 - **If a token leaks,** ask @BotFather for a new one and replace it in `channel.env`.
