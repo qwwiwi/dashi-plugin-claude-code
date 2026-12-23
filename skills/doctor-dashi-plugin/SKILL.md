@@ -57,7 +57,8 @@ bun "$doctor_skill_dir/scripts/doctor.ts" --state-dir "$HOME/.claude/channels/<a
 `--state-dir` reads every other input from `install.json`. Without any option the
 doctor uses the only installation of this checkout; with several it lists the
 commands to choose from. `install.sh` and `update.sh` run the doctor themselves:
-their last line is `RESULT: …` and exit code `3` means the doctor found a FAIL.
+their last line is `RESULT: …` and exit code `3` means the doctor found a FAIL or
+the line names a step that failed.
 
 - `--fix` switches on the terminal mirror and the live progress message where
   `config.json` does not mention them, registers the channel hooks and creates
@@ -181,10 +182,23 @@ The defaults in the code stay off. The section «Mirror and live progress» chec
 |---|---|
 | `mirror-hooks` | Are the lifecycle, task and reminder hooks registered? |
 | `mirror-terminal` | Is the mirror on, does it go to the owner's private chat, does `policy.yaml` allow it? |
-| `mirror-pane` | Is there a terminal to read? Without `pane_target` the plugin finds its own |
+| `mirror-pane` | Is there a terminal to read? Without `pane_target` the plugin reads its own pane; WARN when the session has several |
 | `live-progress` | Is the live message on, for the owner, allowed by `policy.yaml`? |
 | `live-progress-hooks` | Do `PreToolUse`, `PostToolUse`, `PreCompact` report to this chat and port? |
 | `live-progress-webhook` | Is the local address on and its password (`TELEGRAM_WEBHOOK_TOKEN`) set? |
+
+Who the owner is and what `policy.yaml` allows is answered by the plugin's own
+code, not by a second reading. The owner is `owner_chat_ids`, or the only person in
+`allowed_user_ids`. Several people and no `owner_chat_ids`: nothing is sent, WARN
+with the line to add; `--fix` does not guess. Ask the person whose terminal it is
+for the ID, never pick one from the list.
+
+`--fix` never edits `policy.yaml`: it decides who sees what, so the `fix` line names
+the file and the exact line, and you add it by hand.
+
+Before going back to a version older than 1.6.0 run
+`bun plugin/scripts/display-defaults.ts --state-dir <state> --undo`: it takes out
+only what the installer or the update switched on.
 
 A key that is absent from `config.json` is WARN with the `--fix` command. An
 explicit `false`, `/live off` or `TELEGRAM_LIVE_PROGRESS=0` is INFO: the owner

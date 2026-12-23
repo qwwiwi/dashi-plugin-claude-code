@@ -175,6 +175,6 @@ Work from a separate terminal, never from the session that serves the bot: a mis
 ./update.sh --state-dir ~/.claude/channels/myagent
 ```
 
-It refuses to run if the plugin folder has local changes, saves copies of the settings, downloads, tests, and returns to the previous version if a test fails. Where the config says nothing about the mirror and the live message it switches them on; the user's own `false` stays. The exit codes are the same as in step 7. Then run the restart command it printed, run the doctor and ask the user to write to the bot. Installed from an archive? Then there is no Git history and `update.sh` cannot work: move to a Git clone.
+It refuses to run if the plugin folder has local changes, saves copies of the settings, downloads, tests, and returns to the previous version if a test fails. Where the config says nothing about the mirror and the live message it switches them on; the user's own `false` stays. The exit codes are the same as in step 7. If the `RESULT:` line says a step failed, fix the reason and run it again before restarting. Then run the restart command it printed, run the doctor and ask the user to write to the bot. Installed from an archive? Then there is no Git history and `update.sh` cannot work: move to a Git clone.
 
 **Stop:** `sudo systemctl stop channel-myagent.service` (Linux), `launchctl bootout gui/$(id -u)/com.dashi-plugin.channel-myagent` (macOS). After a reboot it starts again; on Linux `sudo systemctl disable channel-myagent.service` prevents that.

@@ -52,11 +52,32 @@ A new installation works at once: nothing to switch on, nothing to edit by hand.
 - The «agent is busy» message carried the name of one particular agent; it is neutral now.
 - Real chat and bot numbers are gone from code, scripts and documents.
 
+- The terminal mirror and the live message go only to a verified owner: the person in
+  `owner_chat_ids`, or the only person in `allowed_user_ids`. Before, with several
+  allowed people or a chat blocked in `policy.yaml`, the mirror could go to the first
+  private chat of the list. Now nothing is sent and the doctor prints the line to add.
+- The hooks of an agent installed by `install.sh` got `404` from the plugin, because the
+  plugin accepted one built-in agent name only. It now also accepts its own `AGENT_ID`.
+- With several panes in the session the mirror could read whichever was active. It
+  reads its own pane, the one you name, or the only one; otherwise it sends nothing.
+- Installer, update and doctor take one lock per installation and replace files as a
+  whole, so two runs at once cannot create two webhook passwords or leave half a file.
+  A password set in the environment or in a sourced file is not replaced.
+- The doctor asks the plugin itself who receives the displays and what `policy.yaml`
+  allows; maps written on one line are read correctly.
+- `update.sh` names a failed switch-on in its `RESULT:` line (exit code `3`) and does
+  not restart the channel after it.
+
 ### Upgrading
-The first update to 1.6.0 is still run by the old `update.sh`, which does not know
-the new step. The doctor at its end then shows WARN lines for the mirror and the
-live message. Run the command from their `fix` line once (it ends with `--fix`) and
-restart the channel. Later updates do it themselves.
+- `./update.sh` is enough, also from 1.5.1: the mirror, the live message, the password
+  and the hooks are switched on without another command. Then restart the channel.
+- Several people in `allowed_user_ids`? Add `"owner_chat_ids": [<your Telegram user ID>]`
+  to `config.json`; until then the mirror and the live message stay silent.
+- Multichat: the owner's chat in `policy.yaml` needs `live_progress: true`. The update does
+  not edit this file; the doctor names the file and the line.
+- Going back to 1.5.1: before switching the version run
+  `bun plugin/scripts/display-defaults.ts --state-dir <state> --undo`. It takes out only
+  what the installer or the update switched on.
 
 ## [1.5.1] — 2026-12-22
 

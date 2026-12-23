@@ -513,6 +513,10 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 
 **Mirror and live message together.** After `./install.sh` both run in the owner's private chat: the config has `"with_mirror": true` in the `live_progress` block. In the code the default is `false`: the live message then takes the mirror's place. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
 
+**Who receives them.** Only the owner, in a private chat that is in `allowed_chat_ids`; never a group, never another person. The owner is the person in `owner_chat_ids`; without that key it is the only person in `allowed_user_ids`. If several people may write to the bot and `owner_chat_ids` is absent, nothing is sent, and the doctor prints the line to add: `"owner_chat_ids": [<your Telegram user ID>]`. If `policy.yaml` forbids the display for the owner's chat, nothing is sent either: it never moves to another chat.
+
+**Which terminal.** The plugin reads the tmux pane it runs in itself. If it cannot tell which pane that is, it takes the pane of the session `channel-<agent>` only when the session has exactly one. With several panes it sends nothing until you name one in `tmux_mirror.pane_target`.
+
 ---
 
 ## 7. Media and voice
@@ -706,7 +710,7 @@ Existing `config.json` and `channel.env` are kept; other files are copied with a
 
 **Without questions:** `--agent NAME --workspace PATH --owner-id ID --non-interactive`, with the token in the `TELEGRAM_BOT_TOKEN` environment variable (`TELEGRAM_OWNER_ID` works for the ID). There is no `--bot-token` flag: a token on the command line is visible in `ps` and `/proc/<pid>/cmdline` and stays in the shell history, so the script rejects it. `--state-dir PATH` and `--settings PATH` choose other locations; `--dry-run` shows the actions without writing or starting anything.
 
-**How to read the result.** The last line starts with `RESULT:`. Exit code `0`: installed, the doctor found no FAIL. `3`: installed, but the doctor found a FAIL; do what its `fix` lines say. `1`: not installed, the reason is printed. `./update.sh` uses the same codes.
+**How to read the result.** The last line starts with `RESULT:`. Exit code `0`: installed, the doctor found no FAIL. `3`: installed, but the doctor found a FAIL; do what its `fix` lines say. `1`: not installed, the reason is printed. `./update.sh` uses the same codes; there `3` also means that switching on the displays or registering the hooks failed: the `RESULT:` line names the step, and `--restart` does not restart.
 
 ### What `./update.sh` does
 
@@ -717,6 +721,14 @@ It prints the restart command and does not restart. `--restart` works only outsi
 It needs `install.json`. For an older manual installation, first put its private env and config into the chosen state directory, then run `./install.sh --state-dir PATH` with the same agent, workspace and owner: config and env are kept. Check with the doctor before starting.
 
 **Upgrading from a version before 1.5.0 or an install that never set an owner:** there is no built-in owner ID any more. Before the restart set your own `allowed_user_ids` in `config.json` (for example `{"allowed_user_ids":[123456789]}`) or `TELEGRAM_ALLOWED_USER_IDS=123456789` in the channel environment; the environment wins.
+
+**Going back to a version before 1.6.0.** First take out what the update switched on, then switch the version and restart:
+
+```bash
+bun plugin/scripts/display-defaults.ts --state-dir ~/.claude/channels/<agent> --undo
+```
+
+It removes only the keys the installer or the update added and you have not changed since, and the hooks of the live message. Do it before the switch: older versions do not know this command. The webhook password stays; older versions work with it.
 
 ### Start by hand
 
