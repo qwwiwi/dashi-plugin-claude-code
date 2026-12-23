@@ -93,6 +93,14 @@ No answer? Run the check from the plugin folder: `bun skills/doctor-dashi-plugin
 
 To give the agent a role and rules, write them in plain words into `~/.claude-lab/myagent/.claude/CLAUDE.md`: Claude Code reads this file when a session starts.
 
+For an agent that works on its own, start from the [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) template (in Russian): permissions, checks before "done", memory. Add [agent-jobs](https://github.com/qwwiwi/agent-jobs) for long background work.
+
+**Keep the context small.** A long session re-reads its whole context on every step. Recent Claude Code versions already compact current 1M-window models [near 400K tokens](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), with some exceptions. To fix the value yourself, run `/autocompact 400k` in the session, or add this to the agent's `.claude/settings.json` and restart. Our own agent runs with this value, and compaction starts at about 368,000 tokens.
+
+```json
+{ "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000" } }
+```
+
 ---
 
 ## Why this plugin
