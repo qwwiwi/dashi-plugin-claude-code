@@ -285,4 +285,13 @@ describe('doctor --state-dir / --not-started / --fix', () => {
     const before = readFileSync(f.configPath, 'utf8'); const r = f.run(['--plugin-dir', pluginDir, '--fix'])
     expect(r.code).toBe(2); expect(r.err).toContain('several agents'); expect(readFileSync(f.configPath, 'utf8')).toBe(before)
   })
+  test('what the fix prints passes through the same redaction as the report', () => {
+    const f = installed({}); const secret = `123456789:${'AbCdEfGhIj'.repeat(4).slice(0, 35)}`
+    const dir = join(f.root, secret); mkdirSync(dir)
+    const metaPath = join(f.state, 'install.json'); const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+    writeFileSync(metaPath, JSON.stringify({ ...meta, settings: join(dir, 'settings.json') }))
+    const r = f.run(['--state-dir', f.state, '--not-started', '--fix'])
+    expect(r.err).toContain('patched'); expect(existsSync(join(dir, 'settings.json'))).toBe(true)
+    expect(r.err + r.out).not.toContain(secret)
+  })
 })
