@@ -569,7 +569,7 @@ describe('/mirror command', () => {
     expect(result.replyToTelegram!.text).toContain('usage:')
   })
 
-  test('/mirror on swallows start() throws without crashing handler', async () => {
+  test('/mirror on reports off when start throws and the mirror is off', async () => {
     const failingMirror: NonNullable<OobContext['tmuxMirror']> = {
       async start() {
         throw new Error('boom')
@@ -585,13 +585,14 @@ describe('/mirror command', () => {
     // Must NOT throw.
     const result = await handleOobCommand(parsed, makeCtx({ tmuxMirror: failingMirror }))
     expect(result.command).toBe('mirror')
-    expect(result.replyToTelegram!.text).toContain('on')
+    expect(result.replyToTelegram!.text).toContain('<code>off</code>')
   })
 })
 
 // ─────────────────────────────────────────────────────────────────────
-// /live — the runtime switch of the live message. The live message and the
-// terminal mirror never run together in one chat.
+// /live — the runtime switch of the live message. Without with_mirror the live
+// message and the terminal mirror never run together in one chat (with it:
+// tests/status/mirror-with-live.test.ts).
 // ─────────────────────────────────────────────────────────────────────
 
 function makeFakeLive(opts: { configured?: boolean; eligible?: boolean; on?: boolean } = {}): {
@@ -626,6 +627,7 @@ describe('/live command', () => {
         max_edits_per_hour: 90,
         fold_min_steps: 3,
         fold_min_sec: 30,
+        with_mirror: false,
       },
     })
 

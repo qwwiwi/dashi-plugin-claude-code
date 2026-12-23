@@ -10,7 +10,7 @@ import type { ActivityStatusEvent } from '../../../src/hooks/claude-events.js'
 import { createLogger } from '../../../src/log.js'
 import { LiveProgress, type LiveProgressDeps } from '../../../src/status/live-progress.js'
 
-export const OWNER = '164795011'
+export const OWNER = '701'
 export const GROUP = '-1001234567890'
 
 export const silentLog = createLogger('test', {

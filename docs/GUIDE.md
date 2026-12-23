@@ -432,7 +432,7 @@ The complete list is in the code: `src/commands/oob.ts` and `src/commands/keys.t
 | `/compact` | Runs Claude Code's `/compact`, interrupting the current work if needed, and reports the real result. |
 | `/new` | Clears the conversation (Claude Code's `/clear`). First sends a card with a confirmation button that is valid for 60 seconds. |
 | `/mirror on\|off\|status` | The terminal mirror ([section 6](#6-terminal-mirror)) without a restart. `status` or a bare `/mirror` shows its state. Works when `tmux_mirror.enabled` is `true`. |
-| `/live on\|off` | The live message ([live-progress.md](../plugin/docs/live-progress.md)). It replaces the terminal mirror: one chat runs one of the two. A bare `/live` shows the state. Exists only when the config has a `live_progress` block. |
+| `/live on\|off` | The live message ([live-progress.md](../plugin/docs/live-progress.md)). By default it replaces the terminal mirror; `live_progress.with_mirror` runs both. A bare `/live` shows the state. Exists only when the config has a `live_progress` block. |
 | `/keys` | A keypad of allowed keys: one tap = one key in the session. The way to answer a Claude Code dialog. The keypad stays, so you can tap several times. |
 | `/cc <command>` | Types a Claude Code command into the session: `/cc model opus`, `/cc context`, your own skills. A narrow set of characters: a shell command cannot be built. A bare `/cc` opens buttons for the common commands. `/cc clear` asks for confirmation like `/new`. If the session is busy or shows a dialog, the plugin does not type blindly and says so. |
 | `/card` | A fresh [status card](../plugin/docs/widgets.md), without the model. Needs `status_widget` in the config. |
@@ -512,6 +512,8 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 > The mirror is meant for the private chat. Keep `tmux_mirror: false` for groups: the terminal shows file contents and command output.
 
 ---
+
+**Mirror and live message together.** By default the live message takes the mirror's place. Set `"with_mirror": true` in the `live_progress` block of the config (default `false`) to run both in the owner's private chat. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
 
 ## 7. Media and voice
 

@@ -1394,9 +1394,11 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
         ...(deps.tmuxKeys ? { tmuxKeys: deps.tmuxKeys } : {}),
         ...(deps.statusWidget ? { statusWidget: deps.statusWidget } : {}),
       }
-      // A command is an owner message too: the reply to it lands below the
-      // live message, so the open segment closes first.
-      noteOwnerMessageForLive(deps, chatId)
+      // Coexistence controls manage the displays without opening a new turn.
+      const displayControl = parsed.name === 'mirror' || parsed.name === 'live'
+      if (!displayControl || deps.config.live_progress?.with_mirror !== true) {
+        noteOwnerMessageForLive(deps, chatId)
+      }
       const result = await handleOobCommand(parsed, oobCtx)
       await executeOobResult(result, oobCtx, deps.server)
       return

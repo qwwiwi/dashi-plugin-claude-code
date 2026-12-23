@@ -646,7 +646,7 @@ describe('the /live switch', () => {
     const rig = makeRig({ live: { enabled: false } })
     rig.live.setRuntimeEnabled(true)
     expect(rig.live.enabledFor(OWNER)).toBe(false)
-    expect(rig.live.status(OWNER)).toEqual({ configured: false, switchedOn: true, active: false })
+    expect(rig.live.status(OWNER)).toEqual({ configured: false, switchedOn: true, active: false, withMirror: false })
   })
 })
 

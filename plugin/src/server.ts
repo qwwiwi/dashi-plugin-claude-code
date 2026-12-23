@@ -62,7 +62,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
-import { LiveProgress } from './status/live-progress.js'
+import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
 import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidgetService } from './status/status-widget.js'
@@ -632,9 +632,11 @@ function resolveDefaultPaneTarget(): string {
 let tmuxMirror: TmuxMirror | null = null
 if (config.tmux_mirror.enabled) {
   const target = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
-  const mirrorChatId = String(config.allowed_chat_ids[0] ?? '')
+  const mirrorChatId = selectMirrorChat(config, liveProgress)
   if (mirrorChatId === '') {
-    log.warn('tmux mirror enabled but no allowed_chat_ids configured — skipping')
+    log.warn(resolveLiveProgressConfig(config).with_mirror
+      ? 'tmux mirror enabled but no allowlisted private chat — skipping'
+      : 'tmux mirror enabled but no allowed_chat_ids configured — skipping')
   } else {
     // Multichat gate: the mirror gates fail-closed against its own
     // `chatId` via `shouldMirrorTmuxForChat(policy, chatId)` on every
@@ -659,21 +661,13 @@ if (config.tmux_mirror.enabled) {
       maxEditsPerMinute: config.tmux_mirror.max_edits_per_min,
       redact: (text) => redactSecrets(text, apiSecrets),
       policy: multichatPolicy ?? null,
+      ...mirrorOptionsForLive(config),
     })
-    // The live message and the mirror never run together in one chat: with
-    // the live message on, the mirror is built (so `/live off` can start it)
-    // but stays stopped.
-    if (liveProgress.enabledFor(mirrorChatId)) {
-      log.info('tmux mirror not started: the live message is on for this chat', {
-        chat_id: mirrorChatId,
+    void startMirrorUnlessLive(tmuxMirror, liveProgress, mirrorChatId, log).catch((err: unknown) => {
+      log.warn('tmux mirror start failed', {
+        error: err instanceof Error ? err.message : String(err),
       })
-    } else {
-      void tmuxMirror.start().catch((err: unknown) => {
-        log.warn('tmux mirror start failed', {
-          error: err instanceof Error ? err.message : String(err),
-        })
-      })
-    }
+    })
     // Best-effort cleanup on process exit: delete the rolling message so
     // a stale «terminal mirror» card doesn't sit in the chat forever.
     const shutdownMirror = (): void => {

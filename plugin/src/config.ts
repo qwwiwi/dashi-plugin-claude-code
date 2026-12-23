@@ -469,6 +469,8 @@ export const AppConfigSchema = z.object({
   //     flood rules (an edit only when the content changed, never on a timer).
   //   fold_min_steps / fold_min_sec: a closed segment folds into one line when
   //     it reached either threshold and is deleted otherwise.
+  //   with_mirror: run next to the terminal mirror in the same private chat
+  //     instead of replacing it; /live and /mirror then switch separately.
   // Kill switch: env TELEGRAM_LIVE_PROGRESS with a falsy value (0/false/no/off).
   live_progress: z.object({
     enabled: z.boolean().default(false),
@@ -477,6 +479,7 @@ export const AppConfigSchema = z.object({
     max_edits_per_hour: z.number().int().positive().default(90),
     fold_min_steps: z.number().int().positive().default(3),
     fold_min_sec: z.number().int().nonnegative().default(30),
+    with_mirror: z.boolean().default(false),
   }).optional(),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
@@ -491,6 +494,7 @@ export function resolveLiveProgressConfig(config: AppConfig): LiveProgressConfig
     max_edits_per_hour: 90,
     fold_min_steps: 3,
     fold_min_sec: 30,
+    with_mirror: false,
   }
 }
 

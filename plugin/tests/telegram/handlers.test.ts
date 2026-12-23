@@ -25,7 +25,7 @@ import {
   InboundWatcher,
   type ProgressReporterForWatcher,
 } from '../../src/telegram/watcher.js'
-import type { AppConfig, StatePaths } from '../../src/config.js'
+import { resolveLiveProgressConfig, type AppConfig, type StatePaths } from '../../src/config.js'
 import { activeLeases, loadAutonomyState } from '../../src/autonomy/store.js'
 import { createLogger } from '../../src/log.js'
 import type {
@@ -1076,4 +1076,41 @@ describe('Telegram inbound metadata', () => {
       rmSync(statePaths.root, { recursive: true, force: true })
     }
   })
+})
+
+describe('live progress segment and OOB commands', () => {
+  for (const withMirror of [true, false]) {
+    test(`F4: /mirror and /live preserve the live segment only with coexistence (${withMirror})`, async () => {
+      const owner = 701
+      const config = makeConfig({ allowed_user_ids: [owner], allowed_chat_ids: [owner] })
+      config.live_progress = {
+        ...resolveLiveProgressConfig(config),
+        enabled: true,
+        with_mirror: withMirror,
+      }
+      const { deps, statePaths } = makeDeps({ config })
+      const signals: string[] = []
+      const replies: string[] = []
+      deps.liveProgress = {
+        status: () => ({ configured: true, switchedOn: true, active: true, withMirror }),
+        eligibleChat: () => true,
+        onOwnerMessage: (id) => { signals.push(id) },
+        setRuntimeEnabled() {},
+      }
+      deps.telegramApi.sendMessage = async (_chat, text) => {
+        replies.push(text)
+        return { message_id: 43 }
+      }
+
+      try {
+        for (const text of ['/mirror off', '/live status', '/help']) {
+          await handleInboundText(makeCtx({ text, chatId: owner, chatType: 'private', fromId: owner }), deps)
+        }
+        expect(replies).toHaveLength(3)
+        expect(signals).toEqual(withMirror ? [String(owner)] : Array<string>(3).fill(String(owner)))
+      } finally {
+        rmSync(statePaths.root, { recursive: true, force: true })
+      }
+    })
+  }
 })

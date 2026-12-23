@@ -15,6 +15,29 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.5.1] — 2026-12-22
+
+### Added
+- `live_progress.with_mirror` (boolean, default `false`): the terminal mirror
+  and the live message run in the same private chat at the same time. `/live`
+  and `/mirror` then switch separately. Each keeps its own `policy.yaml` flag
+  and edit limits; no limit is raised, and there is no shared edit budget, so
+  one chat can get up to 9 edits a minute with the default limits.
+  Older versions ignore the key, so it may stay in the config after a rollback.
+
+### Fixed
+- With `with_mirror`, the mirror starts only in an allowlisted private chat,
+  with preference for a chat eligible for live progress.
+- Mirror updates in this mode use the live message's background path, leaving
+  ordinary replies their queue and 429 retries. The two background surfaces
+  pause together after a 429.
+- `/mirror on` reports the effective state and explains a policy refusal.
+  In coexistence mode, `/mirror` and `/live` preserve the current live segment
+  unless the live switch itself closes it.
+- In coexistence mode, a bump keeps the old mirror until Telegram accepts its
+  replacement. Stopping waits for an in-flight bump and keeps track of any
+  unconfirmed deletions for the next mirror start or stop.
+
 ## [1.5.0] — 2026-12-22
 
 ### Added

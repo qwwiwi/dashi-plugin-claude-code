@@ -499,7 +499,17 @@ describe('live_progress config', () => {
       max_edits_per_hour: 90,
       fold_min_steps: 3,
       fold_min_sec: 30,
+      with_mirror: false,
     })
+  })
+
+  test('with_mirror is off unless config.json sets it, and must be a boolean', () => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }))
+    expect(resolveLiveProgressConfig(loadConfig(env())).with_mirror).toBe(false)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true, with_mirror: true } }))
+    expect(resolveLiveProgressConfig(loadConfig(env())).with_mirror).toBe(true)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { with_mirror: 'yes' } }))
+    expect(() => loadConfig(env())).toThrow()
   })
 
   test('the kill switch does not make up a block that config.json does not have', () => {
