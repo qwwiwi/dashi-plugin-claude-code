@@ -56,8 +56,8 @@ only then the Telegram queue (Problem 4 is the trap that skips this order).
 - **Symptom**: `getUpdates pending=0` (plugin is draining), tmux active, but no
   reaction and no reply, no error in the log.
 - **Cause**: `TELEGRAM_ALLOWED_USER_IDS`/`TELEGRAM_ALLOWED_CHAT_IDS` does not
-  contain your id, so the plugin silently drops the update (by design). The code
-  default `[164795011]` applies only when the env is empty.
+  contain your id, so the plugin silently drops the update (by design). There is
+  no built-in id: without an owner id the plugin refuses to start.
 - **Fix**: get your id from `@userinfobot`; set
   `TELEGRAM_ALLOWED_USER_IDS=<your_id>` (group ids look like `-100123456789`);
   restart. Right after start, send `/help` — silence on an out-of-band command

@@ -356,6 +356,12 @@ describe('InboundWatcher', () => {
     expect(text).toContain('<code>…</code>')
   })
 
+  test('composeAutoReply: neutral text, no agent name of another installation', () => {
+    const text = composeAutoReply('Read')
+    expect(text).toContain('Агент занят')
+    expect(text).not.toContain('Тралл')
+  })
+
   test('composeAutoReply: known tool name appears wrapped in <code>', () => {
     expect(composeAutoReply('Read')).toContain('<code>Read</code>')
   })

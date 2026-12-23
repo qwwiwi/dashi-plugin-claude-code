@@ -36,7 +36,11 @@ export const MultichatConfigSchema = z.object({
 export type MultichatConfig = z.infer<typeof MultichatConfigSchema>
 
 export const AppConfigSchema = z.object({
-  bot_id: z.number().int().positive().default(8507713167),
+  // The bot this installation belongs to; the poller refuses to start when
+  // getMe() reports another one. loadConfig takes it from
+  // TELEGRAM_EXPECTED_BOT_ID, config.json, else the number before the colon in
+  // the bot token.
+  bot_id: z.number().int().positive(),
   // `dm_only` predates the multichat router. With `multichat.enabled=false`
   // (default) the legacy gate.ts behaviour is preserved: DM-only with
   // hardcoded drop in the gate. With `multichat.enabled=true` the gate
@@ -169,7 +173,7 @@ export const AppConfigSchema = z.object({
     session_ttl_ms: z.number().int().positive().default(10 * 60 * 1000),
     collapse_completed_after: z.number().int().nonnegative().default(5),
   }).default({}),
-  // InboundWatcher (PR-A3, 2026-05-20) — auto-reply «Тралл занят» when the
+  // InboundWatcher (PR-A3, 2026-05-20) — auto-reply «Агент занят» when the
   // warchief sends plain text while a Claude session is mid-tool. Debounced
   // per chat (debounce_ms = 10s by default) so a burst of messages doesn't
   // bury the conversation in auto-acks. Busy threshold is the ProgressReporter
@@ -191,7 +195,7 @@ export const AppConfigSchema = z.object({
   // Default-OFF: pane content can include unexpected secrets, and the
   // warchief should opt in explicitly. Enable via config.json or env.
   // pane_target follows the `session:window.pane` syntax — empty string
-  // means «use the session in $TMUX env at startup».
+  // means «the pane this plugin runs in» (see status/pane-target.ts).
   tmux_mirror: z.object({
     enabled: z.boolean().default(false),
     pane_target: z.string().default(''),
@@ -700,6 +704,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
 
   if (parsedEnv.TELEGRAM_EXPECTED_BOT_ID !== undefined) {
     merged.bot_id = parsedEnv.TELEGRAM_EXPECTED_BOT_ID
+  } else if (merged.bot_id === undefined) {
+    const own = /^([1-9]\d*):/.exec(parsedEnv.TELEGRAM_BOT_TOKEN)?.[1]
+    if (own === undefined) {
+      throw new Error('bot ID not configured: TELEGRAM_BOT_TOKEN does not look like <number>:<secret>; fix the token or set TELEGRAM_EXPECTED_BOT_ID')
+    }
+    merged.bot_id = Number(own)
   }
   if (parsedEnv.TELEGRAM_ALLOWED_USER_IDS !== undefined) {
     merged.allowed_user_ids = parseCsvUserIds(parsedEnv.TELEGRAM_ALLOWED_USER_IDS)

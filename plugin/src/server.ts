@@ -69,6 +69,7 @@ import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidget
 import { runStatusCommand } from './status/status-widget-runner.js'
 import { runShutdownSequence } from './shutdown-sequence.js'
 import { defaultTmuxExec } from './status/pane-capture.js'
+import { resolvePaneTarget } from './status/pane-target.js'
 import { TaskRealityMirror } from './status/task-reality-mirror.js'
 import { SessionInfoStore } from './status/session-info.js'
 import { readLaunchModelId } from './status/launch-model.js'
@@ -617,27 +618,22 @@ const progressReporter = new ProgressReporter({ telegramApi, config, log, live: 
 // through redact + HTML validation before leaving the process.
 const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePaths.root })
 
-// Default pane target when tmux_mirror.pane_target is unset. Overridable via
-// JARVIS_PANE_TARGET (review 2026-07-09 SHOULD-fix: the hardcoded
-// `channel-thrall:0.0` fallback breaks on any other host); the historical
-// value stays the default — the canonical session for this plugin on Thrall.
-function resolveDefaultPaneTarget(): string {
-  return (process.env.JARVIS_PANE_TARGET ?? '').trim() || 'channel-thrall:0.0'
-}
-
 // TmuxMirror (2026-05-20) — read-only mirror of the agent's terminal pane
 // into ONE rolling Telegram message. Default-OFF in config; the warchief
-// opts in explicitly. When enabled without an explicit pane_target we
-// fall back to resolveDefaultPaneTarget().
+// opts in explicitly. Without an explicit pane_target it reads the pane this
+// plugin runs in (status/pane-target.ts).
 let tmuxMirror: TmuxMirror | null = null
 if (config.tmux_mirror.enabled) {
-  const target = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
+  const target = resolvePaneTarget(config.tmux_mirror)
   const mirrorChatId = selectMirrorChat(config, liveProgress)
   if (mirrorChatId === '') {
     log.warn(resolveLiveProgressConfig(config).with_mirror
       ? 'tmux mirror enabled but no allowlisted private chat — skipping'
       : 'tmux mirror enabled but no allowed_chat_ids configured — skipping')
+  } else if (target === undefined) {
+    log.warn('tmux mirror enabled but no tmux pane to read (not started inside tmux, no pane_target, no AGENT_ID) — skipping')
   } else {
+    log.info('tmux mirror configured', { pane_target: target.paneTarget, via: target.via })
     // Multichat gate: the mirror gates fail-closed against its own
     // `chatId` via `shouldMirrorTmuxForChat(policy, chatId)` on every
     // public entry point. A `tmux_mirror: false` chat in policy
@@ -650,8 +646,9 @@ if (config.tmux_mirror.enabled) {
       api: telegramApi,
       log,
       chatId: mirrorChatId,
-      paneTarget: target,
-      socketName: config.tmux_mirror.socket_name,
+      paneTarget: target.paneTarget,
+      ...(target.socketName ? { socketName: target.socketName } : {}),
+      ...(target.socketPath ? { socketPath: target.socketPath } : {}),
       pollIntervalMs: config.tmux_mirror.poll_interval_ms,
       lineCount: config.tmux_mirror.line_count,
       hideSegments: config.tmux_mirror.hide_segments,
@@ -698,8 +695,11 @@ function resolveTaskReconcilerEnabled(): boolean {
 let taskRealityMirror: TaskRealityMirror | undefined
 // Set further down, once the pane and the card relays exist.
 let dialogWatch: DialogWatch | undefined
-if (resolveTaskReconcilerEnabled()) {
-  const paneTarget = config.tmux_mirror.pane_target || resolveDefaultPaneTarget()
+const reconcilerPane = resolveTaskReconcilerEnabled() ? resolvePaneTarget(config.tmux_mirror) : undefined
+if (resolveTaskReconcilerEnabled() && reconcilerPane === undefined) {
+  log.warn('task reality mirror enabled but no tmux pane to read — skipping')
+}
+if (reconcilerPane !== undefined) {
   const ownerSet = new Set(hudOwnerChatIds.map(String))
   // Owner DM only (positive numeric chat id in the owner set) — the pane is the
   // single global DM session; a group chat must never be reconciled or nudged.
@@ -728,8 +728,9 @@ if (resolveTaskReconcilerEnabled()) {
   taskRealityMirror = new TaskRealityMirror({
     exec: defaultTmuxExec,
     capture: {
-      paneTarget,
-      ...(config.tmux_mirror.socket_name ? { socketName: config.tmux_mirror.socket_name } : {}),
+      paneTarget: reconcilerPane.paneTarget,
+      ...(reconcilerPane.socketName ? { socketName: reconcilerPane.socketName } : {}),
+      ...(reconcilerPane.socketPath ? { socketPath: reconcilerPane.socketPath } : {}),
       lineCount: 200,
     },
     log,
@@ -749,13 +750,13 @@ if (resolveTaskReconcilerEnabled()) {
       onChatGone: (chatId) => heartbeatMonitor.onChatGone(chatId),
     },
   })
-  log.info('task reality mirror configured', { pane_target: paneTarget })
+  log.info('task reality mirror configured', { pane_target: reconcilerPane.paneTarget })
   const shutdownReality = (): void => taskRealityMirror?.stop()
   process.once('SIGINT', shutdownReality)
   process.once('SIGTERM', shutdownReality)
 }
 
-// InboundWatcher (PR-A3, 2026-05-20) — auto-reply «Тралл занят» when the
+// InboundWatcher (PR-A3, 2026-05-20) — auto-reply «Агент занят» when the
 // warchief sends plain text while ProgressReporter says the session is
 // mid-tool. The watcher receives `progressReporter` for read-only busy
 // detection — never mutates reporter state. Debounce + safe-api enforced

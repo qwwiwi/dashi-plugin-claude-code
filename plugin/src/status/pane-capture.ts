@@ -68,10 +68,12 @@ export function stripAnsi(text: string): string {
 }
 
 export interface PaneCaptureConfig {
-  /** tmux target, `session:window.pane` (e.g. `channel-thrall:0.0`). */
+  /** tmux target, `session:window.pane` (e.g. `channel-myagent:0.0`). */
   paneTarget: string
   /** tmux socket name (`tmux -L <name>`). Empty = default socket. */
   socketName?: string
+  /** tmux socket path (`tmux -S <path>`); used instead of socketName. */
+  socketPath?: string
   /** `-S -N`: capture the N most-recent lines. */
   lineCount: number
 }
@@ -86,8 +88,10 @@ export interface PaneCaptureResult {
   error?: string
 }
 
-function socketArgs(socketName: string | undefined): string[] {
-  return socketName ? ['-L', socketName] : []
+/** The socket flags; they must precede the tmux command word. */
+export function socketArgs(cfg: { socketName?: string, socketPath?: string }): string[] {
+  if (cfg.socketPath) return ['-S', cfg.socketPath]
+  return cfg.socketName ? ['-L', cfg.socketName] : []
 }
 
 /**
@@ -99,7 +103,7 @@ export async function capturePaneText(
   cfg: PaneCaptureConfig,
 ): Promise<PaneCaptureResult> {
   const result = await exec([
-    ...socketArgs(cfg.socketName),
+    ...socketArgs(cfg),
     'capture-pane',
     '-p',
     '-t',
@@ -129,7 +133,7 @@ export async function resolvePaneCwd(
 ): Promise<string | null> {
   try {
     const result = await exec([
-      ...socketArgs(cfg.socketName),
+      ...socketArgs(cfg),
       'display-message',
       '-p',
       '-t',

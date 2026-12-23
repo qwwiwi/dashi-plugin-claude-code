@@ -20,7 +20,7 @@
 #   2 -- usage / config error
 #
 # Usage examples:
-#   TELEGRAM_HOOK_CHAT_ID=164795011 \
+#   TELEGRAM_HOOK_CHAT_ID=123456789 \
 #   TELEGRAM_WEBHOOK_URL=http://127.0.0.1:8093/hooks/agent \
 #   TELEGRAM_WEBHOOK_TOKEN=... \
 #   bash scripts/smoke-test-progress.sh

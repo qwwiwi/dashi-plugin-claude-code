@@ -149,7 +149,7 @@ export class FakeApi {
 }
 
 export function liveConfig(live: Record<string, unknown> = { enabled: true }): AppConfig {
-  return AppConfigSchema.parse({ allowed_user_ids: [Number(OWNER)], live_progress: live })
+  return AppConfigSchema.parse({ bot_id: 1, allowed_user_ids: [Number(OWNER)], live_progress: live })
 }
 
 export interface Rig {

@@ -182,7 +182,7 @@ export interface TurnResult {
  * (it could be injected by a message author or echoed transcript content), so
  * we read ONLY the leading tag.
  *
- * Tolerant of both the JSON-escaped transcript form (`chat_id=\"164795011\"`)
+ * Tolerant of both the JSON-escaped transcript form (`chat_id=\"123456789\"`)
  * and the raw form. Only telegram envelopes match (orgrimmar-inbox events carry
  * no telegram source). Returns undefined when the trimmed text does NOT start
  * with a telegram channel envelope → no trusted destination → no forward.

@@ -55,8 +55,9 @@ describe('loadConfig', () => {
   })
 
   test('loads default config with an explicitly configured owner', () => {
-    const cfg = loadConfig(env())
-    expect(cfg.bot_id).toBe(8507713167)
+    const cfg = loadConfig(env({ TELEGRAM_BOT_TOKEN: '555000111:TEST_token' }))
+    // The bot id comes from the token, never from a built-in number.
+    expect(cfg.bot_id).toBe(555000111)
     expect(cfg.allowed_user_ids).toEqual([42])
     expect(cfg.dm_only).toBe(true)
     expect(cfg.status.interval_ms).toBe(700)
@@ -206,7 +207,13 @@ describe('loadConfig', () => {
 
   test('loadConfig accepts TELEGRAM_ACCESS_MODE=static', () => {
     const cfg = loadConfig(env({ TELEGRAM_ACCESS_MODE: 'static' }))
-    expect(cfg.bot_id).toBe(8507713167)
+    expect(cfg.allowed_user_ids).toEqual([42])
+  })
+
+  test('no bot id in config, env or token: refuses with the exact key, without the token', () => {
+    const run = (): unknown => loadConfig(env({ TELEGRAM_BOT_TOKEN: 'not-a-telegram-token' }))
+    expect(run).toThrow(/bot ID not configured.*TELEGRAM_EXPECTED_BOT_ID/)
+    expect(run).not.toThrow(/not-a-telegram-token/)
   })
 
   test('loadConfig reads config.json values when no env override', () => {

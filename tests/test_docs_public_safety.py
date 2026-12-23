@@ -126,6 +126,24 @@ class PublicDocsNoInternalLeaksTest(unittest.TestCase):
         self.assertEqual(failures, [], "\n".join(failures))
 
 
+class ShippedCodeNoRealIdsTest(unittest.TestCase):
+    """No real bot or chat id in code, scripts and docs that ship to users."""
+
+    ROOTS = ("plugin/src", "plugin/scripts", "plugin/docs", "scripts", "examples", "skills")
+    FILES = ("install.sh", "update.sh", "plugin/README.md", "README.md", "README.ru.md",
+             "docs/GUIDE.md", "docs/GUIDE.ru.md", "INSTALL-WITH-AGENT.md", "INSTALL-WITH-AGENT.ru.md")
+
+    def test_no_real_ids(self) -> None:
+        paths = [REPO_ROOT / name for name in self.FILES]
+        for root in self.ROOTS:
+            paths += [p for p in (REPO_ROOT / root).rglob("*") if p.is_file() and "test" not in p.name]
+        leaks = []
+        for path in paths:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            leaks += [str(path.relative_to(REPO_ROOT)) for t in FORBIDDEN_IDENTIFIERS[:2] if t in text]
+        self.assertEqual(leaks, [])
+
+
 class PublicDocsMacPathsGeneralizedTest(unittest.TestCase):
     """Operator-specific Mac paths must be replaced with placeholders."""
 

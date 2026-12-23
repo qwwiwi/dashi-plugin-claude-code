@@ -10,6 +10,7 @@ const OWNER = 164795011
 
 function config(dialogs?: unknown, over: Record<string, unknown> = {}): AppConfig {
   return AppConfigSchema.parse({
+    bot_id: 1,
     allowed_user_ids: [OWNER],
     ...(dialogs !== undefined ? { dialogs } : {}),
     ...over,

@@ -277,7 +277,7 @@ Keystroke-команды (PR #81/#83): `/keys` — инлайн-панель к�
   - Garrosh (`@garroshsalebot`)
   - Arthas (own bot)
   - Claude (own bot)
-- Тестовый бот: `@testmyfirsttmuxbot` (id `8507713167`).
+- Тестовый бот: `<test-bot>` (id `<test-bot-id>`).
 - Production cutover — отдельный план, RED operation, требует явное «да, на prod» от принца.
 
 ## Smoke test
@@ -290,7 +290,7 @@ Local pre-flight (детерминистично, без сети):
 
 Запускает `bun install`, `bun run typecheck`, `bun test tests/`. Exit non-zero на первой ошибке.
 
-Live smoke против `@testmyfirsttmuxbot` (15-row matrix, operator-driven): см. [`docs/canary-smoke.md`](docs/canary-smoke.md). Покрывает text, HTML chunking, reply anti-spoof, photo/document/voice/album, OOB (`/status`, `/help`, `/stop`, `/reset`, `/mirror`), permission relay (allow/deny), webhook путь. Включает rollback procedure на Python canary.
+Live smoke против `<test-bot>` (15-row matrix, operator-driven): см. [`docs/canary-smoke.md`](docs/canary-smoke.md). Покрывает text, HTML chunking, reply anti-spoof, photo/document/voice/album, OOB (`/status`, `/help`, `/stop`, `/reset`, `/mirror`), permission relay (allow/deny), webhook путь. Включает rollback procedure на Python canary.
 
 End-to-end Progress Reporter (после установки хуков):
 
