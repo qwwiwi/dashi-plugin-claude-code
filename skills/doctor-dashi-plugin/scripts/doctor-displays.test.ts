@@ -110,12 +110,13 @@ function installed(config: Record<string, unknown>, tmux = 'exit 1') {
   const command = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`); chmodSync(join(bin, name), 0o755) }
   command('claude', 'echo "2.1.323 (Claude Code)"')
   command('tmux', `if [[ "$1" == -V ]]; then echo "tmux 3.4"; exit 0; fi\n${tmux}`)
-  command('ss', 'exit 0'); command('pgrep', 'exit 1'); command('ps', 'exit 0')
+  command('ss', 'echo State Recv-Q Send-Q Local Address:Port'); command('pgrep', 'exit 1'); command('ps', 'exit 0')
   command('bun', `exec '${process.execPath}' "$@"`)
   const configPath = join(state, 'config.json'); const envPath = join(state, 'channel.env'); const settingsPath = join(workspace, '.claude/settings.json')
   writeFileSync(configPath, JSON.stringify({ allowed_user_ids: [42], webhook: { enabled: true, port: 8089 }, ...config }))
   writeFileSync(envPath, `TELEGRAM_BOT_TOKEN=123:probe_TEST_secret\nTELEGRAM_STATE_DIR='${state}'\nAGENT_ID=student\n`, { mode: 0o600 })
-  writeFileSync(join(state, 'channel.mcp.json'), '{"mcpServers":{}}')
+  writeFileSync(join(state, 'channel.mcp.json'), JSON.stringify({ mcpServers: { 'dashi-channel': { command: 'bun', args: [join(pluginDir, 'src/server.ts')] } } }))
+  writeFileSync(join(state, 'channel-wrapper.sh'), `exec claude --mcp-config ${join(state, 'channel.mcp.json')}\n`)
   writeFileSync(join(state, 'install.json'), JSON.stringify({ agent: 'student', workspace, stateDir: state, settings: settingsPath, platform: 'Linux', service: 'channel-student.service', serviceFile: join(state, 'channel-student.service'), session: 'channel-student', envFile: envPath, pluginDir }))
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TELEGRAM_') && !k.startsWith('TMUX')))
   const run = (args: string[], cwd = root) => {
@@ -164,6 +165,22 @@ describe('doctor --state-dir / --not-started / --fix', () => {
     const files = readdirSync(f.state).length + readdirSync(join(f.root, 'ws/.claude')).length
     f.run(['--state-dir', f.state, '--not-started', '--fix'])
     expect(readdirSync(f.state).length + readdirSync(join(f.root, 'ws/.claude')).length).toBe(files)
+  })
+  test('a fresh installation is not blamed for the layout install.sh itself creates', () => {
+    const f = installed(ON)
+    const checks = f.report(['--state-dir', f.state, '--not-started'])
+    // The launcher passes the server with --mcp-config: no project allowlist is involved.
+    expect(by(checks, 'comms-consistency')?.status).toBe('pass')
+    expect(by(checks, 'workspace-placement')).toMatchObject({ status: 'pass', detail: expect.stringContaining(join(f.root, 'ws')) })
+    expect(by(checks, 'webhook-bind')?.status).toBe('info')
+    expect(by(f.report(['--state-dir', f.state]), 'webhook-bind')?.status).toBe('warn')
+    // Without the flag in the launcher the allowlist rule still holds.
+    writeFileSync(join(f.state, 'channel-wrapper.sh'), 'exec claude\n')
+    expect(by(f.report(['--state-dir', f.state, '--not-started']), 'comms-consistency')?.status).toBe('fail')
+  })
+  test('a version that nobody asked to compare is information', () => {
+    const f = installed(ON)
+    expect(by(f.report(['--state-dir', f.state]), 'plugin-version')?.status).toBe('info')
   })
   test('--fix respects an explicit off', () => {
     const off = { tmux_mirror: { enabled: false }, live_progress: { enabled: false } }

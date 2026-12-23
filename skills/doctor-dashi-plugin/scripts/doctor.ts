@@ -238,7 +238,8 @@ export async function pluginVersionReport(
 export function versionCheck(v: PluginVersionReport): Check {
   return {
     id: 'plugin-version', title: 'Plugin version',
-    status: v.verdict === 'up to date' ? 'pass' : 'warn',
+    // «unknown» only because nobody asked to compare is not a problem of this installation.
+    status: v.verdict === 'up to date' ? 'pass' : v.checkedAt === null && v.consistent && v.installRoot !== null ? 'info' : 'warn',
     detail: `INSTALLED: ${v.installed} (plugin/package.json: ${v.packageVersion}; root: ${v.installRoot ?? 'UNKNOWN'}). LATEST: ${v.latest} (upstream main manifest, not a published-release check). Verdict: ${v.verdict}. Source: ${v.source}; checked: ${v.checkedAt ?? 'not requested'}.${v.consistent ? '' : ' Installed manifests missing, invalid or mismatched.'}`,
     fix: 'Check https://github.com/qwwiwi/dashi-plugin-claude-code/blob/main/.claude-plugin/plugin.json manually or use --check-latest; confirm the actual installed root with --plugin-dir <installed-root>/plugin. For updates follow the skill Update section; a newer local version needs manual review.',
   }
@@ -617,7 +618,7 @@ export function checkSettingsHooks(settings: unknown, profile: HookProfile = 'un
           title: 'DM fallback-reply Stop-hook (PR #47)',
           status: 'warn',
           detail: 'no fallback-reply Stop-hook — a forgotten reply will be silently lost in DMs',
-          fix: 'register the fallback-reply Stop-hook so a silent turn still reaches the chief',
+          fix: 'optional: add the Stop hook exactly as shown in plugin/README.md, section «DM fallback reply»; install.sh does not register it',
         },
   )
   return out
@@ -2619,6 +2620,12 @@ function readInstallation(stateDir: string): Installation | null {
   return isAbsolute(found.settings) && isAbsolute(found.envFile) && isAbsolute(found.pluginDir) && /^[a-z][a-z0-9_-]*$/.test(found.agent) && found.session === `channel-${found.agent}` ? found : null
 }
 
+/** The rendered wrapper hands this file to claude itself (quoted once or twice by the renderer). */
+function launcherLoadsMcp(stateDir: string, mcpPath: string): boolean {
+  const wrapper = readFileSafe(join(stateDir, 'channel-wrapper.sh'))?.replaceAll(/['"\\]/g, '') ?? ''
+  return wrapper.includes(`--mcp-config ${mcpPath.replaceAll(/['"\\]/g, '')}`)
+}
+
 function realPath(path: string): string {
   try { return realpathSync(path) } catch { return resolve(path) }
 }
@@ -2908,7 +2915,11 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
   )
 
   // Workspace placement (identity)
-  checks.push(checkWorkspacePlacement(opts.pluginDir))
+  // install.sh keeps the plugin and the workspace apart: the agent's identity comes from the recorded workspace.
+  const installedIn = installation === null ? null : installedLaunch(installation.envFile)
+  checks.push(installedIn === null ? checkWorkspacePlacement(opts.pluginDir)
+    : { id: 'workspace-placement', title: 'Agent workspace', status: existsSync(installedIn.workspace) ? 'pass' : 'fail',
+      detail: `the agent runs in ${installedIn.workspace} (recorded by install.sh)`, fix: 'restore this directory or run install.sh again with the right --workspace' })
   const claudeMd = findEnclosingClaudeMd(opts.pluginDir)
   const workspaceDir = claudeMd ? dirname(claudeMd) : null
 
@@ -3174,7 +3185,8 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
       if (lsof.code === 0 && lsof.stdout) listenersText = lsof.stdout
     }
     parsedListeners = listenersText == null ? null : parseListeners(listenersText)
-    checks.push(checkWebhookBind(webhookPort, parsedListeners))
+    const bind = checkWebhookBind(webhookPort, parsedListeners)
+    checks.push(opts.notStarted && bind.status === 'warn' ? { ...bind, status: 'info', detail: `port ${webhookPort} opens when the channel starts` } : bind)
   }
 
   // Only configured/registered gates need a permission endpoint. Autonomous
@@ -3206,6 +3218,8 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
     const slRaw = readFileSafe(settingsLocalPath ?? '')
     if (mcpPath && mcpRaw !== null && parseJsonSafe(mcpRaw) === null) {
       checks.push({ id: 'comms-consistency', title: 'MCP comms servers enabled consistently', status: 'fail', detail: `${mcpPath} is present but not valid JSON`, fix: 'fix the .mcp.json syntax' })
+    } else if (launch !== null && mcpPath === join(launch.stateDir, 'channel.mcp.json') && launcherLoadsMcp(launch.stateDir, mcpPath)) {
+      checks.push({ id: 'comms-consistency', title: 'MCP comms servers enabled consistently', status: 'pass', detail: `the launcher passes ${mcpPath} with --mcp-config, so no project allowlist is needed` })
     } else {
       checks.push(checkCommsConsistency(parseJsonSafe(mcpRaw), parseJsonSafe(slRaw)))
     }
