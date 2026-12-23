@@ -354,7 +354,7 @@ class ConfirmStartupScreenTest(FakeTmuxCase):
         self.assertEqual(result.code, 0, result.stderr)
         self.assertEqual(result.keys, ["Enter"])
         # B2: the target is resolved to a pane id once; every capture and the key use that id.
-        self.assertEqual(result.calls[0], "-L channel-test display-message -p -t channel-test #{pane_id}")
+        self.assertEqual(result.calls[0], "-L channel-test display-message -p -t =channel-test: #{pane_id}")
         sends = [call for call in result.calls if "send-keys" in call]
         self.assertEqual(sends, [f"-L channel-test send-keys -t {PANE_ID} Enter"])
         captures = [call for call in result.calls if "capture-pane" in call]

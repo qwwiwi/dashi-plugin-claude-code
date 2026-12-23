@@ -42,7 +42,7 @@ describe.skipIf(TMUX === null)('a sibling session with a longer name (real tmux)
   })
 
   test('the mirror gets no pane from it, and the right pane once the own session is there', async () => {
-    const exec: TmuxExec = async (args) => { const p = Bun.spawnSync([TMUX!, ...args], { env }); return { stdout: p.stdout.toString(), stderr: p.stderr.toString(), exitCode: p.exitCode } }
+    const exec: TmuxExec = async (args) => { const p = Bun.spawnSync([TMUX!, ...args], { env }); return { stdout: p.stdout.toString(), stderr: p.stderr.toString(), exitCode: p.exitCode ?? 1 } }
     const target = resolvePaneTarget({ pane_target: '', socket_name: 'sock' }, { AGENT_ID: 'student' })
     session('channel-student2', '-L', 'sock')
     expect(await verifyPaneTarget(target, exec)).toBeUndefined()
