@@ -16,7 +16,7 @@
 **This plugin connects a running Claude Code session to a Telegram bot.** Claude Code is Anthropic's AI agent that works in a terminal: it reads and edits files, runs commands and uses the tools you give it. The session runs on your computer or server. You write to the bot from your phone, the session does the work there and answers in the same chat.
 
 - **One conversation that continues.** The plugin keeps one Claude Code session open and passes your messages into it, so the agent remembers what you discussed before. It does not start a new process for every message.
-- **You see what is going on.** A pinned card shows how full the agent's memory of the conversation is and which tasks it has. If you switch it on, a live message lists the steps while the agent works.
+- **You see what is going on.** A pinned card shows how full the agent's memory of the conversation is and which tasks it has. A live message lists the steps while the agent works, and another one mirrors the terminal.
 - **You can steer it from the phone.** Stop the current task, shorten or clear the conversation, press keys in the session, answer its questions with buttons.
 - **It answers only the people you allow.** The bot drops messages from everyone else and hides strings that look like keys and tokens before a message goes to Telegram.
 
@@ -35,7 +35,7 @@ You need a Linux or macOS computer that stays on, a Claude account that can use 
 **1. Install the programs.** On Ubuntu or Debian:
 
 ```bash
-sudo apt-get update && sudo apt-get install git tmux curl unzip openssl
+sudo apt-get update && sudo apt-get install git tmux curl unzip
 curl -fsSL https://claude.ai/install.sh | bash    # Claude Code
 curl -fsSL https://bun.sh/install | bash          # Bun, the program that runs the plugin
 ```
@@ -61,13 +61,9 @@ echo ~/.claude-lab/myagent/.claude    # copy this path: the installer asks for i
 ./install.sh
 ```
 
-It asks four things: the agent name (`myagent`), the workspace (the path you copied), your numeric ID and the bot token (you will not see it as you type). It starts nothing yet. A check at the end may report that the session is not running: that is expected here.
+It asks four things: the agent name (`myagent`), the workspace (the path you copied), your numeric ID and the bot token (you will not see it as you type). It starts nothing yet. The live message and the terminal mirror are switched on for you, in your private chat only.
 
-Then create a local password that lets Claude Code report its progress to the plugin. The installer does not do this for you, and without it the pinned card and the step messages stay empty:
-
-```bash
-echo "TELEGRAM_WEBHOOK_TOKEN=$(openssl rand -hex 32)" >> ~/.claude/channels/myagent/channel.env
-```
+At the end the installer checks itself. `RESULT: installed; doctor: no FAIL` means everything is in place. If it says `FAIL`, do what the "fix" lines above it say.
 
 **5. Start it.** On Linux:
 
@@ -93,7 +89,7 @@ On the first start Claude Code may ask whether you trust the folder, allow impor
 
 **6. Write to your bot.** Send "Hello! Which folder are you working in?". The answer arrives in the same chat, and the session keeps running after you close the terminal.
 
-No answer? Run the check from the plugin folder: `bun skills/doctor-dashi-plugin/scripts/doctor.ts`. It changes nothing and says what to fix. Then see [Troubleshooting](docs/05-troubleshooting.md) (in Russian).
+No answer? Run the check from the plugin folder: `bun skills/doctor-dashi-plugin/scripts/doctor.ts`. It says what to fix; with `--fix` at the end it repairs the settings of the live message and the mirror itself. Then see [Troubleshooting](docs/05-troubleshooting.md) (in Russian).
 
 To give the agent a role and rules, write them in plain words into `~/.claude-lab/myagent/.claude/CLAUDE.md`: Claude Code reads this file when a session starts.
 
@@ -127,11 +123,11 @@ To give the agent a role and rules, write them in plain words into `~/.claude-la
 | Commands | `/stop`, `/compact`, `/new`, `/status` and others, [see below](#commands) | on |
 | Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([widgets](plugin/docs/widgets.md)) | on, private chat only |
 | Voice messages | Turned into text by a recognition service | needs a key, [see below](#voice-messages) |
-| Live progress | One silent message lists the steps in plain words and folds into a line when the answer arrives | off, [switch on](#live-progress-and-buttons) |
+| Live progress | One silent message lists the steps in plain words and folds into a line when the answer arrives | on, private chat only |
+| Terminal mirror | The last lines of the terminal in one message that updates itself ([guide](docs/GUIDE.md#6-terminal-mirror)) | on, private chat only |
 | Permission buttons | When Claude Code asks for permission, the question comes with «Разрешить» (allow) and «Отклонить» (deny) | off, [switch on](#live-progress-and-buttons) |
 | Session dialogs | If the session is stuck on a menu, you get its options as buttons or the text of the screen | off, [switch on](#live-progress-and-buttons) |
 | Questions with options | The agent's multiple-choice questions become buttons | off, [guide](docs/GUIDE.md#askuserquestion-relay) |
-| Terminal mirror | The last lines of the terminal in one message that updates itself | off, [guide](docs/GUIDE.md#6-terminal-mirror) |
 | Groups | One bot serves several chats, each with its own session and rules | off, [see below](#several-chats-several-agents) |
 | Guest mode | Mention the bot in a chat it is not a member of and it answers once | off, [guide](docs/GUIDE.md#guest-mode) |
 
@@ -147,7 +143,7 @@ They work only in a private chat and only for people on your list. Most need no 
 | `/new` | Clears the conversation, after a confirmation button |
 | `/keys` | A keypad: one tap presses one key in the session |
 | `/cc <command>` | Runs a Claude Code command, for example `/cc model opus`; without a command it shows buttons |
-| `/mirror on`, `/live on` | Switch the terminal mirror or the live progress on and off once they are set up |
+| `/mirror off`, `/live off` | Switch the terminal mirror or the live progress off; `on` brings them back |
 | `/card`, `/lease` | A fresh status card; a time-limited permission for the agent to act on its own |
 
 Every command in detail: [guide, section 5](docs/GUIDE.md#channel-control-commands).
@@ -164,22 +160,23 @@ The recording itself is sent to that service. If you already have a Groq key, `G
 
 ### Live progress and buttons
 
-These parts are off until you switch them on. Add the blocks to `~/.claude/channels/myagent/config.json`, inside the outer braces and separated by commas:
+**The live message and the terminal mirror** work right after the installation. `/live off` hides the live message at once and for good; `/mirror off` hides the mirror until the next restart. To switch them off for good, set `"enabled": false` in the `live_progress` or `tmux_mirror` block of `~/.claude/channels/myagent/config.json` and restart the bot. Updates and the check never change your `false`.
+
+**The buttons** are off until you switch them on. Add the blocks to the same file, inside the outer braces and separated by commas:
 
 ```json
-"live_progress": { "enabled": true },
 "permission_gate": { "enabled": true, "timeout_ms": 300000 },
 "dialogs": { "watchdog": { "enabled": true }, "relay": { "enabled": true } }
 ```
 
-Then, from the plugin folder, register the *hooks*: small scripts that Claude Code runs at each step and that report to the plugin. Put your own Telegram ID instead of `123456789`:
+Then, from the plugin folder, register the *hooks*: small scripts that Claude Code runs at each step and that report to the plugin. Put your own Telegram ID instead of `123456789`, and your own port if `channel.env` does not say `8089`:
 
 ```bash
 TELEGRAM_STATE_DIR=~/.claude/channels/myagent bash plugin/scripts/install-hooks.sh \
   --settings ~/.claude-lab/myagent/.claude/.claude/settings.json \
   --chat-id 123456789 --agent-id myagent \
   --webhook-url http://127.0.0.1:8089/hooks/agent \
-  --live-progress --permission-request
+  --permission-request
 ```
 
 Restart the bot. How each part looks and how to switch it off: [install notes](plugin/docs/install-live-progress-and-dialogs.md).
@@ -216,7 +213,7 @@ All the layers and their limits: [guide, section 10](docs/GUIDE.md#10-security).
 
 **One agent, several chats.** Set `multichat.enabled` in `config.json` and describe the chats in `policy.yaml`: who may write, what each chat sees, how the agent behaves there. Each group gets a session of its own. For a public group, switch progress and the terminal mirror off in that file: then only the final answer is sent there. [Guide, section 3](docs/GUIDE.md#3-several-chats-multichat).
 
-**Several agents on one computer.** Run `./install.sh` once per agent. Each needs its own folder with the plugin inside, its own bot and its own port (`8089`, `8090`, …). They share the limits of one Claude account, and each session takes memory. The rules that keep them apart, a checklist and an example: [guide, section 14](docs/GUIDE.md#14-several-agents-on-one-computer).
+**Several agents on one computer.** Run `./install.sh` once per agent. Each needs its own folder with the plugin inside and its own bot; the installer picks a free port for each (`8089`, `8090`, …). They share the limits of one Claude account, and each session takes memory. The rules that keep them apart, a checklist and an example: [guide, section 14](docs/GUIDE.md#14-several-agents-on-one-computer).
 
 ---
 
@@ -232,7 +229,7 @@ Run these on the computer itself, not through the bot you are changing: if it st
 | Update the plugin | `./update.sh`, then restart | the same |
 | Check the setup | `bun skills/doctor-dashi-plugin/scripts/doctor.ts` | the same |
 
-`./update.sh` saves copies of the settings, downloads the new version and tests it. If the tests fail, it goes back to the previous version. It does not restart the bot: it prints the command.
+`./update.sh` saves copies of the settings, downloads the new version and tests it. If the tests fail, it goes back to the previous version. It does not restart the bot: it prints the command. If your settings say nothing about the live message and the mirror, it switches them on; your own choice stays. The check runs at the end by itself.
 
 The files you may want to edit are in `~/.claude/channels/myagent/`; restart the bot after a change:
 
@@ -251,7 +248,7 @@ All keys are in the examples: [config.example.json](examples/config.example.json
 - [INSTALL-WITH-AGENT.md](INSTALL-WITH-AGENT.md): installation by an AI assistant, step by step
 - Installation in detail: [Linux](docs/03-installation-linux.md), [macOS](docs/03-installation-macos.md) (in Russian)
 - [Where to place the plugin](docs/02-where-to-place-plugin.md) and [how Claude Code finds its files](docs/06-how-claude-loads-session.md) (in Russian): if the agent does not see its `CLAUDE.md`
-- [Troubleshooting](docs/05-troubleshooting.md) (in Russian) and [the doctor](skills/doctor-dashi-plugin/SKILL.md), a read-only check of the setup
+- [Troubleshooting](docs/05-troubleshooting.md) (in Russian) and [the doctor](skills/doctor-dashi-plugin/SKILL.md), a check of the setup that changes nothing unless you add `--fix`
 - [Migration](docs/04-migration-from-gateway.md) from the older `claude -p` gateway (in Russian)
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 

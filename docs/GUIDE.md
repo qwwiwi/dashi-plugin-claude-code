@@ -48,10 +48,10 @@ What shows the progress meanwhile, fed by [hooks](#4-hooks):
 |---|---|---|
 | Pinned card (`hud`) | context fill, tasks, a «Сжать» button ([section 15](#pinned-card)) | on |
 | `TaskMirror` (`task_mirror`) | a message with the agent's task list from `TodoWrite` / `TaskCreate` / `TaskUpdate` | on |
-| `StatusManager` (`status`) | a temporary bubble: typing → thinking → the current tool | off in the code; on in the `config.json` that `./install.sh` writes |
+| `StatusManager` (`status`) | a temporary bubble: typing → thinking → the current tool | off |
 | `ProgressReporter` (`progress`) | a message with a line per tool call; needs per-tool hooks that the installer does not register | off |
-| Live message (`live_progress`) | the steps in plain words, folded into one line at the end ([live-progress.md](../plugin/docs/live-progress.md)) | off |
-| Terminal mirror (`tmux_mirror`) | the last lines of the terminal ([section 6](#6-terminal-mirror)) | off |
+| Live message (`live_progress`) | the steps in plain words, folded into one line at the end ([live-progress.md](../plugin/docs/live-progress.md)) | off in the code; on after `./install.sh` |
+| Terminal mirror (`tmux_mirror`) | the last lines of the terminal ([section 6](#6-terminal-mirror)) | off in the code; on after `./install.sh` |
 
 ---
 
@@ -172,7 +172,7 @@ After `./install.sh` the settings file is `<workspace>/.claude/settings.json`. G
 Two conditions for the events to arrive:
 
 - `webhook.enabled: true` in `config.json`. The installer's config has it; the default in the code is `false`, and the environment variables set only host and port.
-- `TELEGRAM_WEBHOOK_TOKEN` in `channel.env`. The installer does **not** create it (see the [quick start](../README.md#quick-start), step 4). Without it the plugin answers every event with `503`.
+- `TELEGRAM_WEBHOOK_TOKEN` in `channel.env`. `./install.sh` creates a random one, `./update.sh` and `doctor --fix` add it when it is missing. Nobody has to know it. Without it the plugin answers every event with `503`.
 
 What a plain run registers:
 
@@ -432,7 +432,7 @@ The complete list is in the code: `src/commands/oob.ts` and `src/commands/keys.t
 | `/compact` | Runs Claude Code's `/compact`, interrupting the current work if needed, and reports the real result. |
 | `/new` | Clears the conversation (Claude Code's `/clear`). First sends a card with a confirmation button that is valid for 60 seconds. |
 | `/mirror on\|off\|status` | The terminal mirror ([section 6](#6-terminal-mirror)) without a restart. `status` or a bare `/mirror` shows its state. Works when `tmux_mirror.enabled` is `true`. |
-| `/live on\|off` | The live message ([live-progress.md](../plugin/docs/live-progress.md)). By default it replaces the terminal mirror; `live_progress.with_mirror` runs both. A bare `/live` shows the state. Exists only when the config has a `live_progress` block. |
+| `/live on\|off` | The live message ([live-progress.md](../plugin/docs/live-progress.md)). Runs next to the terminal mirror when `live_progress.with_mirror` is `true` (so after `./install.sh`), otherwise replaces it. A bare `/live` shows the state. Exists only when the config has a `live_progress` block. |
 | `/keys` | A keypad of allowed keys: one tap = one key in the session. The way to answer a Claude Code dialog. The keypad stays, so you can tap several times. |
 | `/cc <command>` | Types a Claude Code command into the session: `/cc model opus`, `/cc context`, your own skills. A narrow set of characters: a shell command cannot be built. A bare `/cc` opens buttons for the common commands. `/cc clear` asks for confirmation like `/new`. If the session is busy or shows a dialog, the plugin does not type blindly and says so. |
 | `/card` | A fresh [status card](../plugin/docs/widgets.md), without the model. Needs `status_widget` in the config. |
@@ -475,7 +475,7 @@ Tests: `tests/commands/oob.test.ts`, `tests/telegram/keys-panel.test.ts`. A manu
 
 Shows the raw terminal output of the session in **one Telegram message** that is edited in place, so you see what the agent is doing without SSH.
 
-Off by default. Switch it on in `config.json` (with multichat also `tmux_mirror: true` for the chat in the policy). `"enabled": true` is enough: with an empty `pane_target` the plugin uses the tmux session it runs in. All keys:
+On after `./install.sh`, only in the owner's private chat. In the code it is off, so a manual setup needs `"enabled": true` in `config.json`; with multichat the policy also needs `tmux_mirror: true` for the chat. Leave `pane_target` out: the plugin then reads the terminal it runs in, on Linux and macOS alike. To switch the mirror off for good, set `"enabled": false`. All keys:
 
 ```json
 {
@@ -511,7 +511,7 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 
 > The mirror is meant for the private chat. Keep `tmux_mirror: false` for groups: the terminal shows file contents and command output.
 
-**Mirror and live message together.** By default the live message takes the mirror's place. Set `"with_mirror": true` in the `live_progress` block of the config (default `false`) to run both in the owner's private chat. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
+**Mirror and live message together.** After `./install.sh` both run in the owner's private chat: the config has `"with_mirror": true` in the `live_progress` block. In the code the default is `false`: the live message then takes the mirror's place. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
 
 ---
 
@@ -691,6 +691,8 @@ Run it from the repository folder, as the user who will run the agent, not as ro
 
 It asks for the agent name, the workspace path, your numeric Telegram ID and the bot token (hidden input). Then it installs the dependencies, writes the files below, registers the [hooks](#4-hooks) and runs the doctor. Nothing starts unless you pass `--start`.
 
+Without any question the new `config.json` gets the terminal mirror and the live message (`tmux_mirror.enabled`, `live_progress.enabled`, `live_progress.with_mirror`), both for the owner's private chat only. The installer also creates `TELEGRAM_WEBHOOK_TOKEN` and picks a free port from `8089` up.
+
 | File | What it is |
 |---|---|
 | `~/.claude/channels/<agent>/channel.env` | the token and private settings, mode `600` |
@@ -704,9 +706,11 @@ Existing `config.json` and `channel.env` are kept; other files are copied with a
 
 **Without questions:** `--agent NAME --workspace PATH --owner-id ID --non-interactive`, with the token in the `TELEGRAM_BOT_TOKEN` environment variable (`TELEGRAM_OWNER_ID` works for the ID). There is no `--bot-token` flag: a token on the command line is visible in `ps` and `/proc/<pid>/cmdline` and stays in the shell history, so the script rejects it. `--state-dir PATH` and `--settings PATH` choose other locations; `--dry-run` shows the actions without writing or starting anything.
 
+**How to read the result.** The last line starts with `RESULT:`. Exit code `0`: installed, the doctor found no FAIL. `3`: installed, but the doctor found a FAIL; do what its `fix` lines say. `1`: not installed, the reason is printed. `./update.sh` uses the same codes.
+
 ### What `./update.sh` does
 
-It refuses to run when the checkout has local changes or the installation has no explicit owner (then it names the file to edit and never writes the ID itself). Otherwise it backs up the settings, pulls with `--ff-only`, installs the dependencies, runs the tests and refreshes the hooks. If the dependencies, the config check or the tests fail, it returns the code to the previous commit.
+It refuses to run when the checkout has local changes or the installation has no explicit owner (then it names the file to edit and never writes the ID itself). Otherwise it backs up the settings, pulls with `--ff-only`, installs the dependencies, runs the tests, switches on the mirror and the live message where the config does not mention them, refreshes the hooks and runs the doctor. A value you set yourself, `false` included, is never changed. If the dependencies, the config check or the tests fail, it returns the code to the previous commit.
 
 It prints the restart command and does not restart. `--restart` works only outside the channel's own tmux session: always update from a separate terminal, never through the bot being updated. Other options: `--dry-run`, `--state-dir PATH`, `--settings PATH`. With several agents or your own state path use `./update.sh --state-dir PATH`.
 
@@ -734,13 +738,15 @@ claude --permission-mode bypassPermissions --dangerously-load-development-channe
 
 ### The doctor
 
-[`doctor-dashi-plugin`](../skills/doctor-dashi-plugin/SKILL.md) is a read-only check of the whole installation. It never restarts anything and never prints a secret:
+[`doctor-dashi-plugin`](../skills/doctor-dashi-plugin/SKILL.md) checks the whole installation. It never restarts anything and never prints a secret:
 
 ```bash
 bun skills/doctor-dashi-plugin/scripts/doctor.ts
 ```
 
-On a systemd host it finds the service, env and session itself; from the `plugin/` folder and with an explicit path: `bun ../skills/doctor-dashi-plugin/scripts/doctor.ts --plugin-dir "$PWD"`. It checks the versions of the programs, the place of the plugin and the copies of it, the hooks, the permission gate and its policy (lifted built-in rules are a WARN), multichat, that the webhook listens on this computer only, that the env file is not readable by others, the MCP config, the allowlist, isolation of several agents (`--fleet`) and signs of trouble in the live session (stuck start screen, expired login, `409` conflict, crash loop). Exit codes: `0` no FAIL (warnings may remain), `1` at least one FAIL, `2` wrong usage.
+It finds an installation made by `./install.sh` itself. With several agents name one: `--state-dir ~/.claude/channels/<agent>`. Without `--fix` it changes nothing. `--fix` switches on the mirror and the live message where the config does not mention them, registers the hooks and creates the webhook token; it keeps your `false`, saves copies of the config and the hook settings, and tells you when a restart is needed.
+
+Without an `install.json` it looks for a systemd service or a LaunchAgent; from the `plugin/` folder and with an explicit path: `bun ../skills/doctor-dashi-plugin/scripts/doctor.ts --plugin-dir "$PWD"`. It checks the versions of the programs, the place of the plugin and the copies of it, the hooks, the terminal mirror and the live message (on, fed by hooks, sent to the owner, not blocked by the policy), the permission gate and its policy (lifted built-in rules are a WARN), multichat, that the webhook listens on this computer only, that the env file is not readable by others, the MCP config, the allowlist, isolation of several agents (`--fleet`) and signs of trouble in the live session (stuck start screen, expired login, `409` conflict, crash loop). `INFO` marks your own choice, for example a mirror you switched off, and is not a problem. Exit codes: `0` no FAIL (warnings may remain), `1` at least one FAIL, `2` wrong usage.
 
 > **Repair the bridge from a terminal, not through Telegram.** This work changes the thing that delivers your Telegram messages. If it breaks halfway, the chat goes silent, and the agent you were instructing can no longer fix itself. Open a terminal on the computer (`tmux attach -t channel-<agent>` to look, a separate `claude` session to work), make the change, run the doctor, send a test message. The same goes for the move from the old gateway: run the doctor before and after.
 
@@ -842,9 +848,8 @@ Here the new agent is called `monitor` and gets port `8090`.
    ```
 
 2. Create a new bot in @BotFather and run `./install.sh` with the name `monitor`, the new workspace and the new token.
-3. In `~/.claude/channels/monitor/channel.env` set `TELEGRAM_WEBHOOK_PORT=8090` and add a `TELEGRAM_WEBHOOK_TOKEN`, as in step 4 of the [quick start](../README.md#quick-start).
-4. Run `./install.sh` again with the same answers. It keeps the env and the config, does not ask for the token and registers the hooks with the new port.
-5. Linux: give the agent its own tmux socket. The wrapper calls tmux in several places, and all of them need the name:
+3. The installer picks the next free port (`8090`) and creates the webhook token itself. For a port of your own change `TELEGRAM_WEBHOOK_PORT` in `~/.claude/channels/monitor/channel.env` and run `./install.sh` again with the same answers: it keeps the env and the config and registers the hooks with the new port.
+4. Linux: give the agent its own tmux socket. The wrapper calls tmux in several places, and all of them need the name:
 
    ```bash
    sed -i.bak -E \
@@ -855,8 +860,8 @@ Here the new agent is called `monitor` and gets port `8090`.
    ```
 
    Do it for each agent. A later run of `./install.sh` writes the wrapper anew, so repeat this step after it. To look at the session use `tmux -L channel-monitor attach -t channel-monitor`.
-6. If the token was in use somewhere (an old gateway, another process), stop that first and wait about 30 seconds.
-7. Install and start the service with the commands the installer printed, answer the start questions in the session, run the doctor and write to the bot. `--fleet` compares the installed services with each other:
+5. If the token was in use somewhere (an old gateway, another process), stop that first and wait about 30 seconds.
+6. Install and start the service with the commands the installer printed, answer the start questions in the session, run the doctor and write to the bot. `--fleet` compares the installed services with each other:
 
    ```bash
    bun skills/doctor-dashi-plugin/scripts/doctor.ts --fleet

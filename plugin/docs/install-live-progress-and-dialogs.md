@@ -1,12 +1,14 @@
 # Install notes: live message, screen dialogs, permission dialogs
 
-One install, one restart. Every part below is off until its config block
-says otherwise, and each part can be switched off on its own.
+One install, one restart. After `./install.sh` the live message is already on,
+next to the terminal mirror, with its hooks registered. The dialogs are off until
+their config block says otherwise. Each part can be switched off on its own.
 
 ## 1. Config blocks
 
 In the plugin's `config.json` (all keys besides `enabled` are optional, the
-values shown are the defaults):
+values shown are the defaults, except `with_mirror`: `false` in the code, `true`
+after `./install.sh`):
 
 ```json
 {
@@ -16,7 +18,8 @@ values shown are the defaults):
     "max_edits_per_min": 6,
     "max_edits_per_hour": 90,
     "fold_min_steps": 3,
-    "fold_min_sec": 30
+    "fold_min_sec": 30,
+    "with_mirror": true
   },
   "dialogs": {
     "watchdog": { "enabled": true, "after_ms": 20000, "poll_ms": 5000 },

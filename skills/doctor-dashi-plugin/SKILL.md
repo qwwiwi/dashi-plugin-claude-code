@@ -47,6 +47,28 @@ skill may belong to a diagnostic checkout different from the installed copy.
 Do not assume a marketplace cache location or move a managed installation to
 satisfy a workspace warning.
 
+### An installation made by install.sh (start here)
+
+```bash
+doctor_skill_dir="/absolute/path/to/skills/doctor-dashi-plugin"
+bun "$doctor_skill_dir/scripts/doctor.ts" --state-dir "$HOME/.claude/channels/<agent>"
+```
+
+`--state-dir` reads every other input from `install.json`. Without any option the
+doctor uses the only installation of this checkout; with several it lists the
+commands to choose from. `install.sh` and `update.sh` run the doctor themselves:
+their last line is `RESULT: …` and exit code `3` means the doctor found a FAIL.
+
+- `--fix` switches on the terminal mirror and the live progress message where
+  `config.json` does not mention them, registers the channel hooks and creates
+  the local webhook token. It needs an `install.json`. An explicit `false` is
+  kept, config and hook settings are backed up, nothing is restarted: the
+  `Automatic fix` line names the changed files and the restart command.
+- `--not-started` is for the moment between installation and first start: an
+  absent session is INFO instead of FAIL.
+
+The sections below are for installations without `install.json`.
+
 ### Linux — systemd
 
 ```bash
@@ -108,6 +130,7 @@ Add `--check-latest` for the optional upstream version lookup, `--json` for
 structured version/check output, or `--help` for all flags. `--queue-json` reads
 an already saved response; never create another getUpdates consumer on a live
 bot. Exit codes: `0` no FAIL, `1` FAIL present, `2` usage error.
+INFO marks an explicit choice (a display switched off) or an expected state; it is never a problem.
 
 ## Effective config and coverage
 
@@ -149,35 +172,36 @@ user's home.
 
 ## Mirror
 
-The Mirror section reports hooks installed yes/no/unknown and whether
-`tmux_mirror.enabled` is configured for the intended private chat. The runtime
-uses **`allowed_chat_ids[0]`** as the terminal mirror target. Another allowed
-DM is not automatically mirrored. With multichat, separately verify that the
-actual policy permits private mode and `tmux_mirror: true`; the diagnostic
-cannot certify that policy route in its readiness result.
+`install.sh` switches on both displays, for the owner's private chat only: the
+terminal mirror (`tmux_mirror.enabled`) and the live progress message
+(`live_progress.enabled`, with `with_mirror: true` so that they run together).
+The defaults in the code stay off. The section «Mirror and live progress» checks:
 
-Expected when working: one rolling terminal message shows recent work and
-progress; the pinned HUD shows context and current tasks. `hud.enabled` and
-`task_mirror.enabled` default to true. Status/progress reporters default off;
-enabling several progress surfaces can create duplicate messages. The current
-hooks send task events, not every individual tool call.
+| Check | Question |
+|---|---|
+| `mirror-hooks` | Are the lifecycle, task and reminder hooks registered? |
+| `mirror-terminal` | Is the mirror on, does it go to the owner's private chat, does `policy.yaml` allow it? |
+| `mirror-pane` | Is there a terminal to read? Without `pane_target` the plugin finds its own |
+| `live-progress` | Is the live message on, for the owner, allowed by `policy.yaml`? |
+| `live-progress-hooks` | Do `PreToolUse`, `PostToolUse`, `PreCompact` report to this chat and port? |
+| `live-progress-webhook` | Is the local address on and its password (`TELEGRAM_WEBHOOK_TOKEN`) set? |
 
-The current installer contract is required even with terminal mirroring:
-`SessionStart`, `UserPromptSubmit`, `SessionEnd`, `Stop`, and `PostToolUse` with
-matcher `TaskCreate|TaskUpdate|TodoWrite`; plus the separate
-`dashi-channel-reminder-hook` pointing to `channel-reminder.ts` on
-`UserPromptSubmit`. The removed notification `PreToolUse` feeder is not
-required. Permission gate and AskUserQuestion hooks remain separate checks.
-A registered command does not prove its helper file exists or executes.
+A key that is absent from `config.json` is WARN with the `--fix` command. An
+explicit `false`, `/live off` or `TELEGRAM_LIVE_PROGRESS=0` is INFO: the owner
+decided so, do not turn it back on. With multichat both flags (`tmux_mirror: true`,
+`live_progress: true`) must stand in the policy of the owner's chat; never set
+them for a group: the terminal shows files and command output.
 
-**What to do:** in the bot's private chat use the documented command
-`/mirror on`; inspect with `/mirror status` (off: `/mirror off`). If
-`tmux_mirror.enabled=false` at startup, that command cannot create a mirror:
-an external operator must first set `tmux_mirror.enabled=true` in the selected
-config, verify `pane_target`/`socket_name`, then restart outside this channel.
-Config readiness does not prove the runtime toggle or Telegram display. Ask
-the operator to send a real request and inspect both the rolling message and
-tasks in the pin. Never restart your own communication channel mid-session.
+In the chat: `/mirror on|off|status`, `/live on|off`. `/live off` survives a
+restart, `/mirror off` does not. Neither command works when the config switches
+the display off: set the key and restart outside this channel.
+
+Required hooks: `SessionStart`, `UserPromptSubmit`, `SessionEnd`, `Stop`, and
+`PostToolUse` with matcher `TaskCreate|TaskUpdate|TodoWrite` (marker
+`dashi-channel-hook`); `dashi-channel-reminder-hook` with `channel-reminder.ts` on
+`UserPromptSubmit`; `dashi-live-progress-hook` for the live message. A registered
+command does not prove its helper runs, and a green report does not prove that
+Telegram shows anything: ask the owner to send a real request and say what they see.
 
 ## Autonomous profile and optional confirmations
 
@@ -203,6 +227,7 @@ unused, not healthy.
 
 | Check / class | What to do |
 |---|---|
+| `installation`, `fix` | Several agents: pick one with `--state-dir`. A failed fix prints its reason above the report; remove that cause and repeat. |
 | `plugin-version` | Confirm the installed root and both versions; check upstream if UNKNOWN; follow Update if outdated. |
 | `claude-version`, `bun-version`, `tmux` | Ask the operator to install/upgrade the missing tool. The script floors are Claude 2.1.0 and Bun 1.3.9; README asks Claude 2.1.80+. Passing the lower floor does not settle that support-policy difference. |
 | `workspace-placement`, `dev-vs-runtime` | Confirm which copy and session CWD actually run and which CLAUDE.md is loaded. For a clone, use the workspace layout in installation docs; for a managed install, inspect metadata instead of moving its cache. |
@@ -218,7 +243,8 @@ unused, not healthy.
 | `env-file-mode` | Have the operator restrict env-file permissions to the service account (normally mode 600). |
 | `owner-id-configured` | Set `allowed_user_ids` in the selected config.json or `TELEGRAM_ALLOWED_USER_IDS` to the actual owner ID. Default-only installations must configure it before their next restart. |
 | `allowlist-*` | Have the operator allow the intended user AND chat in effective config/env. For DM both IDs are equal; re-run with `--user`. Group policy needs separate inspection. |
-| `mirror-terminal`, `progress-surfaces` | Follow Mirror above; verify the private target and keep one intended progress surface to avoid duplicate messages. |
+| `mirror-terminal`, `mirror-pane`, `live-progress`, `live-progress-hooks`, `live-progress-webhook` | Run the exact `fix` line, usually the same command with `--fix`, then restart. A blocked `policy.yaml` flag, a wrong destination or a wrong `pane_target` is edited by hand as the line says. INFO: leave it, somebody chose it. |
+| `progress-surfaces` | Keep the mirror and the live message; switch off `status` or `progress`, which would duplicate them. |
 | `multichat-dm-mirror`, `multichat-dirs`, `spawn-chat-shell-tmux-pane` | Have the operator reconcile actual policy/chat folders, keep terminal output private, and use the current spawn helper with TMUX_PANE forwarding. |
 | `comms-consistency` | Have the operator fix MCP JSON and enable the same intended servers in actual session settings; Gbrain is optional for students. |
 | `fleet-env-readable`, `fleet-env-keys`, `fleet-webhook-enabled`, `fleet-hook-ports`, `fleet-gate` | Resolve each named agent's env/config/hooks independently; confirm its own enabled webhook and any opt-in gate wiring, not another agent's files. |
@@ -241,6 +267,7 @@ the actual installation root in an external terminal:
 
 The updater records the current commit, refuses local changes, backs up config
 and settings, pulls with `--ff-only`, installs dependencies, runs plugin tests,
+switches on the mirror and the live message where the config does not mention them,
 re-registers standard hooks, and ends with doctor `--check-latest`. A test failure
 returns the checkout to the recorded commit and exits non-zero. Preserve any
 local work before retrying and inspect [CHANGELOG](../../CHANGELOG.md), especially
@@ -261,7 +288,7 @@ inside an assumed cache. Use `update.sh` only for a clone installation, not a ma
 
 ## Boundaries and further references
 
-Read-only: no config edits, updates, restarts, hook execution, Telegram sends,
+Read-only without `--fix`: no config edits, updates, restarts, hook execution, Telegram sends,
 permission POSTs, competing pollers or credential output. Do not conclude
 "healthy" without observed end-to-end delivery. Rich Messages diagnostics,
 secret-path exceptions, Guest Mode, removed private ElevenLabs broker tooling,
@@ -276,5 +303,6 @@ launchd guidance. [Failure modes](references/02-failure-modes.md) and
 [lessons](references/03-lessons-learned.md) are historical context, not a promise
 that every learning or optional external integration is checked automatically.
 
-Doctor implementation/tests: `scripts/doctor.ts`, `scripts/doctor.test.ts`
-relative to this skill. Run `bun test "$doctor_skill_dir/scripts/doctor.test.ts"`.
+Doctor implementation/tests: `scripts/doctor.ts`, `scripts/doctor.test.ts`,
+`scripts/doctor-displays.test.ts` relative to this skill. Run
+`bun test "$doctor_skill_dir/scripts"`.

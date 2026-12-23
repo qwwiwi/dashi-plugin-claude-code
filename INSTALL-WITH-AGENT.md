@@ -1,12 +1,29 @@
 # Install with an agent
 
-You are helping a user install the Telegram channel plugin on a Linux server. The user may be non-technical. Work one step at a time; explain each action in plain language and wait for the user when their input is required. The examples use the agent name `myagent`. Run server commands as the dedicated non-root account unless stated otherwise. For macOS, use the [macOS guide](docs/03-installation-macos.md).
+You are helping a user install the Telegram channel plugin on a Linux server. The user may be non-technical. Explain what you do in plain language. Do every step yourself and stop only where this guide says **the user**: nobody else can do those parts. The examples use the agent name `myagent`. Run server commands as the dedicated non-root account unless stated otherwise. For macOS, use the [macOS guide](docs/03-installation-macos.md).
+
+## What only the user can give
+
+1. A server or computer, and access to it (steps 1–2).
+2. Signing in to Claude in the browser (step 5).
+3. The bot token and their numeric Telegram ID (step 6).
+4. One "yes" to the two things in [Ask once](#ask-once).
+5. The `sudo` password, if the account needs one.
+
+Everything else is yours. The installer asks nothing when it is started as in step 7.
+
+## Ask once
+
+Ask both questions before you start, in one message, and do not ask again:
+
+- "The agent will work **without asking for confirmations** (`--permission-mode bypassPermissions`): it can do everything this user account can do. Is that all right?" If the user wants confirmations, stop and use the [permission gate section of the guide](docs/GUIDE.md#the-permission-gate-is-optional).
+- "I will use administrator rights (`sudo`) to install Git and tmux if they are missing, and to register and start one service, `channel-myagent`. Is that all right?" For any other `sudo` command ask separately.
 
 ## Safety first
 
 - Never request, print, copy, capture or log passwords, OAuth codes, bot tokens, private keys or secret files. Do not ask the user to paste them into agent chat. The user enters them privately in their own terminal or browser. Do not use a terminal tool that records their input or session.
-- Ask before each use of `sudo`; explain the action. Never run destructive commands. Never disable a firewall or permission gate unless the user explicitly asks.
-- **Before installation:** `install.sh` generates an autonomous service using Claude's `--permission-mode bypassPermissions` and standard hooks, without enabling the permission gate. Claude can perform actions without its normal confirmations. Explain this and obtain explicit consent before running the installer or starting the service. If the user wants confirmations, stop and use the [permission-gate section of the guide](docs/GUIDE.md#the-permission-gate-is-optional) with their explicit choices; do not silently disable protections.
+- Use `sudo` only for what the user agreed to in [Ask once](#ask-once). Never run destructive commands. Never disable a firewall or permission gate unless the user explicitly asks.
+- Never widen who may write to the bot. The installer allows one person: the owner whose ID you pass. The terminal mirror and the live message go to that private chat only.
 - Run installation and maintenance through SSH, not through the Telegram channel being changed. Do not display raw logs or terminal captures to the chat without checking for secrets first.
 
 ## 1. Choose a server
@@ -29,11 +46,11 @@ If logged in as root and there is no suitable non-root account, ask before creat
 
 ## 3. Install prerequisites
 
-**Ask:** May I install missing tools? Ask separately before `sudo`. On Ubuntu, for missing Git or tmux:
+Check first, install only what is missing. On Ubuntu, for missing Git or tmux:
 
 ```bash
 sudo apt-get update
-sudo apt-get install git tmux
+sudo apt-get install -y git tmux curl unzip
 ```
 
 As the non-root account, the installer suggests these official installation commands for missing Claude Code and Bun:
@@ -47,7 +64,7 @@ curl -fsSL https://bun.sh/install | bash
 
 ## 4. Put the plugin on the server
 
-**Ask:** Do you have the repository link or an archive? With Git, as the service user:
+As the service user:
 
 ```bash
 mkdir -p "$HOME/.claude-lab/myagent/.claude"
@@ -62,42 +79,102 @@ For an archive, ask the user to upload it using their provider's file-transfer t
 
 ## 5. Sign in to Claude
 
-**Ask:** Does the user have a Claude subscription eligible for Claude Code? The user runs `claude` themselves in their private SSH terminal as the service account and completes subscription OAuth in their browser. They must not share passwords, authorization codes or login links with the agent. Exit Claude after login.
+**The user** needs a Claude subscription with Claude Code. They run `claude` themselves in their private SSH terminal, as the service account and **inside the workspace** (`cd ~/.claude-lab/myagent/.claude`), sign in through the browser and agree to trust this folder. That answer is remembered, so the service will not stop on the same question later. They must not share passwords, authorization codes or login links with the agent. Exit Claude after login.
 
 **Verify:** Ask the user to confirm the login succeeded; do not inspect credential files. **On failure:** Have them follow the CLI's login instructions or their provider's support, then retry privately.
 
 ## 6. Create the Telegram bot
 
-**Ask:** Have the user create a bot via [@BotFather](https://t.me/BotFather), keep the token private, and obtain their numeric Telegram user ID from [@userinfobot](https://t.me/userinfobot). Ask for the numeric ID and bot username only. The user will type the token into the installer's hidden prompt in their own terminal, never in agent chat or a recorded session.
-
-**Command:** None. **Verify:** The ID is a positive integer; the user has the bot username and token. **On failure:** Repeat the BotFather or ID bot steps. If a token was exposed, have the user revoke and replace it through BotFather privately.
-
-## 7. Install, start and test
-
-**Ask:** Confirm the autonomous-permissions warning above, the agent name `myagent`, the absolute workspace path, and permission for service registration via sudo. The workspace example is `/home/USERNAME/.claude-lab/myagent/.claude`, with the actual account name substituted. Have the user run the following in their private interactive SSH terminal from the repository root:
+**The user** creates a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), opens it and presses Start, and gets their numeric ID from [@userinfobot](https://t.me/userinfobot). They tell you the ID and the bot username. The token must not go into the agent chat: the user saves it into a private file with one command in their own terminal, as the service account. Nothing is shown while they paste it:
 
 ```bash
-./install.sh
+bash -c 'umask 077; read -rsp "Bot token: " t; echo; printf %s "$t" > ~/.myagent-bot-token'
 ```
 
-They enter `myagent`, the absolute workspace path, their numeric Telegram ID, and finally the token at the hidden prompt. Do not use a token flag, environment assignment, chat, or a terminal recorder. The installer runs doctor and prints the exact Linux registration commands. After the user approves each sudo action, have them run those printed commands, then start the service from the separate SSH terminal:
+**Verify** without reading the file: `test -s ~/.myagent-bot-token && echo saved`. The ID is a positive whole number. **On failure:** repeat the step. If the token was shown to anyone, the user revokes it in BotFather and saves the new one.
+
+## 7. Install
+
+From the repository root. Replace `123456789` with the user's ID:
 
 ```bash
-sudo systemctl start channel-myagent.service
-sudo systemctl status channel-myagent.service --no-pager -l
+TELEGRAM_BOT_TOKEN="$(cat ~/.myagent-bot-token)" ./install.sh --non-interactive \
+  --agent myagent --workspace ~/.claude-lab/myagent/.claude --owner-id 123456789
+echo "exit code: $?"
 ```
 
-**Verify:** From the repository root run `bun skills/doctor-dashi-plugin/scripts/doctor.ts`; review the summary without sharing secrets. The user sends a direct test message to their bot and confirms a response. **On failure:** Follow doctor failures and check the service status and logs below; Claude may need a first-run prompt completed in `tmux attach -t channel-myagent` (detach with Ctrl-b then d). Do not paste terminal contents containing secrets. If installation fails, resolve the stated error and retry privately; existing config and env are preserved on rerun, so a new token will not automatically replace an existing one.
+On macOS add `--start`: the installer then registers and starts the service itself.
 
-## 8. Maintain and stop
+It asks nothing. The token goes into `channel.env` (mode 600) and is never printed. At the end it runs the doctor. Read the last lines:
 
-**Ask:** Does the user want an update or to stop the service? Updates require a clean Git clone and network access. `update.sh` backs up configuration, pulls, installs dependencies, runs tests and prints a restart command. Its failure rollback runs `git reset --hard`, a destructive command: under this guide's safety rule, you must not run the updater yourself. Tell the user this before they independently decide whether to run `./update.sh` from the repository root in a separate SSH terminal. For multiple installations use the installer's printed `--state-dir` command. After a successful update, the user can approve and run the printed restart command externally, then send another test message.
+| Exit code | `RESULT:` line | What to do |
+|---|---|---|
+| `0` | `installed; doctor: no FAIL` | Go on. WARN and INFO lines do not stop you |
+| `3` | `installed; doctor: FAIL …` | Do what each `fix:` line says, then run the command after `Doctor:` until it exits with `0` |
+| `1` | none | Not installed; the reason is printed. Fix it and run the same command again: existing `config.json` and `channel.env` are kept |
 
-For stopping, ask before sudo and run from SSH:
+After `0` or `3` delete the token file: `rm ~/.myagent-bot-token`.
+
+**Already on, do not configure it:**
+
+| What | Where it is set | How the user turns it off |
+|---|---|---|
+| Terminal mirror | `config.json`, `tmux_mirror.enabled` | `/mirror off` until the next restart; `false` in the file for good |
+| Live progress message | `config.json`, `live_progress.enabled` and `with_mirror` | `/live off`; `false` in the file |
+| Pinned card with memory and tasks | on in the code | `hud.enabled: false` in `config.json` |
+| Hooks that feed them | `<workspace>/.claude/settings.json` | – |
+| Local password and port of the hooks | `channel.env`, chosen by the installer | – |
+
+The plugin finds the terminal to mirror by itself: do not set `pane_target`.
+
+## 8. Start and test
+
+**Linux.** The installer printed the exact registration commands. If `sudo -n true` succeeds, run them yourself; otherwise the user runs them in their terminal:
 
 ```bash
-sudo systemctl stop channel-myagent.service
-sudo systemctl status channel-myagent.service --no-pager -l
+sudo install -m 644 ~/.claude/channels/myagent/channel-myagent.service /etc/systemd/system/channel-myagent.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now channel-myagent.service
 ```
 
-**Verify:** Status shows inactive after stopping. Stopping does not disable boot startup. Logs are in the system journal: `journalctl -u channel-myagent.service -n 200 --no-pager`; access may require user-approved sudo. Logs may contain sensitive data. **On failure:** Check the service name and sanitized status/doctor output; do not share secrets. A failed update may have rolled back; inspect its sanitized output before deciding what to do next.
+**macOS:** already started by `--start`.
+
+**The first screen.** Wait 20 seconds and ask what the session shows; this presses nothing:
+
+```bash
+bash scripts/confirm-startup-screen.sh --classify channel-myagent
+```
+
+| Answer | What to do |
+|---|---|
+| `ready` | Go on |
+| `dev-channels` | Wait: the plugin confirms this one itself |
+| `trust-folder`, `external-imports`, `bypass-permissions` | Claude Code's own safety question. The user already agreed in [Ask once](#ask-once), and it is asked once. Look at it: `tmux capture-pane -p -t channel-myagent`. Move the `❯` cursor to the "yes" answer with `tmux send-keys -t channel-myagent Down`, look again, and press `tmux send-keys -t channel-myagent Enter` only when the cursor stands on it. Never press Enter blindly: the first option is often "No, exit" |
+| `login` | **The user** signs in: `tmux attach -t channel-myagent`, then `Ctrl-b`, `d` to leave |
+| anything else | Look at the screen as above and read what it says |
+
+**Check:**
+
+```bash
+bun skills/doctor-dashi-plugin/scripts/doctor.ts --state-dir ~/.claude/channels/myagent
+```
+
+Exit code `0` means no FAIL. If a line about the mirror, the live message or the hooks is not `OK`, run the same command with `--fix` and restart the service.
+
+**The user** writes to the bot, for example "Hello! Which folder are you working in?". They should get an answer and, while the agent works, see the live message and the terminal mirror. That message is the only proof that the whole chain works: ask the user what they see.
+
+**On failure:** `systemctl status channel-myagent.service --no-pager`, `journalctl -u channel-myagent.service -n 100 --no-pager`, then [Troubleshooting](docs/05-troubleshooting.md). Logs may contain private data: do not paste them into a chat unread.
+
+## 9. Update and stop
+
+Work from a separate terminal, never from the session that serves the bot: a mistake there silences the chat.
+
+**Update,** when the user asks for it. From the repository root:
+
+```bash
+./update.sh --state-dir ~/.claude/channels/myagent
+```
+
+It refuses to run if the plugin folder has local changes, saves copies of the settings, downloads, tests, and returns to the previous version if a test fails. Where the config says nothing about the mirror and the live message it switches them on; the user's own `false` stays. The exit codes are the same as in step 7. Then run the restart command it printed, run the doctor and ask the user to write to the bot. Installed from an archive? Then there is no Git history and `update.sh` cannot work: move to a Git clone.
+
+**Stop:** `sudo systemctl stop channel-myagent.service` (Linux), `launchctl bootout gui/$(id -u)/com.dashi-plugin.channel-myagent` (macOS). After a reboot it starts again; on Linux `sudo systemctl disable channel-myagent.service` prevents that.

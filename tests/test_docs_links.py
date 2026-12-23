@@ -504,17 +504,17 @@ class InstallationDocsLogPathsTest(unittest.TestCase):
     def test_macos_doc_uses_out_log_for_supervisor_logs(self) -> None:
         text = INSTALL_MACOS.read_text(encoding="utf-8")
         # launchd plist writes StandardOutPath/StandardErrorPath as
-        # `.out.log` / `.err.log` (NOT bare `<agent>.log` — that path
+        # `channel.out.log` / `channel.err.log` (NOT bare `<agent>.log` — that path
         # never existed and was the source of the doc bug).
         self.assertIn(
-            "channel-myagent.out.log",
+            "channel.out.log",
             text,
             "docs/03-installation-macos.md must reference the actual "
             "launchd StandardOutPath suffix `.out.log` — the legacy "
             "wording said plain `<agent>.log` which the plist never writes.",
         )
         self.assertIn(
-            "channel-myagent.err.log",
+            "channel.err.log",
             text,
             "docs/03-installation-macos.md must reference the actual "
             "launchd StandardErrorPath suffix `.err.log`.",

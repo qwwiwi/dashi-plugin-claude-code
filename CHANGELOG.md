@@ -15,6 +15,49 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-23
+
+A new installation works at once: nothing to switch on, nothing to edit by hand.
+
+### Added
+- The terminal mirror and the live progress message are on after `./install.sh`,
+  together, in the owner's private chat only. The installer writes the keys
+  explicitly (`tmux_mirror.enabled`, `live_progress.enabled`,
+  `live_progress.with_mirror`); the defaults in the code stay off.
+- The installer creates `TELEGRAM_WEBHOOK_TOKEN` (mode 600, never printed), without
+  which the plugin refused every hook event, and picks a free port from 8089 up, so
+  a second agent no longer collides with the first.
+- `./update.sh` adds the same keys and the token when they are absent, with a backup
+  of the config. An explicit value, `false` included, is never changed.
+- Doctor: checks of the mirror, its terminal, the live message, its hooks and its
+  local address; `--fix` repairs them; `--state-dir` names an installation, and
+  without options the only one is found; `--not-started`; status INFO for a
+  deliberate choice.
+
+### Changed
+- `install.sh` and `update.sh` end with a `RESULT:` line. New exit code `3`: done, but
+  the doctor found a FAIL (before, the finding was printed and the code was `0`).
+- New installations have the `status` bubble off: the live message replaces it.
+- With an empty `pane_target` the plugin reads the tmux pane it runs in, then the
+  session `channel-<AGENT_ID>`. The session name of one particular server is no
+  longer built in.
+- **`bot_id` has no built-in value any more.** The plugin takes
+  `TELEGRAM_EXPECTED_BOT_ID`, then `bot_id` in the config, then the number at the
+  start of the bot token. Existing installations need no change.
+
+### Fixed
+- The doctor reported a FAIL on every installation made by `install.sh`: the session
+  «not found» before the first start, and the channel server «dropped on next
+  restart» although the launcher passes it with `--mcp-config`.
+- The «agent is busy» message carried the name of one particular agent; it is neutral now.
+- Real chat and bot numbers are gone from code, scripts and documents.
+
+### Upgrading
+The first update to 1.6.0 is still run by the old `update.sh`, which does not know
+the new step. The doctor at its end then shows WARN lines for the mirror and the
+live message. Run the command from their `fix` line once (it ends with `--fix`) and
+restart the channel. Later updates do it themselves.
+
 ## [1.5.1] — 2026-12-22
 
 ### Added
