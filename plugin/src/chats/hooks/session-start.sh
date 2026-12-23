@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude Code SessionStart hook for multichat-thrall.
+# Claude Code SessionStart hook for multichat.
 #
 # Reads $CHAT_ID (set by tmux-session-pool when spawning the session),
 # loads {WORKSPACE}/chats/{CHAT_ID}/persona.md and the chat's
@@ -26,7 +26,7 @@ set -euo pipefail
 
 # Sentinel: this hook is multichat-specific. If MULTICHAT_STATE_DIR is unset
 # the hook is running outside a per-chat tmux session (e.g. accidentally
-# registered into the master Thrall workspace). Exit cleanly without emitting
+# registered into the master workspace). Exit cleanly without emitting
 # any additionalContext so the master session is not polluted with a chat
 # persona it never asked for.
 if [[ -z "${MULTICHAT_STATE_DIR:-}" ]]; then

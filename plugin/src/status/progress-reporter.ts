@@ -5,9 +5,9 @@
 // Why separate from StatusManager:
 //   * StatusManager owns a transient bubble that auto-cancels on every
 //     real reply (see status-manager.ts: «start() while active silently
-//     cancels»). Result: the warchief sees nothing.
+//     cancels»). Result: the owner sees nothing.
 //   * ProgressReporter owns a different message that persists through
-//     replies — a running log of «what Thrall is doing now». Both
+//     replies — a running log of «what the agent is doing now». Both
 //     coexist; the webhook fires them in parallel and independently.
 //
 // Design contract (from Codex GPT-5.5 plan 2026-05-18 + dual review fixes):
@@ -106,7 +106,7 @@ const EDIT_OPTS = { parse_mode: 'HTML' as const, background: true }
 // Tools that should never appear in the rolling activity card. Reads, greps,
 // globs, and deferred-tool lookups are bookkeeping; the dashi-channel MCP
 // reply tools are the channel itself (mirroring them would recurse), and
-// gbrain-recall is background context fetching the warchief does not need to
+// gbrain-recall is background context fetching the owner does not need to
 // see. Bash/Edit/Write/WebFetch/WebSearch/Agent and gbrain mutations
 // (memory/swarm/tasks) keep flowing through.
 const NOISY_TOOL_NAMES: ReadonlySet<string> = new Set([

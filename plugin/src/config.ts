@@ -75,7 +75,7 @@ export const AppConfigSchema = z.object({
     interval_ms: z.number().int().positive().default(700),
     ttl_ms: z.number().int().positive().default(300_000),
     delete_on_complete: z.boolean().default(true),
-    // Warchief request 2026-05-27: the bare «Печатает...» bubble is visual
+    // Owner request 2026-05-27: the bare «Печатает...» bubble is visual
     // noise on top of the TmuxMirror status card. When true, StatusManager
     // skips the initial sendMessage while state is `typing` — the bubble is
     // created lazily on the first thinking/tool/activity transition. Native
@@ -165,7 +165,7 @@ export const AppConfigSchema = z.object({
   // ProgressReporter so behaviour stays predictable.
   //
   // collapse_completed_after: keep last N completed items in the rendered
-  // list, older ones collapse to «+M завершено ранее» — the warchief wants
+  // list, older ones collapse to «+M завершено ранее» — the owner wants
   // to see the active milestone, not a wall of done items.
   task_mirror: z.object({
     enabled: z.boolean().default(true),
@@ -174,7 +174,7 @@ export const AppConfigSchema = z.object({
     collapse_completed_after: z.number().int().nonnegative().default(5),
   }).default({}),
   // InboundWatcher (PR-A3, 2026-05-20) — auto-reply «Агент занят» when the
-  // warchief sends plain text while a Claude session is mid-tool. Debounced
+  // owner sends plain text while a Claude session is mid-tool. Debounced
   // per chat (debounce_ms = 10s by default) so a burst of messages doesn't
   // bury the conversation in auto-acks. Busy threshold is the ProgressReporter
   // lastActivityMs window — anything more recent than busy_threshold_ms
@@ -193,7 +193,7 @@ export const AppConfigSchema = z.object({
   // the message is deleted (re-sends on next poll).
   //
   // Default-OFF: pane content can include unexpected secrets, and the
-  // warchief should opt in explicitly. Enable via config.json or env.
+  // owner should opt in explicitly. Enable via config.json or env.
   // pane_target follows the `session:window.pane` syntax — empty string
   // means «the pane this plugin runs in» (see status/pane-target.ts).
   tmux_mirror: z.object({
@@ -203,7 +203,7 @@ export const AppConfigSchema = z.object({
     // when the channel unit runs its session on a dedicated socket (two
     // Type=forking channel units on one host race at boot on the default
     // socket) — capture-pane must address the same socket or it finds
-    // nothing (Arthas migration, 2026-06-05).
+    // nothing (a migration, 2026-06-05).
     socket_name: z.string().default(''),
     poll_interval_ms: z.number().int().min(500).default(5000),
     line_count: z.number().int().min(5).max(500).default(50),
@@ -234,14 +234,14 @@ export const AppConfigSchema = z.object({
     // Anchor mode for the rolling mirror. `latest_inbound_only` (default,
     // 2026-05-22) drops every pane segment up to and including the last
     // `← <channel>: …` preview Claude Code emitted — only what the agent
-    // is doing AFTER the warchief's most recent message remains. Falls
+    // is doing AFTER the owner's most recent message remains. Falls
     // back to `full_pane` automatically when no preview exists in the
     // current capture (fresh session). Set to `full_pane` to mirror the
     // whole pane (pre-2026-05-22 behaviour).
     mode: z.enum(['full_pane', 'latest_inbound_only']).default('latest_inbound_only'),
     // Max lines kept in the rendered mirror, post-filter. Default 14 —
     // empirically that fits one iPhone-screen worth of Telegram <pre>
-    // content (the warchief asked for ≤70% screen height on 2026-05-22).
+    // content (the owner asked for ≤70% screen height on 2026-05-22).
     // Truncation removes from the TOP (oldest), preserving the live
     // tail, and prepends a `… +N lines` marker that counts toward the
     // cap. Set to 0 to disable (uncapped, only the 4096-char body cap
@@ -271,7 +271,7 @@ export const AppConfigSchema = z.object({
   multichat: MultichatConfigSchema.default({}),
   // AskUserQuestion relay (Phase ?, 2026-05-27, PRX-1 TASK-6). Bridges
   // Claude Code's native AskUserQuestion tool requests into Telegram so
-  // the warchief can answer from his phone while a session runs headless.
+  // the owner can answer from his phone while a session runs headless.
   //
   // Default OFF: until a smoke run on staging proves the round-trip,
   // AskUserQuestion still flows through the native Claude Code UI and
@@ -281,7 +281,7 @@ export const AppConfigSchema = z.object({
   // `allowed_user_ids` left undefined means «inherit from permission_relay
   // at runtime» — TASK-1 / TASK-3 must resolve `?? permission_relay
   // .allowed_user_ids` at the moment they need a recipient set. We
-  // deliberately do NOT copy the default here: duplicating the warchief
+  // deliberately do NOT copy the default here: duplicating the owner
   // id would create two sources of truth that can drift. The fallback
   // is enforced in code (see resolveAskUserQuestionAllowedUserIds below)
   // so a single change to permission_relay.allowed_user_ids propagates
@@ -289,7 +289,7 @@ export const AppConfigSchema = z.object({
   //
   // `timeout_ms` caps how long the relay waits for a Telegram answer
   // before emitting a `request_timeout` event and letting Claude fall
-  // back to its native flow. 5 min matches typical warchief response
+  // back to its native flow. 5 min matches typical owner response
   // latency without leaving stale callbacks behind.
   //
   // `max_preview_chars` bounds the per-option preview rendered in the
@@ -302,14 +302,14 @@ export const AppConfigSchema = z.object({
     max_preview_chars: z.number().int().positive().default(1000),
   }).default({}),
   // Permission gate (2026-06-09) — the INTERACTIVE confirm relay for the
-  // warchief's bypassPermissions DM session. The PreToolUse hook
+  // owner's bypassPermissions DM session. The PreToolUse hook
   // (scripts/permission-gate-hook.ts) classifies every tool call; `confirm`
   // tier POSTs /hooks/permission/request, and this relay sends an Allow/Deny
   // keyboard to Telegram. Distinct from `permission_relay` (the headless MCP
   // `--permission-prompt-tool` path that never fires interactively).
   //
   // Default OFF: dormant until activation (flip bypassPermissions + register
-  // the hook + restart channel-thrall). While off, the HTTP route answers
+  // the hook + restart channel-<agent>). While off, the HTTP route answers
   // 503 and the hook's confirm tier fails closed to deny.
   //
   // `timeout_ms` caps how long the relay waits for a tap before fail-closing

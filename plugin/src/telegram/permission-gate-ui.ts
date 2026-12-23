@@ -1,5 +1,5 @@
 // Permission-gate Telegram UX — renders the Allow/Deny card for one pending
-// confirm and dispatches the warchief's tap back into the relay.
+// confirm and dispatches the owner's tap back into the relay.
 //
 // The look (approved by the owner): bold «Нужно твоё разрешение», one plain
 // sentence of what will happen, the exact command in a code block, how long

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude Code PreToolUse hook for multichat-thrall.
+# Claude Code PreToolUse hook for multichat.
 #
 # Reads the tool-call JSON from stdin, loads the chat's deny rules from
 # {WORKSPACE}/chats/policy.yaml (keyed by $CHAT_ID), and emits a
@@ -31,7 +31,7 @@ set -euo pipefail
 
 # Sentinel: this hook is multichat-specific. If MULTICHAT_STATE_DIR is unset
 # the hook is running outside a per-chat tmux session (e.g. accidentally
-# registered into the master Thrall workspace via a stray settings.json) and
+# registered into the master workspace via a stray settings.json) and
 # applying the strict gate would lock the master session out of every Bash /
 # Edit / Read call. Pass-through silently.
 if [[ -z "${MULTICHAT_STATE_DIR:-}" ]]; then

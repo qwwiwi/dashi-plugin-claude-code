@@ -1,6 +1,6 @@
 #!/bin/bash
 # Example alert command for scripts/check-startup-screen.sh. It tells the
-# fleet-monitoring agent (here: arthas) that another agent is stuck on a
+# fleet-monitoring agent (here: monitor) that another agent is stuck on a
 # Claude Code startup screen.
 #
 # Wire it up through the environment of the periodic check:
@@ -20,7 +20,7 @@ set -euo pipefail
 agent="${1:?agent name}"
 kind="${2:?screen kind}"
 seconds="${3:?seconds}"
-MONITOR_AGENT="${STARTUP_ALERT_MONITOR_AGENT:-arthas}"
+MONITOR_AGENT="${STARTUP_ALERT_MONITOR_AGENT:-monitor}"
 OUTBOX="${STARTUP_ALERT_OUTBOX:-$HOME/.local/state/dashi-startup-screen/alerts.log}"
 host="$(hostname 2>/dev/null || echo unknown-host)"
 title="Agent $agent is stuck on a startup screen ($kind)"

@@ -21,6 +21,7 @@ Add new forbidden tokens here when future PRs reintroduce internal context.
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -141,6 +142,23 @@ class ShippedCodeNoRealIdsTest(unittest.TestCase):
         for path in paths:
             text = path.read_text(encoding="utf-8", errors="ignore")
             leaks += [str(path.relative_to(REPO_ROOT)) for t in FORBIDDEN_IDENTIFIERS[:2] if t in text]
+        self.assertEqual(leaks, [])
+
+    # Runtime defaults and a canary session name: renaming them changes behaviour.
+    KEPT = (".claude-lab/thrall/.claude", "orgrimmar-canary")
+    NAMES = re.compile(r"warchief|orgrimmar|thrall|arthas|silvana|kaelthas|garrosh|/home/openclaw|\bпринц[ауе]?\b", re.IGNORECASE)
+
+    def test_no_private_names(self) -> None:
+        paths = [REPO_ROOT / name for name in self.FILES] + sorted((REPO_ROOT / "docs").glob("0*.md"))
+        for root in self.ROOTS:
+            paths += [p for p in (REPO_ROOT / root).rglob("*") if p.is_file() and "test" not in p.name and "__pycache__" not in p.parts]
+        leaks = []
+        for path in paths:
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").split("\n"), 1):
+                for kept in self.KEPT:
+                    line = line.replace(kept, "")
+                if self.NAMES.search(line):
+                    leaks.append(f"{path.relative_to(REPO_ROOT)}:{number}")
         self.assertEqual(leaks, [])
 
 

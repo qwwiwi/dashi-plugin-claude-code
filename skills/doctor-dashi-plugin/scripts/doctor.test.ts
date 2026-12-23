@@ -941,9 +941,9 @@ describe('multichat lint', () => {
     'version: 1',
     'allowlist:',
     '  chats:',
-    '    - "164795011"',
+    '    - "111222333"',
     'chats:',
-    '  "164795011":',
+    '  "111222333":',
     '    mode: private',
     '    tmux_mirror: true',
     '  "-1003784643974":',
@@ -953,7 +953,7 @@ describe('multichat lint', () => {
   test('extractChatPolicies reads mode and tmux_mirror per chat', () => {
     const p = extractChatPolicies(policy)
     expect(p).toHaveLength(2)
-    expect(p[0]).toEqual({ id: '164795011', mode: 'private', tmuxMirror: true, liveProgress: null })
+    expect(p[0]).toEqual({ id: '111222333', mode: 'private', tmuxMirror: true, liveProgress: null })
     expect(p[1]).toEqual({ id: '-1003784643974', mode: 'public', tmuxMirror: false, liveProgress: null })
   })
   test('DM mirror + public no-mirror → pass', () => {
@@ -966,12 +966,12 @@ describe('multichat lint', () => {
     expect(c.detail).toContain('-1003784643974')
   })
   test('chat dir without a policy entry → warn', () => {
-    const c = checkMultichatDirs(['164795011'], ['164795011', '-2000'])
+    const c = checkMultichatDirs(['111222333'], ['111222333', '-2000'])
     expect(c.status).toBe('warn')
     expect(c.detail).toContain('-2000')
   })
   test('all dirs covered → pass', () => {
-    expect(checkMultichatDirs(['164795011', '-2000'], ['164795011']).status).toBe('pass')
+    expect(checkMultichatDirs(['111222333', '-2000'], ['111222333']).status).toBe('pass')
   })
   test('spawn-chat-shell: TMUX_PANE forwarded → pass, absent → FAIL, missing file → skip', () => {
     expect(checkSpawnChatShell('env -i TMUX_PANE="${TMUX_PANE:-}" bash').status).toBe('pass')

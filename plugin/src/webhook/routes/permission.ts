@@ -166,7 +166,7 @@ export async function handlePermissionRequest(
       sentMessageId = pending?.telegramMessageId
       card = pending
     } catch (err) {
-      // If we can't deliver the keyboard the warchief can never tap → there is
+      // If we can't deliver the keyboard the owner can never tap → there is
       // no point waiting out the timeout. Fail closed immediately.
       log.warn('permission/request sendPrompt failed — fail-closed deny', {
         request_id: requestId,

@@ -286,9 +286,9 @@ no server running on /tmp/tmux-1000/default
 
 Журнал:
 ```
-May 20 00:30:32 thrall sh[1608429]: no server running on /tmp/tmux-1000/default
-May 20 00:30:55 thrall sh[1608832]: no server running on /tmp/tmux-1000/default
-May 20 00:31:19 thrall sh[1612639]: no server running on /tmp/tmux-1000/default
+May 20 00:30:32 host sh[1608429]: no server running on /tmp/tmux-1000/default
+May 20 00:30:55 host sh[1608832]: no server running on /tmp/tmux-1000/default
+May 20 00:31:19 host sh[1612639]: no server running on /tmp/tmux-1000/default
 ...
 ```
 
@@ -296,15 +296,15 @@ May 20 00:31:19 thrall sh[1612639]: no server running on /tmp/tmux-1000/default
 
 **Агент через `sudo` удалил каталог со своим Claude OAuth state** (типично: `~/.openclaw/` или `~/.claude/`).
 
-Реальный инцидент Orgrimmar/Thrall, 2026-05-20 00:24:44 UTC. Хронология из journalctl:
+Реальный инцидент, 2026-05-20. Хронология из journalctl:
 
 ```
-00:24:33  sudo du -sh /home/openclaw/.openclaw/
-00:24:33  sudo find /home/openclaw/.openclaw/ -not -user openclaw -type d
-00:24:44  sudo rm -rf /home/openclaw/.openclaw    ← АГЕНТ САМ
+00:24:33  sudo du -sh /home/<service-user>/.openclaw/
+00:24:33  sudo find /home/<service-user>/.openclaw/ -not -user <service-user> -type d
+00:24:44  sudo rm -rf /home/<service-user>/.openclaw    ← АГЕНТ САМ
 ```
 
-Контекст: агент выполнял `audit batrak before removal` (чистка legacy user). Нашёл в `~/.openclaw/` директории не-openclaw-owned (нормально — некоторые subdirs root-owned после init процессов). Решил, что это «orphan», снёс всю папку — вместе со своим OAuth.
+Контекст: агент выполнял проверку старого пользователя перед удалением. Нашёл в `~/.openclaw/` директории с другим владельцем (нормально — некоторые subdirs root-owned после init процессов). Решил, что это «orphan», снёс всю папку — вместе со своим OAuth.
 
 Что было в `.openclaw/`:
 - Claude CLI OAuth credentials (access + refresh tokens)
@@ -606,7 +606,7 @@ Issue: https://github.com/qwwiwi/dashi-plugin-claude-code/issues (создайт
 
 1. При установке плагина для **любого autonomous-агента** — сразу копируйте [`examples/settings.local.json.example`](../examples/settings.local.json.example) в `~/.claude-lab/<agent>/.claude/settings.local.json`
 2. Не давайте агенту `--allowedTools '*'` без явного `--disallowedTools 'AskUserQuestion,ExitPlanMode'`
-3. В CLAUDE.md агента включите правило: «Для autonomous-режима всегда формулируй вопросы как обычный текст принцу через Telegram. Не используй `AskUserQuestion` — этот tool заблокирован»
+3. В CLAUDE.md агента включите правило: «Для autonomous-режима всегда формулируй вопросы как обычный текст владельцу через Telegram. Не используй `AskUserQuestion` — этот tool заблокирован»
 
 ### Manual-unstuck (если уже залип)
 

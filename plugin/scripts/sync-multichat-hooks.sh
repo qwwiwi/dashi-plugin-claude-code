@@ -4,7 +4,7 @@
 #
 # Why this exists (2026-06-10): the multichat file-send feature was committed
 # to src/chats/hooks/ but the deployed copies under
-# ~/.claude-lab/thrall/.claude/chats/hooks/ were never synced, so a live chat
+# ~/.claude-lab/<agent>/.claude/chats/hooks/ were never synced, so a live chat
 # session neither learned the [[file: …]] marker (stale session-start.sh) nor
 # could the Stop hook extract it (stale stop-to-outbox.py). Hook sync is part
 # of EVERY multichat activation — run this script instead of copying by hand.
@@ -38,7 +38,7 @@
 #
 # Usage:
 #   scripts/sync-multichat-hooks.sh [--deploy-dir /abs/path]
-# Default deploy dir: ~/.claude-lab/thrall/.claude/chats/hooks
+# Default deploy dir: ~/.claude-lab/<agent>/.claude/chats/hooks
 
 set -euo pipefail
 
