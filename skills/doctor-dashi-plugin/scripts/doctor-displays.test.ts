@@ -6,14 +6,14 @@ import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 
 import { applyPatch } from '../../../plugin/scripts/patch-claude-settings.ts'
-import { checkDisplays, checkProgressSurfaces, extractChatPolicies, renderReport, worstStatus, type Check, type DisplayInput } from './doctor.ts'
+import { checkDisplays, checkMultichatMirror, checkProgressSurfaces, extractChatPolicies, renderReport, worstStatus, type Check, type DisplayInput } from './doctor.ts'
 
 const FIX = "bun '/x/doctor.ts' --state-dir '/s' --fix"
 const settings = applyPatch({}, { settingsPath: '/s', chatId: '42', webhookUrl: 'http://127.0.0.1:8089/hooks/agent', helperPath: '/post-hook.ts', liveProgress: true })
 const ON = { tmux_mirror: { enabled: true }, live_progress: { enabled: true, with_mirror: true } }
 function input(over: Partial<DisplayInput> = {}, config: Record<string, unknown> = {}): DisplayInput {
   const file = { allowed_user_ids: [42], allowed_chat_ids: [42], webhook: { enabled: true, port: 8089 }, ...ON, ...config }
-  return { config: file, settings, webhookToken: true, liveKillSwitch: false, liveSwitchedOff: false, policy: null, pane: { state: 'ok', target: 'automatic' }, fixCommand: FIX, ...over }
+  return { config: file, settings, webhookToken: true, liveKillSwitch: false, liveSwitchedOff: false, facts: { recipient: { chat: '42' }, policy: null }, configPath: '/s/config.json', pane: { state: 'ok', target: 'automatic' }, fixCommand: FIX, ...over }
 }
 const by = (checks: Check[], id: string) => checks.find((c) => c.id === id)
 
@@ -63,25 +63,45 @@ describe('checkDisplays', () => {
     expect(by(checkDisplays(input({ pane: { state: 'not-started', target: 'automatic' } })), 'mirror-pane')?.status).toBe('info')
     expect(by(checkDisplays(input({ pane: null })), 'mirror-pane')?.status).toBe('skip')
   })
-  test('policy.yaml that silently blocks the owner chat is reported per display', () => {
-    const chats = extractChatPolicies('chats:\n  "42":\n    mode: private\n    tmux_mirror: true\n    live_progress: false\n')
-    const checks = checkDisplays(input({ policy: { path: '/w/policy.yaml', chats } }))
+  const policy = (over: Partial<NonNullable<NonNullable<DisplayInput['facts']>['policy']>>): Partial<DisplayInput> =>
+    ({ facts: { recipient: { chat: '42' }, policy: { path: '/w/policy.yaml', error: false, listed: true, mirror: true, live: true, ...over } } })
+  test('policy.yaml that silently blocks the owner chat: the exact line, per display', () => {
+    const checks = checkDisplays(input(policy({ live: false })))
     expect(by(checks, 'mirror-terminal')?.status).toBe('pass')
-    expect(by(checks, 'live-progress')).toMatchObject({ status: 'fail', fix: 'set live_progress: true for chat 42 in /w/policy.yaml, then restart the channel' })
-    const absent = checkDisplays(input({ policy: { path: '/w/policy.yaml', chats: [] } }))
-    expect(by(absent, 'mirror-terminal')?.status).toBe('fail')
-    expect(by(checkDisplays(input({ policy: { path: '/w/policy.yaml', chats: null } })), 'mirror-terminal')?.status).toBe('warn')
+    expect(by(checks, 'live-progress')).toMatchObject({ status: 'fail', fix: 'in /w/policy.yaml, under chats: → "42":, add the line `live_progress: true` (or change it there), then restart the channel' })
+    const absent = by(checkDisplays(input(policy({ listed: false, mirror: false, live: false }))), 'mirror-terminal')
+    expect(absent?.status).toBe('fail'); expect(absent?.detail).toContain('chat 42 is not listed')
   })
-  test('never a group: a mirror whose first chat is a group fails without with_mirror', () => {
-    const cfg = { allowed_chat_ids: [-100500, 42], live_progress: { enabled: false } }
-    expect(by(checkDisplays(input({}, cfg)), 'mirror-terminal')?.status).toBe('fail')
-    // with_mirror picks the private chat out of the same list.
-    expect(by(checkDisplays(input({}, { allowed_chat_ids: [-100500, 42] })), 'mirror-terminal')?.status).toBe('pass')
-    expect(by(checkDisplays(input({}, { allowed_chat_ids: [-100500] })), 'mirror-terminal')?.status).toBe('fail')
+  test('policy.yaml the runtime cannot load is never a pass', () => {
+    const checks = checkDisplays(input(policy({ error: true })))
+    for (const id of ['mirror-terminal', 'live-progress']) { expect(by(checks, id)?.status).toBe('warn'); expect(by(checks, id)?.detail).toContain('/w/policy.yaml') }
   })
-  test('the displays would go to another allowed person: warned', () => {
-    const c = by(checkDisplays(input({}, { allowed_user_ids: [42, 7], allowed_chat_ids: [7, 42] })), 'mirror-terminal')
-    expect(c?.status).toBe('warn'); expect(c?.fix).toContain('owner_chat_ids')
+  test('several people and no owner_chat_ids: warned with the exact line to add', () => {
+    const checks = checkDisplays(input({ facts: { recipient: { chat: null, reason: 'ambiguous-owner' }, policy: null } }))
+    for (const id of ['mirror-terminal', 'live-progress']) {
+      expect(by(checks, id)?.status).toBe('warn')
+      expect(by(checks, id)?.fix).toContain('"owner_chat_ids": [<your Telegram user ID>]'); expect(by(checks, id)?.fix).toContain('/s/config.json')
+    }
+    const off = checkDisplays(input({ facts: { recipient: { chat: null, reason: 'ambiguous-owner' }, policy: null } }, { tmux_mirror: undefined, live_progress: undefined }))
+    // --fix refuses to guess the owner here, so it must not be the advice.
+    for (const id of ['mirror-terminal', 'live-progress']) expect(by(off, id)?.fix).toContain('"owner_chat_ids"')
+  })
+  test('the owner without an allowed private chat gets nothing: FAIL', () => {
+    const checks = checkDisplays(input({ facts: { recipient: { chat: null, reason: 'owner-chat-not-allowed' }, policy: null } }))
+    for (const id of ['mirror-terminal', 'live-progress']) { expect(by(checks, id)?.status).toBe('fail'); expect(by(checks, id)?.fix).toContain('allowed_chat_ids') }
+  })
+  test('without the answer of the runtime nothing is called fine', () => {
+    const checks = checkDisplays(input({ facts: null }))
+    for (const id of ['mirror-terminal', 'live-progress']) expect(by(checks, id)?.status).toBe('warn')
+  })
+  test('several panes and no explicit one: said plainly', () => {
+    const c = by(checkDisplays(input({ pane: { state: 'several', target: 'channel-student' } })), 'mirror-pane')
+    expect(c?.status).toBe('warn'); expect(c?.detail).toContain('several panes'); expect(c?.fix).toContain('tmux_mirror.pane_target')
+  })
+  test('a public chat written as an inline map cannot hide its mirror', () => {
+    expect(checkMultichatMirror(extractChatPolicies('chats: {"-100200": {mode: public, tmux_mirror: true}}')).status).toBe('fail')
+    expect(checkMultichatMirror(extractChatPolicies('chats:\n  "-100200": {mode: public, tmux_mirror: true}\n')).status).toBe('fail')
+    expect(checkMultichatMirror(extractChatPolicies('chats: {"-100200": {')).status).toBe('warn')
   })
   test('live on without with_mirror keeps the mirror stopped', () => {
     expect(by(checkDisplays(input({}, { live_progress: { enabled: true } })), 'mirror-terminal')).toMatchObject({ status: 'warn', fix: FIX })
@@ -203,7 +223,66 @@ describe('doctor --state-dir / --not-started / --fix', () => {
     expect(by(f.report(['--state-dir', f.state]), 'mirror-pane')?.status).toBe('fail')
   })
   test('with the automatic pane a running session is enough', () => {
-    const f = installed(ON, 'if [[ "$*" == *capture-pane* ]]; then echo "Listening for channel messages from: server:dashi-channel"; fi\nexit 0')
+    const f = installed(ON, 'if [[ "$*" == *list-panes*pane_id* ]]; then echo %7; exit 0; fi\nif [[ "$*" == *capture-pane* ]]; then echo "Listening for channel messages from: server:dashi-channel"; fi\nexit 0')
     expect(by(f.report(['--state-dir', f.state]), 'mirror-pane')?.status).toBe('pass')
+  })
+  test('a session with two panes is not called fine', () => {
+    const f = installed(ON, 'if [[ "$*" == *list-panes*pane_id* ]]; then printf "%%7\\n%%8\\n"; exit 0; fi\nif [[ "$*" == *capture-pane* ]]; then echo "Listening for channel messages from: server:dashi-channel"; fi\nexit 0')
+    expect(by(f.report(['--state-dir', f.state]), 'mirror-pane')?.status).toBe('warn')
+  })
+
+  // ── the answer comes from the runtime itself, not from a second reading ──
+  const policyText = (chat: string): string => `version: 1\nallowlist: {chats: ["42"], users: ["42"]}\nmention_allowlist: []\nchats:\n  "42": ${chat}\n`
+  const CHAT = 'mode: private, streaming: progress, edit_message_progress: false, delivery: streamed, persona_file: p.md, handoff_file: h.md, system_reminder: ""'
+  function withPolicy(text: string, config: Record<string, unknown> = {}) {
+    const f = installed({ ...ON, multichat: { enabled: true }, ...config })
+    const path = join(f.root, 'ws/chats/policy.yaml'); mkdirSync(join(f.root, 'ws/chats'), { recursive: true }); writeFileSync(path, text)
+    writeFileSync(f.envPath, `${readFileSync(f.envPath, 'utf8')}CLAUDE_WORKSPACE_DIR='${join(f.root, 'ws')}'\n`)
+    return { ...f, path }
+  }
+  test('an inline map in policy.yaml is read like the runtime reads it', () => {
+    const f = withPolicy(policyText(`{${CHAT}, tmux_mirror: true, live_progress: true}`))
+    const checks = f.report(['--state-dir', f.state, '--not-started'])
+    expect(by(checks, 'mirror-terminal')?.status).toBe('pass'); expect(by(checks, 'live-progress')?.status).toBe('pass')
+  })
+  test('a policy from 1.5.1 without live_progress: FAIL with the line; --fix leaves the access file alone', () => {
+    const f = withPolicy(policyText(`{${CHAT}, tmux_mirror: true}`)); const before = readFileSync(f.path, 'utf8')
+    const c = by(f.report(['--state-dir', f.state, '--not-started', '--fix']), 'live-progress')
+    expect(c?.status).toBe('fail'); expect(c?.fix).toContain('`live_progress: true`'); expect(c?.fix).toContain(f.path)
+    expect(readFileSync(f.path, 'utf8')).toBe(before)
+  })
+  test('a policy with a typo is refused by the runtime, so the doctor does not pass it', () => {
+    const f = withPolicy(policyText(`{${CHAT}, tmux_miror: true, tmux_mirror: true, live_progress: true}`))
+    expect(by(f.report(['--state-dir', f.state, '--not-started']), 'mirror-terminal')?.status).toBe('warn')
+  })
+  test('two allowed people and no owner_chat_ids: a warning, and --fix switches nothing on', () => {
+    const f = installed({ allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] })
+    const checks = f.report(['--state-dir', f.state, '--not-started', '--fix'])
+    expect(by(checks, 'mirror-terminal')?.status).toBe('warn'); expect(by(checks, 'mirror-terminal')?.fix).toContain('"owner_chat_ids"')
+    const after = JSON.parse(readFileSync(f.configPath, 'utf8')) as Record<string, unknown>
+    expect(after.tmux_mirror).toBeUndefined(); expect(after.live_progress).toBeUndefined()
+  })
+  test('a password the runtime takes from the .env beside the config counts', () => {
+    const f = installed(ON)
+    writeFileSync(join(f.state, '.env'), 'TELEGRAM_WEBHOOK_TOKEN=beside_probe_TEST_secret\n', { mode: 0o600 })
+    expect(by(f.report(['--state-dir', f.state, '--not-started']), 'live-progress-webhook')?.status).toBe('pass')
+  })
+  test('without install.json the runtime rule still answers', () => {
+    const f = installed({ ...ON, allowed_user_ids: [7, 42], allowed_chat_ids: [7, 42] })
+    rmSync(join(f.state, 'install.json'))
+    const c = by(f.report(['--plugin-dir', pluginDir, '--env', f.envPath, '--env-loader', 'shell', '--no-autodetect']), 'mirror-terminal')
+    expect(c?.status).toBe('warn'); expect(c?.fix).toContain('"owner_chat_ids"')
+  })
+  test('--fix that could not write is a FAIL and a non-zero exit', () => {
+    const f = installed({}); writeFileSync(f.configPath, '{broken')
+    const r = f.run(['--state-dir', f.state, '--not-started', '--fix', '--json'])
+    expect(r.code).toBe(1); expect(by((JSON.parse(r.out) as { checks: Check[] }).checks, 'fix')?.status).toBe('fail')
+  })
+  test('--fix with several agents and no choice is refused before anything is written', () => {
+    const f = installed({}); const other = join(f.root, '.claude/channels/second'); mkdirSync(other)
+    const meta = JSON.parse(readFileSync(join(f.state, 'install.json'), 'utf8')) as Record<string, unknown>
+    writeFileSync(join(other, 'install.json'), JSON.stringify({ ...meta, agent: 'second', session: 'channel-second', stateDir: other }))
+    const before = readFileSync(f.configPath, 'utf8'); const r = f.run(['--plugin-dir', pluginDir, '--fix'])
+    expect(r.code).toBe(2); expect(r.err).toContain('several agents'); expect(readFileSync(f.configPath, 'utf8')).toBe(before)
   })
 })

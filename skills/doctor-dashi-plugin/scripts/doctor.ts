@@ -368,6 +368,9 @@ export interface RuntimeConfigProbe {
   ok: boolean
   reason?: 'missing' | 'invalid' | 'unreadable' | 'token'
   configPath: string | null
+  /** null = a probe older than the doctor. */
+  displays: DisplayFacts | null
+  webhookToken: boolean | null
 }
 
 /** The probe exists but gave no verdict (workspace gone, other account, missing deps): update.sh refuses in this state. */
@@ -379,16 +382,44 @@ export interface RuntimeConfigUnverified {
 function runConfigProbe(pluginDir: string, stateDir: string): RuntimeConfigProbe | RuntimeConfigUnverified | null {
   const probe = join(pluginDir, 'scripts', 'config-probe.ts')
   if (!existsSync(probe)) return null
-  const child = spawnSync(process.execPath, [probe, '--state-dir', stateDir, '--json'], { encoding: 'utf8', timeout: 90_000, stdio: ['ignore', 'pipe', 'ignore'] })
+  const child = spawnSync(process.execPath, [probe, '--state-dir', stateDir, '--json', '--displays'], { encoding: 'utf8', timeout: 90_000, stdio: ['ignore', 'pipe', 'ignore'] })
   const parsed = parseJsonSafe(typeof child.stdout === 'string' ? child.stdout.trim().split('\n').pop() ?? null : null)
   if (!objectRecord(parsed) || typeof parsed.ok !== 'boolean') return { unverified: 'the check produced no result (plugin dependencies missing? run bun install in the plugin directory)' }
   const configPath = typeof parsed.configPath === 'string' ? parsed.configPath : null
-  if (parsed.ok) return { ok: true, configPath }
+  if (parsed.ok) return { ok: true, configPath, displays: displayFacts(parsed.displays), webhookToken: typeof parsed.webhookToken === 'boolean' ? parsed.webhookToken : null }
   const reason = parsed.reason
   if (reason !== 'missing' && reason !== 'invalid' && reason !== 'unreadable' && reason !== 'token') {
     return { unverified: typeof parsed.detail === 'string' && parsed.detail ? parsed.detail : 'the check could not run' }
   }
-  return { ok: false, reason, configPath }
+  return { ok: false, reason, configPath, displays: null, webhookToken: null }
+}
+
+/** The runtime's own answer (config-probe.ts): who gets the displays, what policy.yaml says about that chat. */
+export interface DisplayFacts {
+  recipient: { chat: string } | { chat: null, reason: 'ambiguous-owner' | 'owner-chat-not-allowed' }
+  /** null = multichat is off; error = the runtime cannot load the file. */
+  policy: { path: string, error: boolean, listed: boolean, mirror: boolean, live: boolean } | null
+}
+
+function displayFacts(value: unknown): DisplayFacts | null {
+  if (!objectRecord(value) || !objectRecord(value.recipient)) return null
+  const { chat, reason } = value.recipient
+  if (typeof chat !== 'string' && reason !== 'ambiguous-owner' && reason !== 'owner-chat-not-allowed') return null
+  const p = value.policy
+  if (p !== null && (!objectRecord(p) || typeof p.path !== 'string')) return null
+  return {
+    recipient: typeof chat === 'string' ? { chat } : { chat: null, reason: reason === 'ambiguous-owner' ? reason : 'owner-chat-not-allowed' },
+    policy: p === null ? null : { path: String(p.path), error: p.error === true, listed: p.listed === true, mirror: p.mirror === true, live: p.live === true },
+  }
+}
+
+/** The same answer for a setup without install.json: the resolved config goes to the runtime's code. */
+function displayFactsOf(pluginDir: string, config: Record<string, unknown>, workspaceEnv: string | null, launchDir: string): DisplayFacts | null {
+  const probe = join(pluginDir, 'scripts', 'config-probe.ts')
+  if (!existsSync(probe)) return null
+  const env = { HOME: process.env.HOME ?? '', PATH: process.env.PATH ?? '', ...(workspaceEnv ? { CLAUDE_WORKSPACE_DIR: workspaceEnv } : {}) }
+  const child = spawnSync(process.execPath, [probe, '--displays-of', launchDir], { encoding: 'utf8', timeout: 90_000, input: JSON.stringify(config), env, stdio: ['pipe', 'pipe', 'ignore'] })
+  return child.status === 0 ? displayFacts(parseJsonSafe(child.stdout)) : null
 }
 
 /** Diagnostic subset of loadConfig: env > file > runtime defaults; never imports the server. */
@@ -660,10 +691,11 @@ export interface DisplayInput {
   liveKillSwitch: boolean
   /** The owner sent /live off (state file). */
   liveSwitchedOff: boolean
-  /** Multichat policy; null = multichat is off, chats null = file unreadable. */
-  policy: { path: string, chats: ChatPolicy[] | null } | null
+  /** The runtime's own recipient and policy verdict; null = it could not be asked. */
+  facts: DisplayFacts | null
+  configPath: string
   /** The pane the mirror reads; null = could not be inspected. */
-  pane: { state: 'ok' | 'missing' | 'not-started', target: string } | null
+  pane: { state: 'ok' | 'missing' | 'not-started' | 'several', target: string } | null
   /** One command that repairs absent keys, hooks and the token; null = installation unknown. */
   fixCommand: string | null
 }
@@ -671,52 +703,55 @@ export interface DisplayInput {
 /**
  * Terminal mirror and live progress message: on in the config, fed by the
  * hooks, able to read the pane, sent to the owner's private chat and not
- * blocked by the multichat policy. Destination rules mirror the runtime
- * (selectMirrorChat, LiveProgress.eligibleChat). An explicit off is INFO.
+ * blocked by the multichat policy. Who the owner is and what the policy allows
+ * comes from the runtime's own code (facts). An explicit off is INFO.
  */
 export function checkDisplays(input: DisplayInput): Check[] {
   const MIRROR = 'Terminal mirror'
   const LIVE = 'Live progress message'
-  const { config, policy } = input
+  const { config, facts } = input
   if (config === null) {
     const detail = 'the config could not be read, so this was not checked; see config-source'
     return [{ id: 'mirror-terminal', title: MIRROR, status: 'skip', detail }, { id: 'live-progress', title: LIVE, status: 'skip', detail }]
   }
   const RESTART = 'then restart the channel'
   const block = (key: string): Record<string, unknown> => { const v = config[key]; return objectRecord(v) ? v : {} }
-  const ids = (key: string): string[] => { const v = config[key]; return Array.isArray(v) ? v.map(String) : [] }
-  const isPrivate = (id: string | undefined): id is string => id !== undefined && /^[1-9]\d*$/.test(id)
   const mirror = block('tmux_mirror')
   const live = block('live_progress')
   const liveOn = live.enabled === true && !input.liveKillSwitch
-  const owners = ids('owner_chat_ids').length > 0 ? ids('owner_chat_ids') : ids('allowed_user_ids')
-  const chats = ids('allowed_chat_ids')
-  const liveChat = chats.find((id) => isPrivate(id) && owners.includes(id))
-  const mirrorChat = live.with_mirror === true ? liveChat ?? chats.find(isPrivate) : chats[0]
+  const chat = facts?.recipient.chat ?? null
   const autoFix = (manual: string): string => input.fixCommand ?? manual
-  const blocked = (id: string, title: string, chat: string, flag: 'tmux_mirror' | 'live_progress'): Check | null => {
-    if (policy === null) return null
-    if (policy.chats === null) return { id, title, status: 'warn', detail: `multichat is on, but ${policy.path} cannot be read, so it is unknown whether chat ${chat} is allowed`, fix: `make ${policy.path} readable, or set multichat.enabled to false` }
-    const entry = policy.chats.find((p) => p.id === chat)
-    if ((flag === 'tmux_mirror' ? entry?.tmuxMirror : entry?.liveProgress) === true) return null
-    return { id, title, status: 'fail', detail: `on in config.json, but silently blocked: ${entry ? `chat ${chat} has no ${flag}: true` : `chat ${chat} is not listed`} in ${policy.path}`, fix: `set ${flag}: true for chat ${chat} in ${policy.path}, ${RESTART}` }
+  /** Without a verified owner nothing is sent, whatever the switches say. */
+  const noRecipient = (id: string, title: string): Check | null => {
+    if (facts === null) return { id, title, status: 'warn', detail: 'the plugin could not say who receives it, so the destination was not checked; see config-source and owner-id-configured', fix: 'run ./update.sh (or bun install in the plugin directory), then repeat' }
+    if (facts.recipient.chat !== null) return null
+    if (facts.recipient.reason === 'ambiguous-owner') return { id, title, status: 'warn', detail: 'nothing is sent: several people may use this bot and the config does not say whose terminal it is', fix: `add the line "owner_chat_ids": [<your Telegram user ID>] to ${input.configPath}, ${RESTART}` }
+    return { id, title, status: 'fail', detail: 'nothing is sent: the private chat of the owner is not in allowed_chat_ids; a group or another person never gets it', fix: `add your own numeric Telegram ID to "allowed_chat_ids" in ${input.configPath} (or to TELEGRAM_ALLOWED_CHAT_IDS in channel.env when it is set there), ${RESTART}` }
   }
-  const notTheOwner = (id: string, title: string, chat: string): Check | null => owners[0] === undefined || chat === owners[0] ? null
-    : { id, title, status: 'warn', detail: `it goes to private chat ${chat}, which is not the first owner (${owners[0]})`, fix: `set owner_chat_ids to [${owners[0]}] in config.json and keep ${owners[0]} in allowed_chat_ids, ${RESTART}` }
+  const blocked = (id: string, title: string, flag: 'tmux_mirror' | 'live_progress'): Check | null => {
+    const policy = facts?.policy ?? null
+    if (policy === null) return null
+    if (policy.error) return { id, title, status: 'warn', detail: `multichat is on, but the plugin cannot load ${policy.path} (missing, unreadable or with a mistake), so it works without multichat`, fix: `correct ${policy.path} (the plugin log names the mistake), or set multichat.enabled to false; ${RESTART}` }
+    if (flag === 'tmux_mirror' ? policy.mirror : policy.live) return null
+    return { id, title, status: 'fail', detail: `on in config.json, but silently blocked: ${policy.listed ? `chat ${chat} has no ${flag}: true` : `chat ${chat} is not listed`} in ${policy.path}`,
+      fix: policy.listed ? `in ${policy.path}, under chats: → "${chat}":, add the line \`${flag}: true\` (or change it there), ${RESTART}` : `add chat ${chat} with \`${flag}: true\` under chats: in ${policy.path} (example: docs/GUIDE.md), ${RESTART}` }
+  }
 
   const out: Check[] = []
   const M = { id: 'mirror-terminal', title: MIRROR }
   if (mirror.enabled === false) out.push({ ...M, status: 'info', detail: 'switched off in config.json (tmux_mirror.enabled is false); kept as you set it' })
-  else if (mirror.enabled !== true) out.push({ ...M, status: 'warn', detail: 'off: tmux_mirror.enabled is not set in config.json', fix: autoFix(`set tmux_mirror.enabled to true in config.json, ${RESTART}`) })
+  else if (mirror.enabled !== true) out.push(chat === null && noRecipient(M.id, MIRROR) || { ...M, status: 'warn', detail: 'off: tmux_mirror.enabled is not set in config.json', fix: autoFix(`set tmux_mirror.enabled to true in config.json, ${RESTART}`) })
   else {
-    if (!isPrivate(mirrorChat)) out.push({ ...M, status: 'fail', detail: 'on, but its destination is not a private chat; the terminal is never shown in a group', fix: `put your own numeric Telegram ID first in allowed_chat_ids in config.json, ${RESTART}` })
+    const unsent = noRecipient(M.id, MIRROR)
+    if (unsent !== null) out.push(unsent)
     else if (liveOn && live.with_mirror === false) out.push({ ...M, status: 'info', detail: 'waits while the live progress message is on (live_progress.with_mirror is false); kept as you set it' })
     else if (liveOn && live.with_mirror !== true) out.push({ ...M, status: 'warn', detail: 'on, but stopped by the live progress message: live_progress.with_mirror is not set in config.json', fix: autoFix(`set live_progress.with_mirror to true in config.json, ${RESTART}`) })
-    else out.push(blocked(M.id, MIRROR, mirrorChat, 'tmux_mirror') ?? notTheOwner(M.id, MIRROR, mirrorChat)
-      ?? { ...M, status: 'pass', detail: `on, goes to private chat ${mirrorChat}. In Telegram: /mirror status, /mirror off, /mirror on` })
+    else out.push(blocked(M.id, MIRROR, 'tmux_mirror')
+      ?? { ...M, status: 'pass', detail: `on, goes to the owner's private chat ${chat}. In Telegram: /mirror status, /mirror off, /mirror on` })
     const P = { id: 'mirror-pane', title: 'Terminal the mirror reads' }
     if (input.pane === null) out.push({ ...P, status: 'skip', detail: 'not checked: the tmux session is unknown or tmux is not available to the doctor' })
     else if (input.pane.state === 'missing') out.push({ ...P, status: 'fail', detail: `tmux has no pane "${input.pane.target}", so the mirror stays empty`, fix: `remove tmux_mirror.pane_target and tmux_mirror.socket_name from config.json (and JARVIS_PANE_TARGET from channel.env): the pane is then found automatically; ${RESTART}` })
+    else if (input.pane.state === 'several') out.push({ ...P, status: 'warn', detail: `the session ${input.pane.target} has several panes: the mirror reads only the pane the plugin itself runs in, and when it cannot tell which one that is, nothing is sent`, fix: `keep one pane in this session, or name the right one in tmux_mirror.pane_target in config.json (find it with: tmux list-panes -s -t ${input.pane.target} -F '#{pane_id} #{pane_current_command}'), ${RESTART}` })
     else if (input.pane.state === 'not-started') out.push({ ...P, status: 'info', detail: 'the session is not running; the pane is found when it starts' })
     else out.push({ ...P, status: 'pass', detail: `found (${input.pane.target})` })
   }
@@ -724,11 +759,11 @@ export function checkDisplays(input: DisplayInput): Check[] {
   const L = { id: 'live-progress', title: LIVE }
   if (input.liveKillSwitch) return [...out, { ...L, status: 'info', detail: 'switched off by TELEGRAM_LIVE_PROGRESS in channel.env; kept as you set it' }]
   if (live.enabled === false) return [...out, { ...L, status: 'info', detail: 'switched off in config.json (live_progress.enabled is false); kept as you set it' }]
-  if (live.enabled !== true) return [...out, { ...L, status: 'warn', detail: 'off: live_progress.enabled is not set in config.json', fix: autoFix(`set live_progress.enabled and live_progress.with_mirror to true in config.json, run plugin/scripts/install-hooks.sh again, ${RESTART}`) }]
+  if (live.enabled !== true) return [...out, chat === null && noRecipient(L.id, LIVE) || { ...L, status: 'warn', detail: 'off: live_progress.enabled is not set in config.json', fix: autoFix(`set live_progress.enabled and live_progress.with_mirror to true in config.json, run plugin/scripts/install-hooks.sh again, ${RESTART}`) }]
   if (input.liveSwitchedOff) return [...out, { ...L, status: 'info', detail: 'switched off in Telegram with /live off; send /live on to bring it back' }]
-  if (liveChat === undefined) return [...out, { ...L, status: 'fail', detail: 'on, but the owner has no private chat in allowed_chat_ids, so it is never shown', fix: `add your own numeric Telegram ID to allowed_chat_ids in config.json, ${RESTART}` }]
-  out.push(blocked(L.id, LIVE, liveChat, 'live_progress') ?? notTheOwner(L.id, LIVE, liveChat)
-    ?? { ...L, status: 'pass', detail: `on, goes to private chat ${liveChat}. In Telegram: /live off, /live on` })
+  const unsent = noRecipient(L.id, LIVE)
+  if (unsent !== null && facts !== null) return [...out, unsent]
+  out.push(unsent ?? blocked(L.id, LIVE, 'live_progress') ?? { ...L, status: 'pass', detail: `on, goes to the owner's private chat ${chat}. In Telegram: /live off, /live on` })
 
   const hooks = (input.settings as SettingsShape | null)?.hooks ?? {}
   const webhook = block('webhook')
@@ -738,16 +773,16 @@ export function checkDisplays(input: DisplayInput): Check[] {
   })
   const missing = commands.filter((c) => c.commands.length === 0).map((c) => c.event)
   const all = commands.flatMap((c) => c.commands)
-  const wrongChat = all.map((c) => extractEnvAssignment(c, 'TELEGRAM_HOOK_CHAT_ID')).find((id) => id !== null && id !== liveChat)
+  const wrongChat = all.map((c) => extractEnvAssignment(c, 'TELEGRAM_HOOK_CHAT_ID')).find((id) => id !== null && chat !== null && id !== chat)
   // 0 / absent = the plugin's default port.
   const port = String(typeof webhook.port === 'number' && webhook.port > 0 ? webhook.port : 8089)
   const wrongPort = all.map((c) => /:(\d+)\//.exec(extractEnvAssignment(c, 'TELEGRAM_WEBHOOK_URL') ?? '')?.[1]).find((p) => p !== undefined && p !== port)
   const problem = missing.length > 0 ? `not registered for ${missing.join(', ')}, so the message stays empty`
-    : wrongChat !== undefined ? `they report to chat ${wrongChat}, but the message is in chat ${liveChat}`
+    : wrongChat !== undefined ? `they report to chat ${wrongChat}, but the message is in chat ${chat}`
       : wrongPort !== undefined ? `they report to port ${wrongPort}, but the plugin listens on ${port}` : null
   const H = { id: 'live-progress-hooks', title: 'Live progress hooks' }
   out.push(problem === null ? { ...H, status: 'pass', detail: `registered: ${LIVE_PROGRESS_EVENTS.join(', ')}` }
-    : { ...H, status: 'fail', detail: problem, fix: autoFix(`run plugin/scripts/install-hooks.sh --live-progress for this session settings with --chat-id ${liveChat}, ${RESTART}`) })
+    : { ...H, status: 'fail', detail: problem, fix: autoFix(`run plugin/scripts/install-hooks.sh --live-progress for this session settings with --chat-id ${chat ?? '<your Telegram user ID>'}, ${RESTART}`) })
 
   const W = { id: 'live-progress-webhook', title: 'Local address that receives the steps' }
   if (webhook.enabled !== true) out.push({ ...W, status: 'fail', detail: 'webhook.enabled is not true in config.json, so nobody receives the steps', fix: `set webhook.enabled to true in config.json, ${RESTART}` })
@@ -1462,81 +1497,18 @@ export interface ChatPolicy {
 }
 
 /**
- * Extract per-chat `mode:`, `tmux_mirror:` and `live_progress:` from the chats: block.
- * Hardened against two bleed bugs (review M2):
- *   - block scalars (`system_reminder: |`) — their content lines could parse
- *     as `mode:`/`tmux_mirror:` and rewrite the chat's policy;
- *   - non-numeric sibling keys (`default:` templates) — their properties were
- *     attributed to the PREVIOUS numeric chat.
- * Properties are accepted only at the exact indent of the chat's first
- * property, and only while no block scalar is open.
+ * Per-chat `mode`, `tmux_mirror` and `live_progress` from the top-level chats
+ * map; null = not valid YAML. A real parser: a block or an inline map, block
+ * scalars and non-numeric template keys cannot be misread.
  */
-export function extractChatPolicies(policyText: string): ChatPolicy[] {
-  const lines = policyText.split('\n')
-  const out: ChatPolicy[] = []
-  let inChats = false
-  let chatsIndent = 0
-  let current: ChatPolicy | null = null
-  let currentIndent = 0
-  /** Indent of the current chat's first property; -1 = not seen yet. */
-  let propIndent = -1
-  /** When >= 0, we are inside a block scalar opened at this key indent. */
-  let scalarIndent = -1
-  for (const line of lines) {
-    if (/^\s*#/.test(line) || line.trim() === '') continue
-    const indent = (line.match(/^(\s*)/)?.[1] ?? '').length
-    // Inside a block scalar: skip every deeper-indented content line.
-    if (scalarIndent >= 0) {
-      if (indent > scalarIndent) continue
-      scalarIndent = -1
-    }
-    // Leaving the current block? The very same line may OPEN the real
-    // top-level chats: block (allowlist.chats: came first in the file), so
-    // fall through to the open-check instead of consuming the line.
-    if (inChats && indent <= chatsIndent) {
-      inChats = false
-      if (current) out.push(current)
-      current = null
-    }
-    if (!inChats) {
-      const chats = line.match(/^(\s*)chats:\s*$/)
-      if (chats) {
-        inChats = true
-        chatsIndent = (chats[1] ?? '').length
-      }
-      continue
-    }
-    const chatKey = line.match(/^(\s*)["']?(-?\d+)["']?:\s*$/)
-    if (chatKey && (current === null || (chatKey[1] ?? '').length <= currentIndent)) {
-      if (current) out.push(current)
-      current = { id: chatKey[2] ?? '', mode: null, tmuxMirror: null, liveProgress: null }
-      currentIndent = (chatKey[1] ?? '').length
-      propIndent = -1
-      continue
-    }
-    // A non-numeric sibling key at chat level (e.g. a `default:` template)
-    // closes the current chat — its properties are NOT the chat's.
-    if (current && indent <= currentIndent && /^\s*\S+:\s*/.test(line)) {
-      out.push(current)
-      current = null
-      continue
-    }
-    if (current) {
-      if (propIndent === -1) propIndent = indent
-      if (indent === propIndent) {
-        const mode = line.match(/^\s*mode:\s*["']?(\w+)["']?\s*(#.*)?$/)
-        if (mode) current.mode = mode[1] ?? null
-        const mirror = line.match(/^\s*tmux_mirror:\s*(true|false)\s*(#.*)?$/)
-        if (mirror) current.tmuxMirror = mirror[1] === 'true'
-        const live = line.match(/^\s*live_progress:\s*(true|false)\s*(#.*)?$/)
-        if (live) current.liveProgress = live[1] === 'true'
-      }
-      // A key opening a block scalar (`reminder: |` / `note: >-`): skip its body.
-      if (/:\s*[|>][+-]?\s*$/.test(line)) scalarIndent = indent
-    }
-  }
-  if (current) out.push(current)
-  return out
+export function extractChatPolicies(policyText: string): ChatPolicy[] | null {
+  let parsed: unknown
+  try { parsed = Bun.YAML.parse(policyText) } catch { return null }
+  const chats = objectRecord(parsed) ? parsed.chats : null
+  if (!objectRecord(chats)) return []
+  const flag = (v: unknown): boolean | null => typeof v === 'boolean' ? v : null
+  return Object.entries(chats).flatMap(([id, chat]) => /^-?\d+$/.test(id) && objectRecord(chat)
+    ? [{ id, mode: typeof chat.mode === 'string' ? chat.mode : null, tmuxMirror: flag(chat.tmux_mirror), liveProgress: flag(chat.live_progress) }] : [])
 }
 
 /**
@@ -1545,9 +1517,10 @@ export function extractChatPolicies(policyText: string): ChatPolicy[] {
  * group fails even when `mode:` is missing or misspelled (a typo must not
  * disable a security invariant); only an explicit `mode: private` is trusted.
  */
-export function checkMultichatMirror(policies: ChatPolicy[]): Check {
+export function checkMultichatMirror(policies: ChatPolicy[] | null): Check {
   const id = 'multichat-dm-mirror'
   const title = 'Terminal mirror is DM-only (public chats: no mirror)'
+  if (policies === null) return { id, title, status: 'warn', detail: 'policy.yaml is not valid YAML, so it was not checked', fix: 'correct policy.yaml; the plugin works without multichat until then' }
   const leaking = policies.filter(
     (p) => p.tmuxMirror === true && (p.mode === 'public' || (p.id.startsWith('-') && p.mode !== 'private')),
   )
@@ -2861,28 +2834,22 @@ function probeSession(session: string, sockets: (string | undefined)[]): Session
 }
 
 /** The pane the mirror reads: an explicit one must exist, otherwise the plugin uses its own. */
-function probeMirrorPane(config: Record<string, unknown> | null, envText: string | null, session: SessionProbe | null): DisplayInput['pane'] {
-  if (session === null || session.unavailable) return null
+function probeMirrorPane(config: Record<string, unknown> | null, envText: string | null, session: SessionProbe | null, name: string | undefined): DisplayInput['pane'] {
+  if (session === null || name === undefined || session.unavailable) return null
   const mirror = config?.tmux_mirror
   const text = (key: string): string => { const v = objectRecord(mirror) ? mirror[key] : undefined; return typeof v === 'string' ? v : '' }
   const explicit = text('pane_target') || (envText === null ? '' : envValue(envText, 'JARVIS_PANE_TARGET') ?? '')
   const target = explicit || 'automatic: the terminal the plugin runs in'
   if (session.socket === null) return { state: 'not-started', target }
-  if (!explicit) return { state: 'ok', target }
+  if (!explicit) {
+    const socketArgs = session.socket ? ['-L', session.socket] : []
+    const panes = probe('tmux', [...socketArgs, 'list-panes', '-s', '-t', name, '-F', '#{pane_id}'])
+    const count = panes.code === 0 ? panes.stdout.split('\n').filter((line) => /^%\d+$/.test(line.trim())).length : 0
+    return count === 0 ? null : count === 1 ? { state: 'ok', target } : { state: 'several', target: name }
+  }
   const socket = text('socket_name')
   const found = probe('tmux', [...(socket ? ['-L', socket] : []), 'capture-pane', '-t', explicit, '-p'])
   return found.code === -1 ? null : { state: found.code === 0 ? 'ok' : 'missing', target }
-}
-
-function readDisplayPolicy(config: Record<string, unknown> | null, envText: string | null, launchDir: string): DisplayInput['policy'] {
-  const multichat = config?.multichat
-  if (!objectRecord(multichat) || multichat.enabled !== true) return null
-  const text = (key: string): string => { const v = multichat[key]; return typeof v === 'string' ? v : '' }
-  // Same order as server.ts.
-  const workspace = text('workspace_dir') || (envText === null ? '' : envValue(envText, 'CLAUDE_WORKSPACE_DIR') ?? '') || join(launchDir, '..')
-  const path = resolve(workspace, text('policy_path') || join('chats', 'policy.yaml'))
-  const policy = readFileSafe(path)
-  return { path, chats: policy === null ? null : extractChatPolicies(policy) }
 }
 
 async function gatherChecks(opts: Options, installation: Installation | null = null, first: Check[] = []): Promise<{ checks: Check[]; version: PluginVersionReport }> {
@@ -3113,16 +3080,21 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
   const session = opts.tmuxSession ? probeSession(opts.tmuxSession, [unitAgent?.sockets[0], launchAgent?.sockets[0]]) : null
   const fixCommand = installation === null ? null : doctorCommand(installation.stateDir, ' --fix')
   const file = effective.file ?? {}
+  // Recipient, policy and password as the runtime itself resolves them; an installed agent is never second-guessed.
+  const runtimeAnswer = runtimeVerdict !== null && 'ok' in runtimeVerdict ? runtimeVerdict : null
+  const facts = runtimeVerdict !== null ? runtimeAnswer?.displays ?? null : stateConfig === null ? null
+    : displayFactsOf(opts.pluginDir, stateConfig, envText === null ? null : envValue(envText, 'CLAUDE_WORKSPACE_DIR'), launch?.workspace ?? opts.pluginDir)
   const [mirrorHooks, ...mirrorView] = checkMirror(stateConfig, settings)
   const liveState = parseJsonSafe(readFileSafe(join(effective.stateDir, 'live-progress.json')))
   checks.push(mirrorHooks!, ...checkDisplays({
     config: stateConfig === null ? null : { ...stateConfig, tmux_mirror: file.tmux_mirror, live_progress: file.live_progress },
     settings,
-    webhookToken: envText === null ? null : !!envValue(envText, 'TELEGRAM_WEBHOOK_TOKEN'),
+    webhookToken: runtimeAnswer?.webhookToken ?? (envText === null ? null : !!envValue(envText, 'TELEGRAM_WEBHOOK_TOKEN')),
     liveKillSwitch: /^(0|false|no|off)$/i.test(envText === null ? '' : envValue(envText, 'TELEGRAM_LIVE_PROGRESS') ?? ''),
     liveSwitchedOff: objectRecord(liveState) && liveState.switched_off === true,
-    policy: readDisplayPolicy(stateConfig, envText, launch?.workspace ?? opts.pluginDir),
-    pane: probeMirrorPane(stateConfig, envText, session),
+    facts,
+    configPath: runtimeAnswer?.configPath ?? effective.configPath,
+    pane: probeMirrorPane(stateConfig, envText, session, opts.tmuxSession),
     fixCommand,
   }), ...mirrorView)
   // A known installation: one command registers every channel hook.
@@ -3154,9 +3126,10 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
   }
 
   // Multichat lint (P1): only when the workspace uses chats/policy.yaml.
-  if (workspaceDir) {
-    const chatsDir = join(workspaceDir, 'chats')
-    const policyText = readFileSafe(join(chatsDir, 'policy.yaml'))
+  const chatPolicyPath = facts?.policy?.path ?? (workspaceDir ? join(workspaceDir, 'chats', 'policy.yaml') : null)
+  if (chatPolicyPath !== null) {
+    const chatsDir = dirname(chatPolicyPath)
+    const policyText = readFileSafe(chatPolicyPath)
     if (policyText !== null) {
       const policies = extractChatPolicies(policyText)
       checks.push(checkMultichatMirror(policies))
@@ -3166,7 +3139,7 @@ async function gatherChecks(opts: Options, installation: Installation | null = n
       } catch {
         /* unreadable chats dir — dir consistency is simply not checkable */
       }
-      checks.push(checkMultichatDirs(policies.map((p) => p.id), dirIds))
+      checks.push(checkMultichatDirs((policies ?? []).map((p) => p.id), dirIds))
       checks.push(checkSpawnChatShell(readFileSafe(join(opts.pluginDir, 'scripts', 'spawn-chat-shell.sh'))))
     }
   }
