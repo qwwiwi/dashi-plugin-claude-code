@@ -37,7 +37,7 @@ import { dirname } from 'node:path'
 
 import { shouldLiveProgressForChat } from '../chats/policy-loader.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
-import { resolveLiveProgressConfig, resolveOwnerChatIds } from '../config.js'
+import { resolveDisplayRecipient, resolveLiveProgressConfig, resolveVerifiedOwnerIds } from '../config.js'
 import type { AppConfig, LiveProgressConfig } from '../config.js'
 import type { ActivityStatusEvent } from '../hooks/claude-events.js'
 import type { Logger } from '../log.js'
@@ -279,12 +279,11 @@ function seenBefore(set: Set<string>, id: string): boolean {
 // the message does not exist. 'forbidden' = the chat refuses the bot.
 type CallOutcome = 'ok' | 'flood' | 'busy' | 'gone' | 'forbidden' | 'failed'
 
-// Select the configured destination for the terminal mirror.
-export function selectMirrorChat(config: AppConfig, live: LiveProgress): string {
-  if (!resolveLiveProgressConfig(config).with_mirror) return String(config.allowed_chat_ids[0] ?? '')
-  const privateChats = config.allowed_chat_ids.map(String).filter((id) => PRIVATE_CHAT_ID_RE.test(id))
-  // Keep the destination stable across the persisted /live runtime switch.
-  return privateChats.find((id) => live.eligibleChat(id)) ?? privateChats[0] ?? ''
+// The destination of the terminal mirror: the verified owner's private chat,
+// or '' = nobody. The policy and the /live switch decide whether something is
+// shown there; they never move it to another person.
+export function selectMirrorChat(config: AppConfig): string {
+  return resolveDisplayRecipient(config).chat ?? ''
 }
 
 // Boot decision for the terminal mirror next to the live message. The mirror's
@@ -333,7 +332,7 @@ export class LiveProgress {
     this.log = deps.log
     this.policy = deps.policy
     this.settings = resolveLiveProgressConfig(deps.config)
-    this.ownerChatIds = new Set(resolveOwnerChatIds(deps.config).map((id) => String(id)))
+    this.ownerChatIds = new Set(resolveVerifiedOwnerIds(deps.config).map((id) => String(id)))
     this.stateFile = deps.stateFile
     this.redact = deps.redact ?? ((text) => redactSecrets(text))
     this.now = deps.now ?? (() => Date.now())
@@ -352,7 +351,7 @@ export class LiveProgress {
     return this.eligibleChat(chatId)
   }
 
-  /** True when the chat is the owner's private chat (and the policy allows it). */
+  /** True when the chat is a verified owner's private chat (and the policy allows it). */
   eligibleChat(chatId: string): boolean {
     if (!PRIVATE_CHAT_ID_RE.test(chatId)) return false
     if (!this.ownerChatIds.has(chatId)) return false

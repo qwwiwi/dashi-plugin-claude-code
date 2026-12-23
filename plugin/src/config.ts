@@ -1327,3 +1327,36 @@ export function resolveOwnerChatIds(config: AppConfig): readonly number[] {
   }
   return config.allowed_user_ids
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Who receives the terminal mirror and the live steps. ONE rule for the
+// runtime, the installer, the updater and the doctor:
+//   - owner_chat_ids names the owner;
+//   - without it, the only allowed user is the owner;
+//   - several allowed users without owner_chat_ids: nobody is verified. The
+//     order of an allowlist says who may talk to the bot, not whose terminal it is.
+// No recipient means nothing is sent; there is no fallback to another chat.
+// ─────────────────────────────────────────────────────────────────────
+
+export type OwnerSource = Pick<AppConfig, 'allowed_user_ids' | 'allowed_chat_ids' | 'owner_chat_ids'>
+
+/** Private chats of the verified owners; empty when the config does not say who the owner is. */
+export function resolveVerifiedOwnerIds(config: Omit<OwnerSource, 'allowed_chat_ids'>): readonly number[] {
+  const explicit = (config.owner_chat_ids ?? []).filter((n) => Number.isInteger(n) && n > 0)
+  if (explicit.length > 0) return explicit
+  const users = [...new Set(config.allowed_user_ids)]
+  return users.length === 1 ? users : []
+}
+
+export type DisplayRecipient =
+  | { chat: string }
+  | { chat: null, reason: 'ambiguous-owner' | 'owner-chat-not-allowed' }
+
+/** The one private chat the terminal may be shown in: the first owner whose chat is allowed. */
+export function resolveDisplayRecipient(config: OwnerSource): DisplayRecipient {
+  const owners = resolveVerifiedOwnerIds(config).map(String)
+  if (owners.length === 0) return { chat: null, reason: 'ambiguous-owner' }
+  const allowed = new Set(config.allowed_chat_ids.map(String))
+  const chat = owners.find((id) => allowed.has(id))
+  return chat === undefined ? { chat: null, reason: 'owner-chat-not-allowed' } : { chat }
+}

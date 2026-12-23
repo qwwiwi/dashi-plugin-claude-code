@@ -625,11 +625,9 @@ const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePat
 let tmuxMirror: TmuxMirror | null = null
 if (config.tmux_mirror.enabled) {
   const target = resolvePaneTarget(config.tmux_mirror)
-  const mirrorChatId = selectMirrorChat(config, liveProgress)
+  const mirrorChatId = selectMirrorChat(config)
   if (mirrorChatId === '') {
-    log.warn(resolveLiveProgressConfig(config).with_mirror
-      ? 'tmux mirror enabled but no allowlisted private chat — skipping'
-      : 'tmux mirror enabled but no allowed_chat_ids configured — skipping')
+    log.warn('tmux mirror enabled but no verified owner chat (set owner_chat_ids to your Telegram ID and keep it in allowed_chat_ids) — skipping')
   } else if (target === undefined) {
     log.warn('tmux mirror enabled but no tmux pane to read (not started inside tmux, no pane_target, no AGENT_ID) — skipping')
   } else {

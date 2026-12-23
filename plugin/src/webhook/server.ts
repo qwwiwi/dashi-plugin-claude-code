@@ -48,6 +48,14 @@ import { ASK_SOCKET_TIMEOUT_MARGIN_MS, bearerEquals, chatIdAllowed, reply } from
 const BODY_LIMIT_BYTES = 256 * 1024
 const DEFAULT_AGENT_ID = 'dashi-channel'
 
+// The id is optional; when a hook sends one, it must be ours: the protocol
+// default or the name this agent was installed under (install.sh puts the same
+// AGENT_ID into channel.env and into the hook commands). A hook of a sibling
+// agent that reached the wrong port is still refused.
+function isOwnAgentId(id: string | undefined): boolean {
+  return id === undefined || id === DEFAULT_AGENT_ID || (id !== '' && id === process.env.AGENT_ID)
+}
+
 // Structural surface for the hook branch. Avoids importing the full
 // StatusManager type so test stubs can pass a minimal object. The webhook
 // server only needs to push events into the manager — no read APIs.
@@ -459,7 +467,7 @@ async function handleRequest(
       reply(res, 403, { error: 'chatId not in allowlist' })
       return
     }
-    if (hook.agentId !== undefined && hook.agentId !== DEFAULT_AGENT_ID) {
+    if (!isOwnAgentId(hook.agentId)) {
       reply(res, 404, { error: `agent '${hook.agentId}' not found` })
       return
     }
@@ -517,8 +525,7 @@ async function handleRequest(
     return
   }
 
-  // agentId, optional. If present, must match this plugin's known id.
-  if (payload.agentId !== undefined && payload.agentId !== DEFAULT_AGENT_ID) {
+  if (!isOwnAgentId(payload.agentId)) {
     reply(res, 404, { error: `agent '${payload.agentId}' not found` })
     return
   }

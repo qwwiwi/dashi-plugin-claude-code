@@ -645,21 +645,19 @@ describe('deferred coexistence work', () => {
 })
 
 describe('coexistence review regressions', () => {
-  test('F1: boot prefers the live-enabled allowlisted private chat', () => {
-    const rig = makeRig({ withMirror: true })
+  test('F1: boot picks the private chat of the owner, or nobody', () => {
     const config = liveConfig({ enabled: true, with_mirror: true })
     config.allowed_chat_ids = [-10001, 71, OWNER]
-    expect(selectMirrorChat(config, rig.live)).toBe(OWNER)
-    rig.live.setRuntimeEnabled(false)
-    expect(selectMirrorChat(config, rig.live)).toBe(OWNER)
+    expect(selectMirrorChat(config)).toBe(OWNER)
 
+    // 71 is allowed to talk to the bot, but is not the owner of the terminal.
     config.allowed_chat_ids = [-10001, 71]
-    expect(selectMirrorChat(config, rig.live)).toBe('71')
+    expect(selectMirrorChat(config)).toBe('')
     config.allowed_chat_ids = [-10001, 0]
-    expect(selectMirrorChat(config, rig.live)).toBe('')
+    expect(selectMirrorChat(config)).toBe('')
     const legacy = liveConfig({ enabled: true })
     legacy.allowed_chat_ids = [-10001, OWNER]
-    expect(selectMirrorChat(legacy, rig.live)).toBe('-10001')
+    expect(selectMirrorChat(legacy)).toBe(OWNER)
   })
 
   test('F2: a reply reaches Telegram while a mirror send is pending', async () => {
