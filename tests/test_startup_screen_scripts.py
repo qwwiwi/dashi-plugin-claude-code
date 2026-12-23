@@ -1329,7 +1329,7 @@ class WrapperTemplateAndExamplesTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             line = outbox.read_text(encoding="utf-8")
-            self.assertIn("to=arthas agent=kael kind=dev-channels seconds=130", line)
+            self.assertIn("to=monitor agent=kael kind=dev-channels seconds=130", line)
 
     def test_no_secrets_or_urls_baked_into_shipped_files(self) -> None:
         for name in ("scripts/confirm-startup-screen.sh", "scripts/check-startup-screen.sh", "examples/startup-alert.sh.example"):
