@@ -511,9 +511,9 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 
 > The mirror is meant for the private chat. Keep `tmux_mirror: false` for groups: the terminal shows file contents and command output.
 
----
-
 **Mirror and live message together.** By default the live message takes the mirror's place. Set `"with_mirror": true` in the `live_progress` block of the config (default `false`) to run both in the owner's private chat. `/live` and `/mirror` then switch separately, each keeps its own `policy.yaml` flag and edit limits, and a 429 on either one pauses the edits of both until `retry_after` ends.
+
+---
 
 ## 7. Media and voice
 
