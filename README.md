@@ -259,6 +259,6 @@ Contributing: open an issue or a pull request. Before a pull request run `bun te
 
 ## License and author
 
-Apache 2.0 (see [LICENSE](LICENSE)). A fork of the idea behind Anthropic's Telegram plugin, with full Jarvis Gateway parity.
+Apache 2.0 (see [LICENSE](LICENSE)). Based on the idea of Anthropic's Telegram plugin.
 
-[@qwwiwi](https://github.com/qwwiwi) (Dashi Eshiev) · EdgeLab AI. Issues / PRs welcome; for migration — open an issue tagged `migration` with a description of your setup.
+[@qwwiwi](https://github.com/qwwiwi) (Dashi Eshiev) · EdgeLab AI. Found a bug or have an idea? Open an issue. To move from an old gateway, tag it `migration` and describe your setup.
