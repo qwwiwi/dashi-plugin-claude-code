@@ -60,8 +60,12 @@ OLD_REPO_NAME = "qwwiwi-channel-telegram-Claude-code"
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 
 
+# Inline code such as `[text](url)` shows markdown syntax; it is not a link.
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
 def _extract_link_targets(text: str) -> list[str]:
-    return MD_LINK_RE.findall(text)
+    return MD_LINK_RE.findall(INLINE_CODE_RE.sub("", text))
 
 
 def _is_external(target: str) -> bool:
