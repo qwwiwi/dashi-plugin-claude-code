@@ -953,8 +953,8 @@ describe('multichat lint', () => {
   test('extractChatPolicies reads mode and tmux_mirror per chat', () => {
     const p = extractChatPolicies(policy)
     expect(p).toHaveLength(2)
-    expect(p[0]).toEqual({ id: '164795011', mode: 'private', tmuxMirror: true })
-    expect(p[1]).toEqual({ id: '-1003784643974', mode: 'public', tmuxMirror: false })
+    expect(p[0]).toEqual({ id: '164795011', mode: 'private', tmuxMirror: true, liveProgress: null })
+    expect(p[1]).toEqual({ id: '-1003784643974', mode: 'public', tmuxMirror: false, liveProgress: null })
   })
   test('DM mirror + public no-mirror → pass', () => {
     expect(checkMultichatMirror(extractChatPolicies(policy)).status).toBe('pass')
@@ -1114,7 +1114,7 @@ describe('extractChatPolicies — bleed hardening (review M2)', () => {
       '      mode: private',
       '      tmux_mirror: true',
     ].join('\n')
-    expect(extractChatPolicies(y)).toEqual([{ id: '-100200', mode: 'public', tmuxMirror: false }])
+    expect(extractChatPolicies(y)).toEqual([{ id: '-100200', mode: 'public', tmuxMirror: false, liveProgress: null }])
   })
   test('non-numeric sibling key (default template) closes the chat — no attribution bleed', () => {
     const y = [
@@ -1126,7 +1126,7 @@ describe('extractChatPolicies — bleed hardening (review M2)', () => {
       '    mode: private',
       '    tmux_mirror: true',
     ].join('\n')
-    expect(extractChatPolicies(y)).toEqual([{ id: '-100200', mode: 'public', tmuxMirror: false }])
+    expect(extractChatPolicies(y)).toEqual([{ id: '-100200', mode: 'public', tmuxMirror: false, liveProgress: null }])
   })
   test('deeper-nested mode under a sub-map is ignored (exact property indent only)', () => {
     const y = ['chats:', '  "-100200":', '    delivery: final_only', '    sub:', '      mode: private', '    tmux_mirror: false'].join('\n')
@@ -1505,39 +1505,17 @@ describe('current installer hook contract', () => {
 describe('Mirror diagnostics', () => {
   const installed = applyPatch({}, { settingsPath: '/s', chatId: '42', webhookUrl: 'http://127.0.0.1:8089/hooks/agent', helperPath: '/post-hook.ts', reminderHelperPath: '/channel-reminder.ts' })
   const config = { allowed_chat_ids: [42], tmux_mirror: { enabled: true }, task_mirror: { enabled: true }, hud: { enabled: true }, multichat: { enabled: false } }
-  test('configured target DM and complete hooks describe expected Telegram view', () => {
-    const checks = checkMirror(config, installed, '42')
+  // The terminal itself (config, destination, pane, policy): doctor-displays.test.ts.
+  test('complete hooks describe expected Telegram view', () => {
+    const checks = checkMirror(config, installed)
     expect(checks.find((c) => c.id === 'mirror-hooks')?.detail).toContain('yes')
-    const terminal = checks.find((c) => c.id === 'mirror-terminal')
-    expect(terminal?.status).toBe('pass')
-    expect(terminal?.detail).toContain('tmux_mirror.enabled=true')
-    expect(terminal?.detail).toContain('/mirror on')
     const text = renderReport(checks)
     expect(text).toContain('Mirror')
     expect(text).toContain('pinned')
     expect(text).toContain('delivery unverified')
   })
-  test('mirror off gives config prerequisite, not just on command', () => {
-    const check = checkMirror({ ...config, tmux_mirror: { enabled: false } }, installed, '42').find((c) => c.id === 'mirror-terminal')
-    expect(check?.status).toBe('warn')
-    expect(check?.fix).toContain('tmux_mirror.enabled=true')
-    expect(check?.fix).toContain('external operator')
-  })
-  test('another allowed DM is not the runtime mirror target', () => {
-    const check = checkMirror({ ...config, allowed_chat_ids: [7, 42] }, installed, '42').find((c) => c.id === 'mirror-terminal')
-    expect(check?.status).toBe('warn')
-    expect(check?.detail).toContain('allowed_chat_ids[0]')
-  })
-  test('group mirror is not reported enabled for a private chat', () => {
-    expect(checkMirror({ ...config, allowed_chat_ids: [-100] }, installed, '-100').find((c) => c.id === 'mirror-terminal')?.status).toBe('warn')
-  })
-  test('multichat policy unverified must not claim enabled for DM', () => {
-    expect(checkMirror({ ...config, multichat: { enabled: true } }, installed, '42').find((c) => c.id === 'mirror-terminal')?.status).toBe('warn')
-  })
   test('missing config and hooks are visibly incomplete', () => {
-    const checks = checkMirror(null, null, '42')
-    expect(checks.find((c) => c.id === 'mirror-hooks')?.status).toBe('warn')
-    expect(checks.find((c) => c.id === 'mirror-terminal')?.status).toBe('warn')
+    expect(checkMirror(null, null).find((c) => c.id === 'mirror-hooks')?.status).toBe('warn')
   })
 })
 

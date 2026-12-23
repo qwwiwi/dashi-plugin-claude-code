@@ -8,19 +8,22 @@
  *
  * Standalone by design: it imports nothing from the plugin's `src/` so it keeps
  * working even when the plugin checkout is broken — diagnosing a broken checkout
- * is one of its jobs. All probes are read-only; the doctor never restarts a
- * service, never writes config, never touches a token. Output is redacted.
+ * is one of its jobs. Without --fix everything is read-only. --fix hands over to
+ * the plugin's own scripts/display-defaults.ts, which adds only absent keys, the
+ * hooks and the local webhook token. The doctor never restarts a service and
+ * never touches the bot token. Output is redacted.
  *
  * Run:  bun skills/doctor-dashi-plugin/scripts/doctor.ts [--json] [options]
  * Exit: 0 = no FAIL, 1 = at least one FAIL, 2 = usage error.
  */
 import { spawnSync } from 'child_process'
 import { createHash } from 'crypto'
-import { existsSync, readFileSync, readdirSync, statSync } from 'fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'fs'
 import { dirname, isAbsolute, join, resolve } from 'path'
 import { homedir, platform } from 'os'
 
-export type Status = 'pass' | 'warn' | 'fail' | 'skip'
+/** `info` = a deliberate choice or an expected state: shown, never a problem. */
+export type Status = 'pass' | 'warn' | 'fail' | 'skip' | 'info'
 
 export interface Check {
   id: string
@@ -392,6 +395,8 @@ export interface DoctorConfigResolution {
   stateDir: string
   configPath: string
   config: Record<string, unknown> | null
+  /** config.json as written: tells an absent key from an explicit false. */
+  file?: Record<string, unknown>
   check: Check
 }
 
@@ -526,7 +531,7 @@ export function resolveDoctorConfig(
     const webhook = config.webhook
     if (!objectRecord(webhook) || typeof webhook.host !== 'string' || typeof webhook.port !== 'number' || !Number.isInteger(webhook.port) || webhook.port < 0) return incomplete()
   } catch { return incomplete() }
-  return { stateDir, configPath, config, check: {
+  return { stateDir, configPath, config, file, check: {
     id: 'config-source', title: 'Effective runtime configuration', status: 'pass',
     detail: `${source}: ${configPath} (${fileSource}); defaults + env overrides: ${overrides.join(', ') || 'none'}. Coverage: doctor fields only; full runtime schema and live process env not validated.`,
   } }
@@ -619,7 +624,7 @@ export function checkSettingsHooks(settings: unknown, profile: HookProfile = 'un
 }
 
 /** Configuration readiness only; command state and Telegram delivery require an operator smoke. */
-export function checkMirror(config: unknown, settings: unknown, chatId?: string): Check[] {
+export function checkMirror(config: unknown, settings: unknown): Check[] {
   const cfg = objectRecord(config) ? config : null
   const hooks = checkSettingsHooks(settings).filter((c) => c.id.startsWith('hook-') || c.id === 'channel-reminder-hook')
   const installed = settings != null && hooks.every((c) => c.status === 'pass')
@@ -628,22 +633,6 @@ export function checkMirror(config: unknown, settings: unknown, chatId?: string)
     detail: `hooks installed: ${installed ? 'yes' : settings == null ? 'unknown' : 'no'} (lifecycle, task matcher and channel reminder; helper execution unverified)`,
     ...(!installed ? { fix: 'ask the operator to install the current hooks for this session; see hook checks above' } : {}),
   }]
-  const mirror = cfg?.tmux_mirror
-  const enabled = objectRecord(mirror) && mirror.enabled === true
-  const allowed = cfg?.allowed_chat_ids
-  const target = Array.isArray(allowed) && allowed.length > 0 ? String(allowed[0]) : null
-  const requested = chatId ?? target
-  const privateTarget = target !== null && /^[1-9]\d*$/.test(target)
-  const multichat = cfg?.multichat
-  const policyUnknown = objectRecord(multichat) && multichat.enabled === true
-  const ready = cfg !== null && enabled && privateTarget && requested === target && !policyUnknown
-  out.push({
-    id: 'mirror-terminal', title: 'Terminal mirror for the private chat', status: ready ? 'pass' : 'warn',
-    detail: `tmux_mirror.enabled=${cfg === null ? 'UNKNOWN' : String(enabled)}; runtime target allowed_chat_ids[0]=${target ?? 'UNKNOWN'}; requested chat=${requested ?? 'UNKNOWN'}. ${ready ? 'Enabled in config for this private chat' : 'Private-chat readiness unverified or disabled'}${policyUnknown ? '; multichat policy must allow private mode + tmux_mirror: true' : ''}. Runtime command: /mirror on; inspect with /mirror status. Running toggle and delivery unverified.`,
-    ...(!ready ? { fix: cfg === null ? 'resolve config-source first'
-      : !enabled ? 'have an external operator set tmux_mirror.enabled=true in the selected config, verify pane_target/socket_name and restart outside this channel; then send /mirror on in the bot DM'
-      : 'have an external operator verify allowed_chat_ids[0] is the intended private chat, pane_target/socket_name and multichat policy; then inspect /mirror status and send /mirror on' } : {}),
-  })
   const active = (key: string, fallback: boolean): string => {
     if (cfg === null) return 'UNKNOWN'
     const block = cfg[key]
@@ -651,8 +640,119 @@ export function checkMirror(config: unknown, settings: unknown, chatId?: string)
   }
   out.push({
     id: 'mirror-view', title: 'What you will see in Telegram', status: 'skip',
-    detail: `When configured and working: one rolling terminal message shows recent work/progress; the pinned HUD shows context and current tasks. hud.enabled=${active('hud', true)}; task_mirror.enabled=${active('task_mirror', true)}. Task events update tasks; the current hook set does not send every tool call. Configuration does not prove display; delivery unverified — ask the operator to send a real DM and inspect the rolling message and pin.`,
+    detail: `When configured and working: one rolling terminal message shows recent work/progress; the pinned HUD shows context and current tasks. hud.enabled=${active('hud', true)}; task_mirror.enabled=${active('task_mirror', true)}. The live progress message shows the steps of the current turn. Configuration does not prove display; delivery unverified — ask the operator to send a real DM and inspect the rolling message and pin.`,
   })
+  return out
+}
+
+export const LIVE_PROGRESS_MARKER = 'dashi-live-progress-hook'
+/** Events that carry the steps of the live message (install-hooks.sh --live-progress). */
+export const LIVE_PROGRESS_EVENTS = ['PreToolUse', 'PostToolUse', 'PreCompact'] as const
+
+export interface DisplayInput {
+  /** Effective config with tmux_mirror / live_progress as written in the file (absent stays absent). */
+  config: Record<string, unknown> | null
+  settings: unknown
+  /** TELEGRAM_WEBHOOK_TOKEN is present in the launcher env; null = env unknown. */
+  webhookToken: boolean | null
+  /** TELEGRAM_LIVE_PROGRESS=0 in the launcher env. */
+  liveKillSwitch: boolean
+  /** The owner sent /live off (state file). */
+  liveSwitchedOff: boolean
+  /** Multichat policy; null = multichat is off, chats null = file unreadable. */
+  policy: { path: string, chats: ChatPolicy[] | null } | null
+  /** The pane the mirror reads; null = could not be inspected. */
+  pane: { state: 'ok' | 'missing' | 'not-started', target: string } | null
+  /** One command that repairs absent keys, hooks and the token; null = installation unknown. */
+  fixCommand: string | null
+}
+
+/**
+ * Terminal mirror and live progress message: on in the config, fed by the
+ * hooks, able to read the pane, sent to the owner's private chat and not
+ * blocked by the multichat policy. Destination rules mirror the runtime
+ * (selectMirrorChat, LiveProgress.eligibleChat). An explicit off is INFO.
+ */
+export function checkDisplays(input: DisplayInput): Check[] {
+  const MIRROR = 'Terminal mirror'
+  const LIVE = 'Live progress message'
+  const { config, policy } = input
+  if (config === null) {
+    const detail = 'the config could not be read, so this was not checked; see config-source'
+    return [{ id: 'mirror-terminal', title: MIRROR, status: 'skip', detail }, { id: 'live-progress', title: LIVE, status: 'skip', detail }]
+  }
+  const RESTART = 'then restart the channel'
+  const block = (key: string): Record<string, unknown> => { const v = config[key]; return objectRecord(v) ? v : {} }
+  const ids = (key: string): string[] => { const v = config[key]; return Array.isArray(v) ? v.map(String) : [] }
+  const isPrivate = (id: string | undefined): id is string => id !== undefined && /^[1-9]\d*$/.test(id)
+  const mirror = block('tmux_mirror')
+  const live = block('live_progress')
+  const liveOn = live.enabled === true && !input.liveKillSwitch
+  const owners = ids('owner_chat_ids').length > 0 ? ids('owner_chat_ids') : ids('allowed_user_ids')
+  const chats = ids('allowed_chat_ids')
+  const liveChat = chats.find((id) => isPrivate(id) && owners.includes(id))
+  const mirrorChat = live.with_mirror === true ? liveChat ?? chats.find(isPrivate) : chats[0]
+  const autoFix = (manual: string): string => input.fixCommand ?? manual
+  const blocked = (id: string, title: string, chat: string, flag: 'tmux_mirror' | 'live_progress'): Check | null => {
+    if (policy === null) return null
+    if (policy.chats === null) return { id, title, status: 'warn', detail: `multichat is on, but ${policy.path} cannot be read, so it is unknown whether chat ${chat} is allowed`, fix: `make ${policy.path} readable, or set multichat.enabled to false` }
+    const entry = policy.chats.find((p) => p.id === chat)
+    if ((flag === 'tmux_mirror' ? entry?.tmuxMirror : entry?.liveProgress) === true) return null
+    return { id, title, status: 'fail', detail: `on in config.json, but silently blocked: ${entry ? `chat ${chat} has no ${flag}: true` : `chat ${chat} is not listed`} in ${policy.path}`, fix: `set ${flag}: true for chat ${chat} in ${policy.path}, ${RESTART}` }
+  }
+  const notTheOwner = (id: string, title: string, chat: string): Check | null => owners[0] === undefined || chat === owners[0] ? null
+    : { id, title, status: 'warn', detail: `it goes to private chat ${chat}, which is not the first owner (${owners[0]})`, fix: `set owner_chat_ids to [${owners[0]}] in config.json and keep ${owners[0]} in allowed_chat_ids, ${RESTART}` }
+
+  const out: Check[] = []
+  const M = { id: 'mirror-terminal', title: MIRROR }
+  if (mirror.enabled === false) out.push({ ...M, status: 'info', detail: 'switched off in config.json (tmux_mirror.enabled is false); kept as you set it' })
+  else if (mirror.enabled !== true) out.push({ ...M, status: 'warn', detail: 'off: tmux_mirror.enabled is not set in config.json', fix: autoFix(`set tmux_mirror.enabled to true in config.json, ${RESTART}`) })
+  else {
+    if (!isPrivate(mirrorChat)) out.push({ ...M, status: 'fail', detail: 'on, but its destination is not a private chat; the terminal is never shown in a group', fix: `put your own numeric Telegram ID first in allowed_chat_ids in config.json, ${RESTART}` })
+    else if (liveOn && live.with_mirror === false) out.push({ ...M, status: 'info', detail: 'waits while the live progress message is on (live_progress.with_mirror is false); kept as you set it' })
+    else if (liveOn && live.with_mirror !== true) out.push({ ...M, status: 'warn', detail: 'on, but stopped by the live progress message: live_progress.with_mirror is not set in config.json', fix: autoFix(`set live_progress.with_mirror to true in config.json, ${RESTART}`) })
+    else out.push(blocked(M.id, MIRROR, mirrorChat, 'tmux_mirror') ?? notTheOwner(M.id, MIRROR, mirrorChat)
+      ?? { ...M, status: 'pass', detail: `on, goes to private chat ${mirrorChat}. In Telegram: /mirror status, /mirror off, /mirror on` })
+    const P = { id: 'mirror-pane', title: 'Terminal the mirror reads' }
+    if (input.pane === null) out.push({ ...P, status: 'skip', detail: 'not checked: the tmux session is unknown or tmux is not available to the doctor' })
+    else if (input.pane.state === 'missing') out.push({ ...P, status: 'fail', detail: `tmux has no pane "${input.pane.target}", so the mirror stays empty`, fix: `remove tmux_mirror.pane_target and tmux_mirror.socket_name from config.json (and JARVIS_PANE_TARGET from channel.env): the pane is then found automatically; ${RESTART}` })
+    else if (input.pane.state === 'not-started') out.push({ ...P, status: 'info', detail: 'the session is not running; the pane is found when it starts' })
+    else out.push({ ...P, status: 'pass', detail: `found (${input.pane.target})` })
+  }
+
+  const L = { id: 'live-progress', title: LIVE }
+  if (input.liveKillSwitch) return [...out, { ...L, status: 'info', detail: 'switched off by TELEGRAM_LIVE_PROGRESS in channel.env; kept as you set it' }]
+  if (live.enabled === false) return [...out, { ...L, status: 'info', detail: 'switched off in config.json (live_progress.enabled is false); kept as you set it' }]
+  if (live.enabled !== true) return [...out, { ...L, status: 'warn', detail: 'off: live_progress.enabled is not set in config.json', fix: autoFix(`set live_progress.enabled and live_progress.with_mirror to true in config.json, run plugin/scripts/install-hooks.sh again, ${RESTART}`) }]
+  if (input.liveSwitchedOff) return [...out, { ...L, status: 'info', detail: 'switched off in Telegram with /live off; send /live on to bring it back' }]
+  if (liveChat === undefined) return [...out, { ...L, status: 'fail', detail: 'on, but the owner has no private chat in allowed_chat_ids, so it is never shown', fix: `add your own numeric Telegram ID to allowed_chat_ids in config.json, ${RESTART}` }]
+  out.push(blocked(L.id, LIVE, liveChat, 'live_progress') ?? notTheOwner(L.id, LIVE, liveChat)
+    ?? { ...L, status: 'pass', detail: `on, goes to private chat ${liveChat}. In Telegram: /live off, /live on` })
+
+  const hooks = (input.settings as SettingsShape | null)?.hooks ?? {}
+  const webhook = block('webhook')
+  const commands = LIVE_PROGRESS_EVENTS.map((event) => {
+    const entries = hooks[event]
+    return { event, commands: (Array.isArray(entries) ? entries : []).filter((e) => e.marker === LIVE_PROGRESS_MARKER).flatMap(entryCommands).filter((c) => c !== '') }
+  })
+  const missing = commands.filter((c) => c.commands.length === 0).map((c) => c.event)
+  const all = commands.flatMap((c) => c.commands)
+  const wrongChat = all.map((c) => extractEnvAssignment(c, 'TELEGRAM_HOOK_CHAT_ID')).find((id) => id !== null && id !== liveChat)
+  // 0 / absent = the plugin's default port.
+  const port = String(typeof webhook.port === 'number' && webhook.port > 0 ? webhook.port : 8089)
+  const wrongPort = all.map((c) => /:(\d+)\//.exec(extractEnvAssignment(c, 'TELEGRAM_WEBHOOK_URL') ?? '')?.[1]).find((p) => p !== undefined && p !== port)
+  const problem = missing.length > 0 ? `not registered for ${missing.join(', ')}, so the message stays empty`
+    : wrongChat !== undefined ? `they report to chat ${wrongChat}, but the message is in chat ${liveChat}`
+      : wrongPort !== undefined ? `they report to port ${wrongPort}, but the plugin listens on ${port}` : null
+  const H = { id: 'live-progress-hooks', title: 'Live progress hooks' }
+  out.push(problem === null ? { ...H, status: 'pass', detail: `registered: ${LIVE_PROGRESS_EVENTS.join(', ')}` }
+    : { ...H, status: 'fail', detail: problem, fix: autoFix(`run plugin/scripts/install-hooks.sh --live-progress for this session settings with --chat-id ${liveChat}, ${RESTART}`) })
+
+  const W = { id: 'live-progress-webhook', title: 'Local address that receives the steps' }
+  if (webhook.enabled !== true) out.push({ ...W, status: 'fail', detail: 'webhook.enabled is not true in config.json, so nobody receives the steps', fix: `set webhook.enabled to true in config.json, ${RESTART}` })
+  else if (input.webhookToken === null) out.push({ ...W, status: 'skip', detail: 'channel.env was not read, so its local password was not checked' })
+  else if (!input.webhookToken) out.push({ ...W, status: 'fail', detail: 'TELEGRAM_WEBHOOK_TOKEN is missing in channel.env, so every step is refused', fix: autoFix(`add a line TELEGRAM_WEBHOOK_TOKEN=<random string, for example from openssl rand -hex 32> to channel.env, ${RESTART}`) })
+  else out.push({ ...W, status: 'pass', detail: 'on, its local password is set (not shown)' })
   return out
 }
 
@@ -1027,7 +1127,7 @@ export function checkProgressSurfaces(stateConfig: unknown): Check {
   if (enabled.length > 1) {
     return { id, title, status: 'warn', detail: `${enabled.length} surfaces enabled together (${enabled.join(' + ')}) — the owner gets duplicate Telegram windows`, fix: 'keep exactly one: tmux_mirror for a terminal view, or one hook-driven reporter. Disable the rest in the state config.json' }
   }
-  const detail = enabled.length === 1 ? `exactly one surface enabled (${enabled[0]})` : 'no surface explicitly enabled (defaults are all-off)'
+  const detail = enabled.length === 1 ? `exactly one surface enabled (${enabled[0]})` : 'no surface explicitly enabled'
   return { id, title, status: 'pass', detail }
 }
 
@@ -1357,10 +1457,11 @@ export interface ChatPolicy {
   id: string
   mode: string | null
   tmuxMirror: boolean | null
+  liveProgress: boolean | null
 }
 
 /**
- * Extract per-chat `mode:` and `tmux_mirror:` from the chats: block.
+ * Extract per-chat `mode:`, `tmux_mirror:` and `live_progress:` from the chats: block.
  * Hardened against two bleed bugs (review M2):
  *   - block scalars (`system_reminder: |`) — their content lines could parse
  *     as `mode:`/`tmux_mirror:` and rewrite the chat's policy;
@@ -1407,7 +1508,7 @@ export function extractChatPolicies(policyText: string): ChatPolicy[] {
     const chatKey = line.match(/^(\s*)["']?(-?\d+)["']?:\s*$/)
     if (chatKey && (current === null || (chatKey[1] ?? '').length <= currentIndent)) {
       if (current) out.push(current)
-      current = { id: chatKey[2] ?? '', mode: null, tmuxMirror: null }
+      current = { id: chatKey[2] ?? '', mode: null, tmuxMirror: null, liveProgress: null }
       currentIndent = (chatKey[1] ?? '').length
       propIndent = -1
       continue
@@ -1426,6 +1527,8 @@ export function extractChatPolicies(policyText: string): ChatPolicy[] {
         if (mode) current.mode = mode[1] ?? null
         const mirror = line.match(/^\s*tmux_mirror:\s*(true|false)\s*(#.*)?$/)
         if (mirror) current.tmuxMirror = mirror[1] === 'true'
+        const live = line.match(/^\s*live_progress:\s*(true|false)\s*(#.*)?$/)
+        if (live) current.liveProgress = live[1] === 'true'
       }
       // A key opening a block scalar (`reminder: |` / `note: >-`): skip its body.
       if (/:\s*[|>][+-]?\s*$/.test(line)) scalarIndent = indent
@@ -1886,14 +1989,14 @@ export function worstStatus(checks: Check[]): Status {
   return 'skip'
 }
 
-const ICON: Record<Status, string> = { pass: 'OK  ', warn: 'WARN', fail: 'FAIL', skip: 'SKIP' }
+const ICON: Record<Status, string> = { pass: 'OK  ', warn: 'WARN', fail: 'FAIL', skip: 'SKIP', info: 'INFO' }
 
 export function renderReport(checks: Check[]): string {
   const lines: string[] = []
   let mirrorHeading = false
   for (const c of checks) {
     if (c.id.startsWith('mirror-') && !mirrorHeading) {
-      lines.push('\nMirror')
+      lines.push('\nMirror and live progress')
       mirrorHeading = true
     }
     lines.push(`[${ICON[c.status]}] ${c.title}`)
@@ -1988,7 +2091,7 @@ function parseJsonSafe(text: string | null): unknown {
 }
 
 // ---------------------------------------------------------------------------
-// Fleet (multi-agent) checks — README section 14. N agents on one host under
+// Fleet (multi-agent) checks — docs/GUIDE.md section 14. N agents on one host under
 // one subscription is only safe when the five isolation invariants hold:
 // per-workspace hooks, distinct webhook ports, distinct bot tokens, dedicated
 // tmux sockets, webhook.enabled per state config. `--fleet` discovers every
@@ -2491,6 +2594,97 @@ interface Options {
   fleet?: boolean
   fleetDir?: string
   noAutodetect?: boolean
+  /** Installed state directory (has install.json). */
+  stateDir?: string
+  fix?: boolean
+  /** Right after an installation: an absent session is expected. */
+  notStarted?: boolean
+}
+
+interface Installation {
+  stateDir: string
+  agent: string
+  settings: string
+  envFile: string
+  session: string
+  pluginDir: string
+  platform: string
+}
+
+function readInstallation(stateDir: string): Installation | null {
+  const meta = parseJsonSafe(readFileSafe(join(stateDir, 'install.json')))
+  if (!objectRecord(meta)) return null
+  const text = (key: string): string => { const v = meta[key]; return typeof v === 'string' ? v : '' }
+  const found = { stateDir, agent: text('agent'), settings: text('settings'), envFile: text('envFile'), session: text('session'), pluginDir: text('pluginDir'), platform: text('platform') }
+  return isAbsolute(found.settings) && isAbsolute(found.envFile) && isAbsolute(found.pluginDir) && /^[a-z][a-z0-9_-]*$/.test(found.agent) && found.session === `channel-${found.agent}` ? found : null
+}
+
+function realPath(path: string): string {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+
+/** Installations of this checkout: the given/current plugin directory, else the one the doctor itself belongs to. */
+function findInstallations(opts: Options): Installation[] {
+  const here = [opts.pluginDir, join(opts.pluginDir, 'plugin')]
+  const isPlugin = here.some((dir) => existsSync(join(dir, 'src', 'server.ts')))
+  const wanted = new Set((isPlugin || opts.pluginDirExplicit ? here : [resolve(import.meta.dir, '..', '..', '..', 'plugin')]).map(realPath))
+  const root = join(homedir(), '.claude', 'channels')
+  let names: string[]
+  try { names = readdirSync(root).sort() } catch { return [] }
+  return names.map((name) => readInstallation(join(root, name))).filter((i): i is Installation => i !== null && wanted.has(realPath(i.pluginDir)))
+}
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
+const doctorCommand = (stateDir: string, flags = ''): string => `bun ${shellQuote(import.meta.path)} --state-dir ${shellQuote(stateDir)}${flags}`
+
+/** Fills the inputs from install.json. Explicit flags win. Returns the check to show, or a usage error. */
+function adoptInstallation(opts: Options): { installation: Installation | null, check: Check | null } | { error: string } {
+  const title = 'Installation found'
+  let installation: Installation | null = null
+  if (opts.stateDir !== undefined) {
+    installation = readInstallation(opts.stateDir)
+    if (installation === null) return { error: `--state-dir: no valid install.json in ${opts.stateDir}; install.sh creates it (usually in ~/.claude/channels/<agent>)` }
+  } else if (opts.envPath !== undefined && installedLaunch(opts.envPath) !== null) {
+    // install.sh / update.sh pass every input themselves.
+    return { installation: readInstallation(dirname(resolve(opts.envPath))), check: null }
+  } else if (!opts.noAutodetect && !opts.fleet && opts.envPath === undefined && opts.tmuxSession === undefined) {
+    const found = findInstallations(opts)
+    if (found.length > 1) {
+      const list = found.map((i) => doctorCommand(i.stateDir)).join('; ')
+      if (opts.fix) return { error: `--fix: several agents are installed, choose one with --state-dir: ${found.map((i) => i.stateDir).join(', ')}` }
+      return { installation: null, check: { id: 'installation', title, status: 'skip', detail: `several agents are installed from this checkout; check each one: ${list}` } }
+    }
+    installation = found[0] ?? null
+  }
+  if (installation === null) return { installation: null, check: null }
+  if (!opts.pluginDirExplicit || !existsSync(join(opts.pluginDir, 'src', 'server.ts'))) opts.pluginDir = installation.pluginDir
+  opts.pluginDirExplicit = true
+  if (!opts.settingsExplicit) opts.settingsPath = installation.settings
+  opts.settingsExplicit = true
+  const mcp = join(installation.stateDir, 'channel.mcp.json')
+  if (opts.mcpPath === undefined && existsSync(mcp)) opts.mcpPath = mcp
+  opts.envPath ??= installation.envFile
+  opts.envLoader ??= 'shell'
+  opts.tmuxSession ??= installation.session
+  opts.noAutodetect = true
+  return { installation, check: { id: 'installation', title, status: 'pass', detail: `agent ${installation.agent}, state directory ${installation.stateDir}` } }
+}
+
+/** --fix: the plugin's own script does the writing; the doctor reports what changed. */
+function applyFix(installation: Installation): Check {
+  const title = 'Automatic fix'
+  const script = join(installation.pluginDir, 'scripts', 'display-defaults.ts')
+  if (!existsSync(script)) return { id: 'fix', title, status: 'fail', detail: `${script} is missing: this checkout is older than the doctor`, fix: 'run update.sh, then repeat' }
+  const files = [join(installation.stateDir, 'config.json'), installation.envFile, installation.settings]
+  const before = files.map(readFileSafe)
+  const child = spawnSync(process.execPath, [script, '--state-dir', installation.stateDir, '--hooks'], { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'] })
+  // stderr: stdout belongs to the report (--json).
+  process.stderr.write(redact(`${child.stdout ?? ''}${child.stderr ?? ''}`))
+  if (child.status !== 0) return { id: 'fix', title, status: 'fail', detail: 'the fix could not be applied; the reason is printed above', fix: 'remove that cause, then repeat' }
+  const changed = files.filter((path, i) => readFileSafe(path) !== before[i])
+  const restart = installation.platform === 'Darwin' ? `launchctl kickstart -k gui/$(id -u)/com.dashi-plugin.channel-${installation.agent}` : `sudo systemctl restart channel-${installation.agent}.service`
+  return { id: 'fix', title, status: 'pass', detail: changed.length === 0 ? 'nothing to change; no restart needed'
+    : `changed: ${changed.join(', ')}. If the channel is running, restart it to apply: ${restart}` }
 }
 
 function parseArgs(argv: string[]): Options | { error: string } {
@@ -2564,6 +2758,15 @@ function parseArgs(argv: string[]): Options | { error: string } {
       case '--queue-json':
         opts.queueJsonPath = next()
         break
+      case '--state-dir':
+        opts.stateDir = resolve(next())
+        break
+      case '--fix':
+        opts.fix = true
+        break
+      case '--not-started':
+        opts.notStarted = true
+        break
       case '--fleet':
         opts.fleet = true
         break
@@ -2587,6 +2790,15 @@ Usage:
   bun skills/doctor-dashi-plugin/scripts/doctor.ts [options]
 
 Options:
+  --state-dir <path>       an installed agent (~/.claude/channels/<agent>): every
+                           input below is read from its install.json. Without any
+                           option the only installation of this checkout is used
+  --fix                    switch on the terminal mirror and live progress where
+                           the config does not mention them, register the hooks,
+                           create the local webhook token. An explicit false is
+                           kept; changed config and settings are backed up
+  --not-started            the channel has not been started yet: an absent
+                           session is expected, not a FAIL
   --plugin-dir <path>      plugin directory (default: cwd)
   --settings <path>        ~/.claude/settings.json to inspect
   --mcp <path>             project .mcp.json
@@ -2602,17 +2814,72 @@ Options:
                            exact WorkingDirectory match and literal wrapper inputs)
   --fleet                  multi-agent mode: discover channel-*.service units and
                            verify the five isolation invariants ACROSS agents
-                           (README section 14)
+                           (docs/GUIDE.md section 14)
   --fleet-dir <path>       where to look for unit files (default: /etc/systemd/system)
   --check-latest           opt-in GET of the public upstream main manifest (5s timeout)
   --json                   machine-readable output
   -h, --help               this help
 
-Read-only: never restarts a service, never writes config, never prints a secret.
+Read-only without --fix. Never restarts a service, never prints a secret.
+INFO = your own choice or an expected state, not a problem.
 Exit 0 = no FAIL, 1 = at least one FAIL, 2 = usage error.`
 
-async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: PluginVersionReport }> {
-  const checks: Check[] = []
+interface SessionProbe {
+  cap: ProbeResult
+  /** Socket that answered ('' = default, null = none). */
+  socket: string | null
+  /** tmux could not run at all: unknown, not «session dead». */
+  unavailable: boolean
+}
+
+/**
+ * Fleet convention since the Arthas migration: channel units run their tmux
+ * session on a DEDICATED socket named after the session (`tmux -L
+ * channel-<agent>`), so two Type=forking/launchd units never race on the
+ * default socket and env never bleeds between agents. The default-socket probe
+ * misses those sessions entirely (false «session not found» across the whole
+ * Mac fleet, 2026-06-09): when it fails, retry on the known sockets. The REAL
+ * socket of the matched unit goes first, its name can differ from the session.
+ */
+function probeSession(session: string, sockets: (string | undefined)[]): SessionProbe {
+  const args = ['capture-pane', '-t', session, '-p', '-S', '-200']
+  const cap = probe('tmux', args)
+  if (cap.code === 0) return { cap, socket: '', unavailable: false }
+  if (cap.code === -1) return { cap, socket: null, unavailable: true }
+  for (const socket of new Set([...sockets, session].filter((s): s is string => !!s))) {
+    const other = probe('tmux', ['-L', socket, ...args])
+    if (other.code === 0) return { cap: other, socket, unavailable: false }
+  }
+  return { cap, socket: null, unavailable: false }
+}
+
+/** The pane the mirror reads: an explicit one must exist, otherwise the plugin uses its own. */
+function probeMirrorPane(config: Record<string, unknown> | null, envText: string | null, session: SessionProbe | null): DisplayInput['pane'] {
+  if (session === null || session.unavailable) return null
+  const mirror = config?.tmux_mirror
+  const text = (key: string): string => { const v = objectRecord(mirror) ? mirror[key] : undefined; return typeof v === 'string' ? v : '' }
+  const explicit = text('pane_target') || (envText === null ? '' : envValue(envText, 'JARVIS_PANE_TARGET') ?? '')
+  const target = explicit || 'automatic: the terminal the plugin runs in'
+  if (session.socket === null) return { state: 'not-started', target }
+  if (!explicit) return { state: 'ok', target }
+  const socket = text('socket_name')
+  const found = probe('tmux', [...(socket ? ['-L', socket] : []), 'capture-pane', '-t', explicit, '-p'])
+  return found.code === -1 ? null : { state: found.code === 0 ? 'ok' : 'missing', target }
+}
+
+function readDisplayPolicy(config: Record<string, unknown> | null, envText: string | null, launchDir: string): DisplayInput['policy'] {
+  const multichat = config?.multichat
+  if (!objectRecord(multichat) || multichat.enabled !== true) return null
+  const text = (key: string): string => { const v = multichat[key]; return typeof v === 'string' ? v : '' }
+  // Same order as server.ts.
+  const workspace = text('workspace_dir') || (envText === null ? '' : envValue(envText, 'CLAUDE_WORKSPACE_DIR') ?? '') || join(launchDir, '..')
+  const path = resolve(workspace, text('policy_path') || join('chats', 'policy.yaml'))
+  const policy = readFileSafe(path)
+  return { path, chats: policy === null ? null : extractChatPolicies(policy) }
+}
+
+async function gatherChecks(opts: Options, installation: Installation | null = null, first: Check[] = []): Promise<{ checks: Check[]; version: PluginVersionReport }> {
+  const checks: Check[] = [...first]
 
   // Pre-flight: toolchain
   const claude = probe('claude', ['--version'])
@@ -2832,7 +3099,27 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
     checks.push(...gateChecks)
   }
 
-  checks.push(...checkMirror(stateConfig, settings, opts.chatId ?? opts.userId))
+  const session = opts.tmuxSession ? probeSession(opts.tmuxSession, [unitAgent?.sockets[0], launchAgent?.sockets[0]]) : null
+  const fixCommand = installation === null ? null : doctorCommand(installation.stateDir, ' --fix')
+  const file = effective.file ?? {}
+  const [mirrorHooks, ...mirrorView] = checkMirror(stateConfig, settings)
+  const liveState = parseJsonSafe(readFileSafe(join(effective.stateDir, 'live-progress.json')))
+  checks.push(mirrorHooks!, ...checkDisplays({
+    config: stateConfig === null ? null : { ...stateConfig, tmux_mirror: file.tmux_mirror, live_progress: file.live_progress },
+    settings,
+    webhookToken: envText === null ? null : !!envValue(envText, 'TELEGRAM_WEBHOOK_TOKEN'),
+    liveKillSwitch: /^(0|false|no|off)$/i.test(envText === null ? '' : envValue(envText, 'TELEGRAM_LIVE_PROGRESS') ?? ''),
+    liveSwitchedOff: objectRecord(liveState) && liveState.switched_off === true,
+    policy: readDisplayPolicy(stateConfig, envText, launch?.workspace ?? opts.pluginDir),
+    pane: probeMirrorPane(stateConfig, envText, session),
+    fixCommand,
+  }), ...mirrorView)
+  // A known installation: one command registers every channel hook.
+  if (fixCommand !== null) {
+    for (const c of checks) {
+      if (c.status === 'warn' && (/^hook-/.test(c.id) || c.id === 'channel-reminder-hook' || c.id === 'mirror-hooks' || (c.id === 'settings-readable' && !existsSync(opts.settingsPath)))) c.fix = fixCommand
+    }
+  }
 
   // Permission policy lint (P1): the file the gate actually reads — path from
   // the gate hook command, else the workspace convention.
@@ -2955,36 +3242,14 @@ async function gatherChecks(opts: Options): Promise<{ checks: Check[]; version: 
   }
 
   // live session state (crash loop / auth / welcome hang / listening)
-  if (opts.tmuxSession) {
-    // Fleet convention since the Arthas migration: channel units run their
-    // tmux session on a DEDICATED socket named after the session
-    // (`tmux -L channel-<agent>`), so two Type=forking/launchd units never
-    // race on the default socket and env never bleeds between agents. The
-    // default-socket probe misses those sessions entirely (false
-    // «session not found» across the whole Mac fleet, 2026-06-09) — when it
-    // fails, retry on the convention socket before declaring the session dead.
-    let cap = probe('tmux', ['capture-pane', '-t', opts.tmuxSession, '-p', '-S', '-200'])
-    // Socket that answered ('' = default socket, null = none): the process checks below inspect the same one.
-    let liveSocket: string | null = cap.code === 0 ? '' : null
-    // code -1 = tmux could not run at all (not installed, not permitted, timed out): unknown, not «session dead».
-    const tmuxUnavailable = cap.code === -1
-    if (cap.code !== 0 && !tmuxUnavailable) {
-      // Prefer the REAL socket parsed from the matched unit (socket name and
-      // session name can differ — `-L channel-arthas … -s main` gave a false
-      // "session not found" when we only retried the convention socket).
-      const socketNames = [...new Set([unitAgent?.sockets[0], launchAgent?.sockets[0], opts.tmuxSession].filter((s): s is string => !!s))]
-      for (const sock of socketNames) {
-        const socketCap = probe('tmux', ['-L', sock, 'capture-pane', '-t', opts.tmuxSession, '-p', '-S', '-200'])
-        if (socketCap.code === 0) {
-          cap = socketCap
-          liveSocket = sock
-          break
-        }
-      }
-    }
+  if (opts.tmuxSession && session !== null) {
+    // The process checks below inspect the socket that answered.
+    const { cap, socket: liveSocket, unavailable: tmuxUnavailable } = session
     const text = `${cap.stdout}\n${cap.stderr}`
     if (tmuxUnavailable) {
       checks.push({ id: 'live-session', title: `Channel session ${opts.tmuxSession} alive`, status: 'skip', detail: 'tmux is not available to the doctor (not installed, not on PATH, or not permitted) — the session cannot be inspected' })
+    } else if (cap.code !== 0 && opts.notStarted) {
+      checks.push({ id: 'live-session', title: `Channel session ${opts.tmuxSession}`, status: 'info', detail: 'not started yet; start it, then run the doctor again without --not-started' })
     } else if (cap.code !== 0 || detectCrashLoop(text)) {
       checks.push({ id: 'live-session', title: `Channel session ${opts.tmuxSession} alive`, status: 'fail', detail: detectCrashLoop(text) ? 'tmux server gone — crash loop (claude exits, supervisor relaunches)' : 'tmux session not found', fix: 'stop the service, run claude by hand with a TTY to read the real error, fix it, then start' })
     } else if (detectAuthExpired(cap.stdout)) {
@@ -3043,7 +3308,18 @@ async function main(): Promise<void> {
     process.stderr.write(`${parsed.error}\n\n${USAGE}\n`)
     process.exit(2)
   }
-  const { checks, version } = await gatherChecks(parsed)
+  const usage = (error: string): never => {
+    process.stderr.write(`${error}\n`)
+    process.exit(2)
+  }
+  const adopted = adoptInstallation(parsed)
+  if ('error' in adopted) return usage(adopted.error)
+  const first = adopted.check === null ? [] : [adopted.check]
+  if (parsed.fix) {
+    if (adopted.installation === null) return usage('--fix needs an installation made by install.sh: pass --state-dir ~/.claude/channels/<agent>')
+    first.push(applyFix(adopted.installation))
+  }
+  const { checks, version } = await gatherChecks(parsed, adopted.installation, first)
   // Redact at the single output boundary so BOTH the text and JSON paths are safe.
   const safe = checks.map(redactCheck)
   if (parsed.json) {

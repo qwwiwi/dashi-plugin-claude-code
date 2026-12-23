@@ -16,7 +16,7 @@
 // channel.env is never copied (it holds the bot token).
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 import { probeInstallation } from './config-probe.js'
@@ -106,12 +106,15 @@ function main(argv: string[]): number {
   }
 
   if (argv.includes('--hooks')) {
-    if (existsSync(meta.settings)) copyFileSync(meta.settings, backupName(meta.settings))
+    const backup = existsSync(meta.settings) ? backupName(meta.settings) : null
+    if (backup !== null) copyFileSync(meta.settings, backup)
     const host = probe.webhookHost === '::1' ? '[::1]' : probe.webhookHost
     const child = spawnSync('bash', [join(import.meta.dir, 'install-hooks.sh'), '--settings', meta.settings, '--chat-id', probe.chat,
       '--webhook-url', `http://${host}:${probe.webhookPort}/hooks/agent`, '--agent-id', meta.agent],
     { env: { ...process.env, TELEGRAM_STATE_DIR: meta.stateDir, TELEGRAM_CONFIG_FILE: probe.configPath }, stdio: ['ignore', 'inherit', 'inherit'] })
     if (child.status !== 0) { console.error('display-defaults: hook registration failed'); return 1 }
+    // A second run changes nothing: do not pile up identical backups of our own.
+    if (backup !== null && readFileSync(backup).equals(readFileSync(meta.settings))) unlinkSync(backup)
   }
   return 0
 }
