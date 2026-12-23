@@ -14,13 +14,16 @@
 //     body, never the full tool input. One short message on failure paths
 //     is the maximum.
 //
-// The helper does not write or read any files; configuration lives in env:
+// The helper writes no files; configuration lives in env:
 //   TELEGRAM_WEBHOOK_URL     e.g. http://127.0.0.1:8089/hooks/agent
-//   TELEGRAM_WEBHOOK_TOKEN   bearer token configured on the plugin
+//   TELEGRAM_WEBHOOK_TOKEN   bearer token configured on the plugin; when unset it
+//                            is read from <TELEGRAM_STATE_DIR>/.env, as the plugin does
 //   TELEGRAM_HOOK_CHAT_ID    target Telegram chat id (string or numeric)
 //   TELEGRAM_HOOK_AGENT_ID   optional agent id (defaults to no agentId)
 //   TELEGRAM_HOOK_SOURCE     optional; `live` marks a live-message feeder
 //   TELEGRAM_HOOK_TIMEOUT_MS optional positive HTTP deadline (default 3000 ms)
+
+import { loadHookPassword } from '../src/preboot-env.js'
 
 export interface HookRequest {
   readonly url: string
@@ -149,7 +152,7 @@ async function main(): Promise<void> {
   }
 
   const req = buildHookRequest({
-    env: process.env,
+    env: loadHookPassword(process.env),
     hook: parsed as Record<string, unknown>,
   })
   if ('kind' in req && req.kind === 'error') {

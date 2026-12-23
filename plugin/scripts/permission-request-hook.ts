@@ -42,6 +42,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { validateLoopbackUrl, isConnectionRefused } from './ask-user-question-hook.js'
+import { loadHookPassword } from '../src/preboot-env.js'
 
 export const DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS = 300_000
 // Margin between the plugin's own timeout verdict and this script's abort, so
@@ -481,7 +482,7 @@ async function main(): Promise<void> {
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
     process.on(sig, () => stop.abort())
   }
-  const out = await runPermissionRequestHook({ raw, env: process.env, warn: warnStderr, stopSignal: stop.signal })
+  const out = await runPermissionRequestHook({ raw, env: loadHookPassword(process.env), warn: warnStderr, stopSignal: stop.signal })
   if (out.length > 0) process.stdout.write(out)
 }
 

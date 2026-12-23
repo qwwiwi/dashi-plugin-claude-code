@@ -44,6 +44,8 @@
 //   TELEGRAM_WEBHOOK_TOKEN  bearer token configured on the plugin
 //   ASK_USER_QUESTION_TIMEOUT_MS  optional override; default 300000 (5 min)
 
+import { loadHookPassword } from '../src/preboot-env.js'
+
 export interface AskHookEnvelope {
   readonly hook_event_name: 'PreToolUse'
   readonly session_id: string
@@ -481,7 +483,7 @@ async function main(): Promise<void> {
   }
 
   const built = buildAskRequest({
-    env: process.env,
+    env: loadHookPassword(process.env),
     hook: parsed as Record<string, unknown>,
   })
 

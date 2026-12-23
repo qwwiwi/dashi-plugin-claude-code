@@ -5,7 +5,7 @@
 
 import { readFileSync } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { join, resolve } from 'path'
 
 /**
  * State root used to find `.env` BEFORE loadConfig() can run. Matches the
@@ -39,4 +39,18 @@ export function loadEnvFile(envFile: string, env: NodeJS.ProcessEnv): void {
     if (key === undefined || value === undefined) continue
     if (env[key] === undefined) env[key] = value
   }
+}
+
+/**
+ * For the Claude Code hooks: fills an unset TELEGRAM_WEBHOOK_TOKEN from the same
+ * `<state>/.env` the server reads at boot. Only that key. Only with an explicit
+ * state directory: group-chat sessions are stripped of it on purpose and must
+ * not pick up the owner's password from the default place. A relative directory
+ * is relative to where Claude Code was started, not to where the session is now.
+ */
+export function loadHookPassword<T extends Record<string, string | undefined>>(env: T): T {
+  if (env.TELEGRAM_WEBHOOK_TOKEN !== undefined || !env.TELEGRAM_STATE_DIR) return env
+  const file: NodeJS.ProcessEnv = {}
+  loadEnvFile(resolve(env.CLAUDE_PROJECT_DIR || '.', prebootEnvFile(env)), file)
+  return file.TELEGRAM_WEBHOOK_TOKEN === undefined ? env : { ...env, TELEGRAM_WEBHOOK_TOKEN: file.TELEGRAM_WEBHOOK_TOKEN }
 }

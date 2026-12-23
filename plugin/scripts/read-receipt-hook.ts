@@ -32,6 +32,8 @@
 import { readFileSync, appendFileSync, writeFileSync, mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 
+import { loadHookPassword } from '../src/preboot-env.js'
+
 // ─────────────────────────────────────────────────────────────────────
 // Channel-block parsing. Tolerant of BOTH the JSON-escaped form found in a
 // transcript line (`message_id=\"28045\"`) and the raw form. Only telegram
@@ -348,7 +350,7 @@ async function main(): Promise<void> {
   // process.env carries no TELEGRAM_* (so the file supplies token/port/state),
   // while the main session's real env wins where both define a key.
   const fileVars = loadChannelEnvFile(process.env)
-  const env: Record<string, string | undefined> = { ...fileVars, ...process.env }
+  const env = loadHookPassword<Record<string, string | undefined>>({ ...fileVars, ...process.env })
 
   const config = resolveReactConfig(env)
   if ('kind' in config && config.kind === 'error') {

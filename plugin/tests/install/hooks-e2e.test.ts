@@ -1,7 +1,7 @@
 // The hook commands the installer writes, run by bash exactly as Claude Code
 // runs them, against the real receiver started from the generated config.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -51,15 +51,15 @@ async function installed() {
   if (handle === null) throw new Error('the generated config does not start the receiver')
   const hooks = (JSON.parse(readFileSync(settings, 'utf8')) as { hooks: Record<string, Array<{ marker?: string, hooks: Array<{ command: string }> }>> }).hooks
   // Asynchronous: the receiver lives in this process.
-  const fire = async (event: string, marker: string, env: Record<string, string> = launcher) => {
+  const fire = async (event: string, marker: string, env: Record<string, string> = launcher, cwd = root) => {
     const command = hooks[event]?.find((e) => e.marker === marker)?.hooks[0]?.command
     if (command === undefined) throw new Error(`no ${marker} hook for ${event}`)
     const payload = { session_id: 's', hook_event_name: event, transcript_path: '/t', cwd: workspace, tool_name: 'Bash', tool_input: { command: 'ls', description: 'List' }, tool_use_id: 'toolu_1', trigger: 'auto', tool_response: {}, prompt: 'hi', source: 'startup' }
-    const child = Bun.spawn(['bash', '-c', command], { env, stdin: new Blob([JSON.stringify(payload)]), stdout: 'pipe', stderr: 'pipe' })
+    const child = Bun.spawn(['bash', '-c', command], { cwd, env, stdin: new Blob([JSON.stringify(payload)]), stdout: 'pipe', stderr: 'pipe' })
     const err = await new Response(child.stderr).text(); await child.exited
     return err
   }
-  return { fire, launcher, settings, hooks, live, ordinary, compacts: () => compacts }
+  return { fire, launcher, settings, state, workspace, hooks, live, ordinary, compacts: () => compacts }
 }
 
 describe('generated hooks reach the receiver of the generated config', () => {
@@ -79,4 +79,42 @@ describe('generated hooks reach the receiver of the generated config', () => {
     expect(await f.fire('PreToolUse', 'other')).toContain('404')
     expect(f.live).toEqual([])
   })
+  test('the password only in the .env of the state directory: the hooks take it there, like the receiver', async () => {
+    const f = await installed()
+    const { TELEGRAM_WEBHOOK_TOKEN: password, ...without } = f.launcher
+    writeFileSync(join(f.state, '.env'), `TELEGRAM_WEBHOOK_TOKEN=${password}\nTELEGRAM_HOOK_CHAT_ID=666\n`, { mode: 0o600 })
+    for (const event of ['PreToolUse', 'PostToolUse', 'PreCompact']) expect([event, await f.fire(event, 'dashi-live-progress-hook', without)]).toEqual([event, ''])
+    expect(await f.fire('SessionStart', 'dashi-channel-hook', without)).toBe('')
+    expect(f.live).toHaveLength(2)
+    expect(readFileSync(f.settings, 'utf8')).not.toContain(password!)
+    // The environment wins, as it does for the receiver.
+    expect(await f.fire('PreToolUse', 'dashi-live-progress-hook', { ...without, TELEGRAM_WEBHOOK_TOKEN: 'wrong' })).toContain('401')
+    // A session without the state directory (a group chat is stripped of it) gets no password.
+    const { TELEGRAM_STATE_DIR: _state, ...stripped } = without
+    expect(await f.fire('PreToolUse', 'dashi-live-progress-hook', stripped)).toContain('missing TELEGRAM_WEBHOOK_TOKEN')
+    // A relative state directory is relative to the launch directory, wherever the session has moved since.
+    const nested = join(f.workspace, 'deep'); mkdirSync(nested, { recursive: true })
+    expect(await f.fire('PreToolUse', 'dashi-live-progress-hook', { ...without, TELEGRAM_STATE_DIR: '../state', CLAUDE_PROJECT_DIR: f.workspace }, nested)).toBe('')
+  })
+  test('the other hooks that talk to the plugin find it there too', async () => {
+    const f = await installed()
+    const { TELEGRAM_WEBHOOK_TOKEN: password, ...without } = f.launcher
+    writeFileSync(join(f.state, '.env'), `TELEGRAM_WEBHOOK_TOKEN=${password}\n`, { mode: 0o600 })
+    const transcript = join(f.workspace, 't.jsonl'); mkdirSync(f.workspace, { recursive: true })
+    writeFileSync(transcript, [{ type: 'user', message: { role: 'user', content: '<channel source="telegram" chat_id="123456" message_id="5" user="u" ts="1">hi</channel>' } }, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } }].map((l) => JSON.stringify(l)).join('\n') + '\n')
+    const payloads: Record<string, object> = {
+      'ask-user-question-hook.ts': { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 't1', tool_input: { questions: [{ question: 'Q?', header: 'H', multiSelect: false, options: [{ label: 'a', description: 'a' }, { label: 'b', description: 'b' }] }] } },
+      'permission-gate-hook.ts': { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 't2', tool_input: { command: 'git push origin main' } },
+      'permission-request-hook.ts': { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'ls' } },
+      'read-receipt-hook.ts': { hook_event_name: 'Stop', transcript_path: transcript },
+      'fallback-reply-hook.ts': { hook_event_name: 'Stop', transcript_path: transcript },
+    }
+    const origin = /TELEGRAM_WEBHOOK_URL='(http:\/\/[^/]+)/.exec(readFileSync(f.settings, 'utf8'))![1]!
+    for (const [script, payload] of Object.entries(payloads)) {
+      const env = { ...without, TELEGRAM_WEBHOOK_URL: origin, CHAT_ID: OWNER, PERMISSION_REQUEST_TIMEOUT_MS: '1000' }
+      const child = Bun.spawn([process.execPath, join(repo, 'plugin/scripts', script)], { cwd: f.workspace, env, stdin: new Blob([JSON.stringify({ session_id: 's', cwd: f.workspace, ...payload })]), stdout: 'pipe', stderr: 'pipe' })
+      const out = await new Response(child.stdout).text() + await new Response(child.stderr).text(); await child.exited
+      expect([script, out.includes('TELEGRAM_WEBHOOK_TOKEN') ? out : '']).toEqual([script, '']); expect(out).not.toContain(password!)
+    }
+  }, 30_000)
 })

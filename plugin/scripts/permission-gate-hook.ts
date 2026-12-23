@@ -46,6 +46,7 @@ import {
   type SecretPathAllowlist,
 } from '../src/security/permission-policy.js'
 import { validateLoopbackUrl, isConnectionRefused } from './ask-user-question-hook.js'
+import { loadHookPassword } from '../src/preboot-env.js'
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 120_000
 const HTTP_MARGIN_MS = 5_000
@@ -360,7 +361,7 @@ async function main(): Promise<void> {
     failClosed('stdin payload not an object; fail-closed')
     return
   }
-  const env = process.env
+  const env = loadHookPassword(process.env)
   const { policy, warning } = loadPolicy(resolvePolicyPath(env))
   if (warning) warn(warning)
   const scope = env.CHAT_ID && env.CHAT_ID.length > 0 ? env.CHAT_ID : 'main'

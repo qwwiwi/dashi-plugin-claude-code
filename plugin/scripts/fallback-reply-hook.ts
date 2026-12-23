@@ -75,6 +75,7 @@ import {
 // every other reply error is ambiguous (the send may have reached Telegram
 // before the client saw the error) and KEEPS the old suppression to avoid a
 // duplicate delivery. Imported from the guard so the two stay in lockstep.
+import { loadHookPassword } from '../src/preboot-env.js'
 import { ASK_GUARD_BLOCK_MARKER } from '../src/safety/ask-guard.js'
 import { TRUNCATION_MARKER, headForTruncation } from '../src/format/guest-layout.js'
 
@@ -698,7 +699,7 @@ async function main(): Promise<void> {
   // read-receipt-hook): the env-file supplies token/port when the process env
   // lacks them, while real process env wins where both define a key.
   const fileVars = loadChannelEnvFile(process.env)
-  const env: Record<string, string | undefined> = { ...fileVars, ...process.env }
+  const env = loadHookPassword<Record<string, string | undefined>>({ ...fileVars, ...process.env })
 
   // Bounded retry on empty extraction. Same race as stop-to-outbox.py: a reply
   // produced with extended thinking emits a [thinking] line first and the
