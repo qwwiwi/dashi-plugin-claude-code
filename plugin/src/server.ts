@@ -69,7 +69,7 @@ import { createStatusWidgetService, isStatusWidgetChatAllowed, type StatusWidget
 import { runStatusCommand } from './status/status-widget-runner.js'
 import { runShutdownSequence } from './shutdown-sequence.js'
 import { defaultTmuxExec } from './status/pane-capture.js'
-import { resolvePaneTarget } from './status/pane-target.js'
+import { resolvePaneTarget, verifyPaneTarget } from './status/pane-target.js'
 import { TaskRealityMirror } from './status/task-reality-mirror.js'
 import { SessionInfoStore } from './status/session-info.js'
 import { readLaunchModelId } from './status/launch-model.js'
@@ -611,12 +611,12 @@ const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePat
 // plugin runs in (status/pane-target.ts).
 let tmuxMirror: TmuxMirror | null = null
 if (config.tmux_mirror.enabled) {
-  const target = resolvePaneTarget(config.tmux_mirror)
+  const target = await verifyPaneTarget(resolvePaneTarget(config.tmux_mirror), defaultTmuxExec)
   const mirrorChatId = selectMirrorChat(config)
   if (mirrorChatId === '') {
     log.warn('tmux mirror enabled but no verified owner chat (set owner_chat_ids to your Telegram ID and keep it in allowed_chat_ids) — skipping')
   } else if (target === undefined) {
-    log.warn('tmux mirror enabled but no tmux pane to read (not started inside tmux, no pane_target, no AGENT_ID) — skipping')
+    log.warn('tmux mirror enabled but no verified tmux pane to read (not started inside tmux, no pane_target, and the session of this agent is absent or has several panes) — skipping')
   } else {
     log.info('tmux mirror configured', { pane_target: target.paneTarget, via: target.via })
     // Multichat gate: the mirror gates fail-closed against its own
@@ -680,9 +680,9 @@ function resolveTaskReconcilerEnabled(): boolean {
 let taskRealityMirror: TaskRealityMirror | undefined
 // Set further down, once the pane and the card relays exist.
 let dialogWatch: DialogWatch | undefined
-const reconcilerPane = resolveTaskReconcilerEnabled() ? resolvePaneTarget(config.tmux_mirror) : undefined
+const reconcilerPane = resolveTaskReconcilerEnabled() ? await verifyPaneTarget(resolvePaneTarget(config.tmux_mirror), defaultTmuxExec) : undefined
 if (resolveTaskReconcilerEnabled() && reconcilerPane === undefined) {
-  log.warn('task reality mirror enabled but no tmux pane to read — skipping')
+  log.warn('task reality mirror enabled but no verified tmux pane to read — skipping')
 }
 if (reconcilerPane !== undefined) {
   const ownerSet = new Set(hudOwnerChatIds.map(String))
