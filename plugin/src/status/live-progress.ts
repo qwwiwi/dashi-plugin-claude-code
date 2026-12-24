@@ -639,8 +639,11 @@ export class LiveProgress {
     subagent: boolean,
   ): void {
     const { toolName, toolInput, toolUseId } = event
+    if (isServiceCall(toolName)) return
     if (subagent) {
       // A helper's own tool calls make no lines: they count on its step.
+      // Channel tools are not its actions, as they are no steps of ours.
+      if (toolName.startsWith(CHANNEL_TOOL_PREFIX)) return
       const helper = this.lastHelperStep(chat.segment)
       if (helper !== undefined) {
         helper.subActions += 1
@@ -659,7 +662,6 @@ export class LiveProgress {
       return
     }
     if (QUIET_TOOL_NAMES.has(toolName) || QUIET_TOOL_PREFIXES.some((p) => toolName.startsWith(p))) return
-    if (isServiceCall(toolName)) return
     if (!this.isArmed(chat, event.turnId)) return
 
     const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
