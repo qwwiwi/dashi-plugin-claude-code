@@ -684,6 +684,21 @@ describe('service calls are not steps', () => {
     rig.live.handleEvent(OWNER, toolEnd(name, id))
   }
 
+  test('a helper\'s service calls are not counted on its step', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    rig.live.handleEvent(OWNER, toolStart('Agent', { description: 'Сверить цены', prompt: 'p' }, { toolUseId: 'a1' }))
+    // Every name but ToolSearch: a helper's lookups count as its actions.
+    SERVICE_CALLS.slice(1).forEach((name, i) => {
+      rig.live.handleEvent(OWNER, toolStart(name, {}, { toolUseId: `h${i}`, subagent: true }))
+    })
+    rig.live.handleEvent(OWNER, toolStart('Bash', { command: 'x' }, { toolUseId: 'h-bash', subagent: true }))
+    await rig.clock.advance(7_000)
+    expect(rig.api.texts()[rig.api.calls.length - 1]).toBe(
+      '<i>▸ Сверить цены · помощник: 1 действие</i>\n\n<i>работаю · 1 шаг · 6 сек</i>',
+    )
+  })
+
   test('a turn of service calls only opens no card', async () => {
     const rig = makeRig()
     rig.live.onOwnerMessage(OWNER)

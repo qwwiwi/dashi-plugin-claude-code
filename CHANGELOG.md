@@ -15,6 +15,29 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.1] — 2026-12-24
+
+The live progress message names each step in plain words and no longer lists calls
+that tell the owner nothing.
+
+### Changed
+- Steps have Russian labels: `Bash` and `Agent` use their Russian description; files,
+  search, tasks, skills and MCP tools (by known server or by the verb in the action
+  name) get fixed ones (#189).
+- Service calls (`owner_replied`, the acknowledgement of an agent's message) are not
+  steps: they are neither counted nor listed and open no message (#189).
+
+### Fixed
+- A deletion, a send or a payment no longer reads as a lookup. The `loore` and
+  documentation servers have a reading label for lookups only; a changing verb beats
+  `list` or `search` in the name; `issue`, `publish`, `pay`, `cancel`, `trash`,
+  `clear`, `revoke` and `topup` get a neutral label.
+- CRM and artifact servers name a deletion and a send; `agent-jobs` plan and outcome
+  lists are lookups.
+- A helper's service calls and channel calls no longer count as its actions.
+- A tool name with a line break no longer makes the name parser backtrack
+  quadratically.
+
 ## [1.7.0] — 2026-12-24
 
 The owner can decide that silence on a permission card allows the action. Off by default.

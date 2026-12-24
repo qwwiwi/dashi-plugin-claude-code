@@ -16,6 +16,7 @@ import {
   stepsCount,
   type LiveItem,
   type LiveSegmentView,
+  parseMcpTool,
 } from '../../src/status/live-renderer.js'
 
 const T0 = 1_000_000
@@ -312,7 +313,8 @@ describe('step label: every step says what happens', () => {
     ['mcp__aos-crm__get_contact', 'Смотрю карточку в CRM'],
     ['mcp__aos-crm__update_contact', 'Обновляю CRM'],
     ['mcp__aos-crm__do_thing', 'Работаю с CRM'],
-    ['mcp__loore__transcribe', 'Собираю данные через Loore'],
+    ['mcp__loore__web_read', 'Собираю данные через Loore'],
+    ['mcp__loore__transcribe', 'Работаю с Loore'],
     ['mcp__claude-artifacts__list_artifacts', 'Смотрю артефакты'],
     ['mcp__claude-artifacts__update_artifact', 'Обновляю артефакты'],
     ['mcp__claude-artifacts__publish', 'Работаю с артефактами'],
@@ -339,6 +341,7 @@ describe('step label: every step says what happens', () => {
     ['delete_all', 'Удаляю'],
     ['removeItem', 'Удаляю'],
     ['send_mail', 'Отправляю сообщение'],
+    ['get_send_status', 'Смотрю данные'],
     ['notify', 'Отправляю сообщение'],
     ['widget_target', 'Выполняю действие'],
     ['', 'Выполняю действие'],
@@ -368,5 +371,109 @@ describe('step label: every step says what happens', () => {
       expect(text).not.toContain('example')
       expect(text).not.toContain('private')
     }
+  })
+})
+
+describe('step label: a deletion, a send or a payment never reads as reading', () => {
+  const check = (cases: ReadonlyArray<[string, string]>): void => {
+    for (const [name, expected] of cases) expect([name, stepLabel(name, {})]).toEqual([name, expected])
+  }
+
+  test('loore: only a lookup is «collecting data»', () => {
+    check([
+      ['mcp__loore__delete_project', 'Работаю с Loore'],
+      ['mcp__loore__send_message', 'Работаю с Loore'],
+      ['mcp__loore__create_payment', 'Работаю с Loore'],
+    ])
+  })
+
+  test('a documentation server: only a lookup is «reading documentation»', () => {
+    check([
+      ['mcp__google-docs__delete_document', 'Удаляю'],
+      ['mcp__google_docs__send_document', 'Отправляю сообщение'],
+      ['mcp__google-docs__resolve_comment', 'Выполняю действие'],
+      ['mcp__google-docs__query_and_delete', 'Удаляю'],
+      ['mcp__plugin_context7_context7__resolve-library-id', 'Читаю документацию'],
+      ['mcp__some-docs__query', 'Читаю документацию'],
+    ])
+  })
+
+  test('a noun such as «list» or «search» does not turn a change into a lookup', () => {
+    check([
+      ['mcp__x__mailing_list_send', 'Отправляю сообщение'],
+      ['mcp__x__contact_list_delete', 'Удаляю'],
+      ['mcp__x__get_or_create_contact', 'Создаю'],
+      ['mcp__x__read_and_delete', 'Удаляю'],
+      // Either a removal or a list of removals: say neither.
+      ['mcp__x__list_remove', 'Выполняю действие'],
+      ['mcp__x__search_index_remove', 'Выполняю действие'],
+    ])
+  })
+
+  test('verbs without a label of their own stay neutral', () => {
+    for (const verb of ['issue', 'publish', 'pay', 'cancel', 'trash', 'clear', 'revoke', 'topup']) {
+      check([
+        [`mcp__x__item_list_${verb}`, 'Выполняю действие'],
+        [`mcp__loore__item_search_${verb}`, 'Работаю с Loore'],
+      ])
+    }
+  })
+
+  test('CRM and artifacts name a deletion and a send', () => {
+    check([
+      ['mcp__aos-crm__delete_person', 'Удаляю'],
+      ['mcp__aos-crm__send_message', 'Отправляю сообщение'],
+      ['mcp__claude-artifacts__remove_artifact', 'Удаляю'],
+    ])
+  })
+
+  test('mobile: deleting or sending a screenshot is not looking at it', () => {
+    check([
+      ['mcp__mobile__delete_screenshot', 'Работаю с телефоном'],
+      ['mcp__mobile__send_screenshot', 'Работаю с телефоном'],
+    ])
+  })
+
+  test('agent-jobs lists are lookups, not updates', () => {
+    check([
+      ['mcp__agent-jobs__milestone_list', 'Смотрю план работ'],
+      ['mcp__agent-jobs__job_outcome_list', 'Смотрю итоги джоб'],
+    ])
+  })
+
+  test('gbrain: a removal is neither a search nor a write to memory', () => {
+    check([
+      ['mcp__dashi-gbrain__recall_delete', 'Удаляю'],
+      ['mcp__dashi-gbrain-memory__memory_clear', 'Выполняю действие'],
+    ])
+  })
+
+  test('real tool names', () => {
+    check([
+      ['mcp__loore__feedback_send', 'Работаю с Loore'],
+      ['mcp__loore__start_balance_topup', 'Работаю с Loore'],
+      ['mcp__loore__tracking_remove', 'Работаю с Loore'],
+      ['mcp__loore__ig_search', 'Собираю данные через Loore'],
+      ['mcp__loore__web_read', 'Собираю данные через Loore'],
+      ['mcp__aos-crm__issue_payment_link', 'Работаю с CRM'],
+      ['mcp__aos-crm__reserve_contact', 'Работаю с CRM'],
+      ['mcp__aos-crm__get_person', 'Смотрю карточку в CRM'],
+      ['mcp__aos-crm__list_persons', 'Смотрю карточку в CRM'],
+      ['mcp__claude-artifacts__delete_artifact', 'Удаляю'],
+      ['mcp__claude-artifacts__publish_files', 'Работаю с артефактами'],
+      ['mcp__claude-artifacts__list_artifacts', 'Смотрю артефакты'],
+      ['mcp__agent-jobs__trash_move', 'Выполняю действие'],
+      ['mcp__agent-jobs__schedule_remove', 'Удаляю'],
+      ['mcp__agent-jobs__job_cancel', 'Выполняю действие'],
+      ['mcp__agent-jobs__milestone_list', 'Смотрю план работ'],
+    ])
+  })
+})
+
+describe('MCP tool name parsing', () => {
+  // Without the dot-all flag a trailing line break makes the match fail only
+  // after every «__» was retried: quadratic on a long name.
+  test('a line break in the name does not make the match backtrack', () => {
+    expect(parseMcpTool('mcp__server__act\n')).toEqual({ server: 'server', action: 'act\n' })
   })
 })

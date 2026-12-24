@@ -238,13 +238,15 @@ export interface McpToolName {
 }
 
 export function parseMcpTool(toolName: string): McpToolName | undefined {
-  const match = /^mcp__(.+?)__(.+)$/.exec(toolName)
+  // Dot-all: a line break in the name must not send the match back over every «__».
+  const match = /^mcp__(.+?)__(.+)$/s.exec(toolName)
   const server = match?.[1]
   const action = match?.[2]
   return server !== undefined && action !== undefined ? { server, action } : undefined
 }
 
-type Verb = 'read' | 'create' | 'update' | 'delete' | 'send'
+// `other` changes something but has no label of its own: it stays neutral.
+type Verb = 'read' | 'create' | 'update' | 'delete' | 'send' | 'other'
 
 const VERBS: ReadonlyMap<string, Verb> = new Map<string, Verb>([
   ['get', 'read'],
@@ -261,6 +263,14 @@ const VERBS: ReadonlyMap<string, Verb> = new Map<string, Verb>([
   ['remove', 'delete'],
   ['send', 'send'],
   ['notify', 'send'],
+  ['issue', 'other'],
+  ['publish', 'other'],
+  ['pay', 'other'],
+  ['cancel', 'other'],
+  ['trash', 'other'],
+  ['clear', 'other'],
+  ['revoke', 'other'],
+  ['topup', 'other'],
 ])
 
 const VERB_LABELS: Readonly<Record<Verb, string>> = {
@@ -269,6 +279,7 @@ const VERB_LABELS: Readonly<Record<Verb, string>> = {
   update: 'Обновляю',
   delete: 'Удаляю',
   send: 'Отправляю сообщение',
+  other: STEP_LABEL_UNKNOWN,
 }
 
 // `take_screenshot`, `query-docs`, `createRecord` → lower-case words.
@@ -280,13 +291,20 @@ function actionWords(action: string): string[] {
     .filter((word) => word.length > 0)
 }
 
-// The first verb in the name wins: `get_send_status` reads, it sends nothing.
+// A change must never pass for a lookup, so a changing verb beats a reading
+// word that may be a noun (`mailing_list_send`). The first changing verb wins.
 function actionVerb(words: ReadonlyArray<string>): Verb | undefined {
-  for (const word of words) {
-    const verb = VERBS.get(word)
-    if (verb !== undefined) return verb
-  }
-  return undefined
+  const verbs = words.map((word) => VERBS.get(word)).filter((verb): verb is Verb => verb !== undefined)
+  const change = verbs.find((verb) => verb !== 'read')
+  if (change === undefined) return verbs[0]
+  const first = words[0] ?? ''
+  if (VERBS.get(first) !== 'read') return change
+  // `get_or_create` does both.
+  if (words.includes('or') || words.includes('and')) return change
+  // `get_send_status` reads, it sends nothing.
+  if (first === 'get' || first === 'read') return 'read'
+  // `list_remove` is a removal or a list of removals: claim neither.
+  return 'other'
 }
 
 const AGENT_JOBS_LABELS: ReadonlyMap<string, string> = new Map([
@@ -301,9 +319,9 @@ const AGENT_JOBS_LABELS: ReadonlyMap<string, string> = new Map([
   ['check_mark', 'Отмечаю проверку'],
 ])
 
-function agentJobsLabel(action: string): string | undefined {
-  if (action.startsWith('job_outcome')) return 'Отмечаю итог джобы'
-  if (action.startsWith('milestone_')) return 'Обновляю план работ'
+function agentJobsLabel(action: string, verb: Verb | undefined): string | undefined {
+  if (action.startsWith('job_outcome')) return verb === 'read' ? 'Смотрю итоги джоб' : 'Отмечаю итог джобы'
+  if (action.startsWith('milestone_')) return verb === 'read' ? 'Смотрю план работ' : 'Обновляю план работ'
   return AGENT_JOBS_LABELS.get(action)
 }
 
@@ -313,27 +331,38 @@ function gbrainLabel(server: string, words: ReadonlyArray<string>): string | und
   const verb = actionVerb(words)
   if (words.includes('ack')) return 'Отмечаю письмо агента прочитанным'
   if (words.includes('notify')) return 'Пишу другому агенту'
-  if (server.endsWith('-recall') || words.includes('recall')) return 'Ищу в памяти'
+  const lookup = verb === undefined || verb === 'read'
+  if (lookup && (server.endsWith('-recall') || words.includes('recall'))) return 'Ищу в памяти'
   if (server.endsWith('-tasks') || words.includes('task') || words.includes('tasks')) {
     return verb === 'read' ? 'Смотрю задачи' : 'Обновляю задачи'
   }
   if (server.endsWith('-swarm') || words.includes('swarm')) {
     return verb === 'send' ? 'Пишу другому агенту' : undefined
   }
+  // A removal or a verb without a label: left to the generic verb labels.
+  if (verb === 'delete' || verb === 'other') return undefined
   return verb === 'read' ? 'Ищу в памяти' : 'Записываю в память'
 }
 
 // A server with a reading label, a writing label and one for anything else.
 function readWriteLabel(verb: Verb | undefined, read: string, write: string, other: string): string {
-  if (verb === undefined) return other
+  if (verb === undefined || verb === 'other') return other
+  if (verb === 'delete' || verb === 'send') return VERB_LABELS[verb]
   return verb === 'read' ? read : write
 }
 
 const DOCS_SERVER_RE = /(^|[-_])(docs|documentation|context7)($|[-_])/
 
+// A documentation server also edits documents: only a lookup is «reading».
+function isDocsLookup(action: string, words: ReadonlyArray<string>): boolean {
+  const verb = actionVerb(words)
+  if (verb !== undefined) return verb === 'read'
+  return words[0] === 'query' || words[0] === 'fetch' || action === 'resolve-library-id'
+}
+
 // Labels for the servers we know. General words only: the plugin is public.
 function knownServerLabel({ server, action }: McpToolName, words: ReadonlyArray<string>): string | undefined {
-  if (server === 'agent-jobs') return agentJobsLabel(action)
+  if (server === 'agent-jobs') return agentJobsLabel(action, actionVerb(words))
   if (server === 'dashi-gbrain' || server.startsWith('dashi-gbrain-')) return gbrainLabel(server, words)
   if (server === 'aos-crm') {
     return readWriteLabel(actionVerb(words), 'Смотрю карточку в CRM', 'Обновляю CRM', 'Работаю с CRM')
@@ -341,13 +370,18 @@ function knownServerLabel({ server, action }: McpToolName, words: ReadonlyArray<
   if (server === 'claude-artifacts') {
     return readWriteLabel(actionVerb(words), 'Смотрю артефакты', 'Обновляю артефакты', 'Работаю с артефактами')
   }
-  if (server === 'loore') return 'Собираю данные через Loore'
-  if (server === 'mobile') return words.includes('screenshot') ? 'Смотрю снимок' : 'Работаю с телефоном'
-  if (DOCS_SERVER_RE.test(server)) return 'Читаю документацию'
+  if (server === 'loore') return actionVerb(words) === 'read' ? 'Собираю данные через Loore' : 'Работаю с Loore'
+  if (server === 'mobile') {
+    const verb = actionVerb(words)
+    const looks = words.includes('screenshot') && (verb === undefined || verb === 'read')
+    return looks ? 'Смотрю снимок' : 'Работаю с телефоном'
+  }
+  if (DOCS_SERVER_RE.test(server) && isDocsLookup(action, words)) return 'Читаю документацию'
   return undefined
 }
 
-// Never the server or action name: a known server, else the verb, else generic.
+// Never the server or action name (the product name «Loore» aside): a known
+// server, else the verb, else generic.
 function mcpLabel(tool: McpToolName): string {
   const words = actionWords(tool.action)
   const known = knownServerLabel(tool, words)
