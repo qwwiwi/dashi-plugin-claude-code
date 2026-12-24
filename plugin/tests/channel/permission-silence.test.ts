@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { GrammyError } from 'grammy'
 
 import {
   getStatePaths,
@@ -25,35 +26,14 @@ import { createLogger } from '../../src/log.js'
 import { ensureStateDirs } from '../../src/state/store.js'
 import { createPermissionGateUi, type PermissionGateUi } from '../../src/telegram/permission-gate-ui.js'
 import { startWebhookServer, type WebhookServerHandle } from '../../src/webhook/server.js'
-import { buildConfirmRequest, mapConfirmResponse } from '../../scripts/permission-gate-hook.js'
+import { buildConfirmRequest, mapConfirmResponse, silenceAnnounced } from '../../scripts/permission-gate-hook.js'
 import { decisionFromAnswer, runPermissionRequestHook } from '../../scripts/permission-request-hook.js'
+import { Clock } from '../helpers/fake-clock.js'
 
 const BOT_TOKEN = '123456789:AAH-fake_test_token_with_at_least_thirty_chars'
 const WEBHOOK_TOKEN = 'wh_test_token_32_chars__________'
 const OWNER = 111222333
 const WAIT = 120_000
-
-class Clock {
-  t = 1_000_000
-  private jobs = new Set<{ at: number; fn: () => void }>()
-  now = (): number => this.t
-  schedule = (fn: () => void, ms: number): (() => void) => {
-    const job = { at: this.t + ms, fn }
-    this.jobs.add(job)
-    return () => { this.jobs.delete(job) }
-  }
-  advance(ms: number): void {
-    const end = this.t + ms
-    for (;;) {
-      const next = [...this.jobs].filter((j) => j.at <= end).sort((a, b) => a.at - b.at)[0]
-      if (!next) break
-      this.jobs.delete(next)
-      this.t = next.at
-      next.fn()
-    }
-    this.t = end
-  }
-}
 
 const log = createLogger('t-silence')
 
@@ -68,13 +48,15 @@ const ASK: PermissionGateSubmitInput = {
   limitMs: WAIT + 30_000,
 }
 
-function relayOn(clock: Clock, hears: () => boolean = () => true): PermissionGateRelay {
+type Prove = (signal: AbortSignal) => Promise<boolean>
+
+function relayOn(clock: Clock, prove: Prove = async () => true): PermissionGateRelay {
   return createPermissionGateRelay({
     log,
     now: clock.now,
     schedule: clock.schedule,
     defaultTimeoutMs: WAIT,
-    silenceAllow: { afterMs: WAIT, canHear: hears },
+    silenceAllow: { afterMs: WAIT, watch: () => prove },
   })
 }
 
@@ -147,9 +129,9 @@ describe('relay: silence', () => {
   })
 
   test('the channel cannot hear the owner when the time is over → timeout', async () => {
-    for (const hears of [() => false, () => { throw new Error('x') }]) {
+    for (const prove of [async () => false, async () => { throw new Error('x') }]) {
       const clock = new Clock()
-      const r = relayOn(clock, hears)
+      const r = relayOn(clock, prove)
       const { requestId, result } = r.submit(ASK)
       r.setTelegramMessageId(requestId!, 7)
       clock.advance(WAIT)
@@ -157,13 +139,64 @@ describe('relay: silence', () => {
     }
   })
 
-  test('an AskUserQuestion call is never answered by silence', async () => {
+  test('a question to the owner is never answered by silence; an MCP tool is an ordinary permission', async () => {
+    for (const [toolName, status] of [
+      ['AskUserQuestion', 'timeout'],
+      ['ExitPlanMode', 'timeout'],
+      ['EnterPlanMode', 'timeout'],
+      ['mcp__some__ask_owner', 'silence_allow'],
+    ] as const) {
+      const clock = new Clock()
+      const r = relayOn(clock)
+      const { requestId, result } = r.submit({ ...ASK, toolName })
+      r.setTelegramMessageId(requestId!, 7)
+      clock.advance(WAIT)
+      expect([toolName, (await result).status]).toEqual([toolName, status])
+    }
+  })
+
+  test('the proof has its own limit, inside the stated life of the hook', async () => {
     const clock = new Clock()
-    const r = relayOn(clock)
-    const { requestId, result } = r.submit({ ...ASK, toolName: 'AskUserQuestion' })
+    let signal: AbortSignal | undefined
+    const r = relayOn(clock, (s) => { signal = s; return new Promise(() => {}) })
+    // The full time fits, the proof after it does not.
+    const short = r.submit({ ...ASK, limitMs: WAIT + 11_000 })
+    expect(r.getPending(short.requestId!)?.silenceAllowMs).toBeUndefined()
+    const { requestId, result } = r.submit({ ...ASK, toolUseId: 'tu-2', limitMs: WAIT + 12_000 })
     r.setTelegramMessageId(requestId!, 7)
-    clock.advance(WAIT * 2)
+    clock.advance(WAIT + 9_999)
+    expect(r.isPending(requestId!)).toBe(true)
+    expect(signal!.aborted).toBe(false)
+    clock.advance(1)
     expect((await result).status).toBe('timeout')
+    expect(signal!.aborted).toBe(true)
+  })
+
+  test('Deny while the proof is being gathered wins', async () => {
+    const clock = new Clock()
+    let done!: (v: boolean) => void
+    const r = relayOn(clock, () => new Promise((res) => { done = res }))
+    const { requestId, result } = r.submit(ASK)
+    r.setTelegramMessageId(requestId!, 7)
+    clock.advance(WAIT + 1)
+    expect(r.answer(requestId!, 'deny')).toBe('deny')
+    done(true)
+    expect((await result).status).toBe('deny')
+  })
+
+  test('a step of the wall clock changes nothing: the relay counts monotonic time', () => {
+    const real = Date.now
+    const r = createPermissionGateRelay({ log, defaultTimeoutMs: WAIT, silenceAllow: { afterMs: WAIT, watch: () => async () => true } })
+    try {
+      const { requestId } = r.submit(ASK)
+      Date.now = () => real() + 3_600_000
+      r.setTelegramMessageId(requestId!, 7)
+      // Still counting towards the silence, not taken for a late delivery.
+      expect(r.getPending(requestId!)?.silenceAllowMs).toBe(WAIT)
+      r.cancel(ASK.toolUseId)
+    } finally {
+      Date.now = real
+    }
   })
 
   test('Deny one millisecond before the time wins; the timer then does nothing', async () => {
@@ -184,8 +217,8 @@ describe('relay: silence', () => {
     const { requestId, result } = r.submit(ASK)
     r.setTelegramMessageId(requestId!, 7)
     clock.advance(WAIT)
-    expect(r.answer(requestId!, 'deny')).toBe('idempotent')
     expect((await result).status).toBe('silence_allow')
+    expect(r.answer(requestId!, 'deny')).toBe('idempotent')
     expect(r.decisionFor(String(OWNER), 7)).toBe('silence_allow')
   })
 
@@ -300,7 +333,7 @@ describe('card, route and hook together', () => {
     }
     const cards: Card[] = []
     const edits: { messageId: number; text: string; keyboard?: InlineKeyboardLike }[] = []
-    const tg: { fail: boolean; hold?: Promise<void> } = { fail: false }
+    const tg: { fail: boolean; hold?: Promise<void>; proven: boolean; editErrors: unknown[] } = { fail: false, proven: true, editErrors: [] }
     let nextId = 100
     const api = {
       async sendMessage(_chat: string, text: string, o: { reply_markup?: InlineKeyboardLike }) {
@@ -311,18 +344,23 @@ describe('card, route and hook together', () => {
         return { message_id: messageId }
       },
       async editMessageText(_chat: string, messageId: number, text: string, o: { reply_markup?: InlineKeyboardLike }) {
+        const err = tg.editErrors.shift()
+        if (err) throw err
         edits.push({ messageId, text, ...(o.reply_markup ? { keyboard: o.reply_markup } : {}) })
       },
     } as unknown as TelegramApi
+    const pauses: number[] = []
+    const pauseUntil: { promise: Promise<void>; release: () => void } = { promise: Promise.resolve(), release: () => {} }
+    const pause = async (ms: number): Promise<void> => { pauses.push(ms); await pauseUntil.promise }
     const afterMs = resolveSilenceAllowMs(config)
     const relay = createPermissionGateRelay({
       log,
       now: clock.now,
       schedule: clock.schedule,
       defaultTimeoutMs: WAIT,
-      ...(afterMs !== undefined ? { silenceAllow: { afterMs, canHear: () => true } } : {}),
+      ...(afterMs !== undefined ? { silenceAllow: { afterMs, watch: () => async () => tg.proven } } : {}),
     })
-    const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [WEBHOOK_TOKEN] })
+    const ui = createPermissionGateUi({ config, log, telegramApi: api, relay, secrets: [WEBHOOK_TOKEN], pause })
     const h = await startWebhookServer(config, {
       mcpServer: { notification: async () => {} } as never,
       config,
@@ -338,7 +376,7 @@ describe('card, route and hook together', () => {
       TELEGRAM_WEBHOOK_TOKEN: WEBHOOK_TOKEN,
       TELEGRAM_WEBHOOK_PORT: String(h.port),
     }
-    return { clock, relay, ui, cards, edits, env, tg }
+    return { clock, relay, ui, cards, edits, env, tg, pauses, pauseUntil }
   }
 
   const envelope = (command = 'git push', extra: Record<string, unknown> = {}): string =>
@@ -395,8 +433,7 @@ describe('card, route and hook together', () => {
     expect(lines).toHaveLength(1)
     expect(lines[0]!.request_id).toMatch(/^[a-z]{5}$/)
     expect(lines[0]!.tool_name).toBe('Bash')
-    expect(String(lines[0]!.summary)).toStartWith('git push # token ')
-    expect(String(lines[0]!.summary).length).toBeLessThanOrEqual(200)
+    expect(lines[0]!.summary).toBe('git push')
     expect(Date.parse(String(lines[0]!.ts))).not.toBeNaN()
     expect(readFileSync(paths.logs.permission_gate, 'utf8')).not.toContain(WEBHOOK_TOKEN)
 
@@ -417,30 +454,111 @@ describe('card, route and hook together', () => {
     expect(journal().find((l) => l.status === 'silence_allow')!.summary).toBe('/work/a.txt')
   })
 
-  test('the journal hides values that are secret by name, not only by shape', async () => {
+  test('the journal keeps programs and subcommands, tool names and field names – never a value', async () => {
     const hx = await start('allow')
-    const word = 'hunter2x'
-    const calls: Record<string, unknown>[] = [
-      { tool_input: { command: `mysql --password=${word}` } },
-      { tool_input: { command: `mysql -p${word} db` } },
-      { tool_input: { command: `tool --api-key ${word}` } },
-      { tool_input: { command: `X_TOKEN='${word} two' run` } },
-      { tool_input: { command: `curl -u bob:${word} http://x.test` } },
-      { tool_input: { command: `git clone https://bob:${word}@x.test/r` } },
-      { tool_input: { command: `curl -H "Authorization: Basic ${word}" http://x.test` } },
-      { tool_name: 'mcp__crm__login', tool_input: { login: 'bob', password: word } },
+    const word = 'hunterx'
+    const calls: [Record<string, unknown>, string][] = [
+      [{ tool_input: { command: `sshpass -p ${word} ssh root@host uptime` } }, 'sshpass'],
+      [{ tool_input: { command: `echo ${word} | docker login -u bob --password-stdin` } }, 'echo; docker login'],
+      [{ tool_input: { command: `gh auth login --with-token <<< ${word}` } }, 'gh auth login; …'],
+      [{ tool_name: 'mcp__crm__login', tool_input: { login: 'bob', otp: word } }, 'login, otp'],
+      [{ tool_name: 'Edit', tool_input: { file_path: '/work/a.txt', old_string: word, new_string: word } }, '/work/a.txt'],
+      [{ tool_name: 'NotebookEdit', tool_input: { notebook_path: '/work/a.ipynb', new_source: word } }, '/work/a.ipynb'],
     ]
-    for (const [i, extra] of calls.entries()) {
+    for (const [i, [extra, summary]] of calls.entries()) {
       const run = runPermissionRequestHook({ raw: envelope('', extra), env: hx.env })
       await until(() => hx.cards.length === i + 1 && delivered(hx.relay, 1)(), `card ${i}`)
       hx.clock.advance(WAIT)
       expect(behavior(await run)).toBe('allow')
+      expect(journal().filter((l) => l.status === 'silence_allow')[i]!.summary).toBe(summary)
     }
-    const lines = journal().filter((l) => l.status === 'silence_allow')
-    expect(lines).toHaveLength(calls.length)
-    expect(JSON.stringify(lines)).not.toContain(word)
-    expect(lines[0]!.summary).toBe('mysql --password=***')
-    expect(lines[5]!.summary).toBe('git clone https://***@x.test/r')
+    expect(readFileSync(paths.logs.permission_gate, 'utf8')).not.toContain(word)
+  })
+
+  test('the closing edit fails once → one retry after a pause, no extra message', async () => {
+    const hx = await start('allow')
+    hx.tg.editErrors = [new Error('network')]
+    const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
+    await until(delivered(hx.relay, 1), 'the card')
+    hx.clock.advance(WAIT)
+    expect(behavior(await run)).toBe('allow')
+    await until(() => hx.edits.length === 1, 'the retry')
+    expect(hx.edits[0]!.text).toContain('Разрешено автоматически')
+    expect(hx.pauses).toEqual([5_000])
+    expect(hx.cards).toHaveLength(1)
+  })
+
+  test('both closing edits fail → one short new message with the verdict; retry_after is respected', async () => {
+    const hx = await start('allow')
+    const flood = { error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 40 } }
+    hx.tg.editErrors = [flood, flood]
+    const run = runPermissionRequestHook({ raw: envelope('git push hunterx'), env: hx.env })
+    await until(delivered(hx.relay, 1), 'the card')
+    hx.clock.advance(WAIT)
+    await run
+    await until(() => hx.cards.length === 2, 'the message')
+    expect(hx.cards[1]!.text).toBe('Запрос разрешения (Bash: git push). Разрешено автоматически: ответа не было 2 минуты')
+    expect(hx.cards[1]!.keyboard).toBeUndefined()
+    expect(hx.pauses).toHaveLength(2)
+    for (const p of hx.pauses) expect(p).toBeGreaterThan(40_000)
+    expect(hx.edits).toHaveLength(0)
+  })
+
+  test('the first edit arrived but its answer was lost: «not modified» on the retry is a success', async () => {
+    const hx = await start('allow')
+    const notModified = new GrammyError(
+      'x',
+      { ok: false, error_code: 400, description: 'Bad Request: message is not modified' },
+      'editMessageText',
+      {},
+    )
+    hx.tg.editErrors = [new Error('socket hang up'), notModified]
+    const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
+    await until(delivered(hx.relay, 1), 'the card')
+    hx.clock.advance(WAIT)
+    await run
+    await until(() => hx.tg.editErrors.length === 0, 'the retry')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(hx.cards).toHaveLength(1)
+  })
+
+  test('no proof → the hook gets its refusal before the edits, and a card that promised a permission is corrected', async () => {
+    const hx = await start('allow')
+    hx.tg.proven = false
+    hx.tg.editErrors = [new Error('network'), new Error('network')]
+    hx.pauseUntil.promise = new Promise((r) => { hx.pauseUntil.release = r })
+    const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
+    await until(delivered(hx.relay, 1), 'the card')
+    hx.clock.advance(WAIT)
+    expect(behavior(await run)).toBe('deny')
+    hx.pauseUntil.release()
+    await until(() => hx.cards.length === 2, 'the message')
+    expect(hx.cards[1]!.text).toContain('действие отклонено')
+  })
+
+  test('without the setting a failed closing edit stays one attempt', async () => {
+    const hx = await start('deny')
+    hx.tg.editErrors = [new Error('network')]
+    const run = runPermissionRequestHook({ raw: envelope(), env: hx.env })
+    await until(delivered(hx.relay, 1), 'the card')
+    hx.clock.advance(WAIT)
+    expect(behavior(await run)).toBe('deny')
+    expect(hx.pauses).toEqual([])
+    expect(hx.cards).toHaveLength(1)
+    expect(hx.edits).toHaveLength(0)
+  })
+
+  test('the plugin tells the gate hook whether silence may allow; anything else keeps the old margins', async () => {
+    for (const [setting, expected] of [['allow', true], ['deny', false], [undefined, false]] as const) {
+      const hx = await start(setting)
+      expect(await silenceAnnounced(hx.env)).toBe(expected)
+      expect(await silenceAnnounced({ ...hx.env, TELEGRAM_WEBHOOK_TOKEN: 'wrong' })).toBe(false)
+      await handle!.close()
+      handle = null
+      expect(await silenceAnnounced(hx.env)).toBe(false)
+    }
+    // Never sends the password off the machine.
+    expect(await silenceAnnounced({ TELEGRAM_WEBHOOK_URL: 'http://example.test', TELEGRAM_WEBHOOK_TOKEN: 'x' })).toBe(false)
   })
 
   test('deny or no setting: the refusal line, then a refusal', async () => {
@@ -451,7 +569,7 @@ describe('card, route and hook together', () => {
       expect(hx.cards[0]!.text.split('\n').at(-1)).toBe('Без ответа 2 минуты – не выполняю.')
       hx.clock.advance(WAIT)
       expect(behavior(await run)).toBe('deny')
-      expect(await press(hx.ui, hx.cards[0]!, 'allow')).toBe('Запрос уже закрыт: отклонено, ответа не было')
+      expect(await press(hx.ui, hx.cards[0]!, 'allow')).toBe('Запрос уже закрыт')
       expect(journal().some((l) => l.status === 'silence_allow')).toBe(false)
       await handle!.close()
       handle = null
@@ -500,7 +618,7 @@ describe('card, route and hook together', () => {
     const hx = await start('allow')
     let release!: () => void
     hx.tg.hold = new Promise((r) => { release = r })
-    const run = runPermissionRequestHook({ raw: envelope(), env: { ...hx.env, PERMISSION_REQUEST_TIMEOUT_MS: String(WAIT) } })
+    const run = runPermissionRequestHook({ raw: envelope(), env: { ...hx.env, PERMISSION_REQUEST_TIMEOUT_MS: String(WAIT + 20_000) } })
     await until(() => hx.cards.length === 1, 'the card')
     hx.clock.advance(60_000)
     release()
@@ -573,10 +691,11 @@ describe('card, route and hook together', () => {
 })
 
 describe('wiring of the running plugin', () => {
-  test('server.ts takes the setting from the config and trusts silence only while the poller is listening', async () => {
+  test('server.ts takes the setting from the config, the proof from the poller, and lets a failed press reach the poller', async () => {
     const src = await Bun.file(join(import.meta.dir, '..', '..', 'src', 'server.ts')).text()
     expect(src).toMatch(/const silenceAllowMs = resolveSilenceAllowMs\(config\)/)
-    expect(src).toMatch(/silenceAllow: \{ afterMs: silenceAllowMs, canHear: \(\) => poller\?\.isListening\(\) \?\? false \}/)
+    expect(src).toContain('silenceAllow: { afterMs: silenceAllowMs, watch: () => poller?.watchForPress() ?? (async () => false) }')
+    expect(src).toMatch(/pgate callback_query handler threw[^}]*\}\)[^}]*throw err/)
   })
 })
 
@@ -594,16 +713,25 @@ describe('hooks: only the explicit status allows', () => {
   const ask = { sessionId: 's', toolUseId: 't', toolName: 'Bash', preview: 'p', reason: 'r' }
 
   test('the gate hook outlives the card: its limit covers the wait plus the delivery, and it says so', () => {
-    const r = buildConfirmRequest({ ...ask, env })
+    const r = buildConfirmRequest({ ...ask, env, silenceMayAllow: true })
     if (!('url' in r)) throw new Error('expected a request')
     expect(r.httpTimeoutMs).toBeGreaterThanOrEqual(WAIT + 30_000)
     expect(JSON.parse(r.body)).toMatchObject({ timeout_ms: WAIT, limit_ms: r.httpTimeoutMs })
   })
 
   test('the gate hook ends before Claude Code stops it, whatever wait the environment asks for', () => {
-    const r = buildConfirmRequest({ ...ask, env: { ...env, PERMISSION_CONFIRM_TIMEOUT_MS: '86400000' } })
+    const r = buildConfirmRequest({ ...ask, env: { ...env, PERMISSION_CONFIRM_TIMEOUT_MS: '86400000' }, silenceMayAllow: true })
     if (!('url' in r)) throw new Error('expected a request')
     expect(r.httpTimeoutMs).toBeLessThan(600_000)
+  })
+
+  test('without the setting the gate hook keeps its old limits: 5 s on top of the wait, whatever the wait', () => {
+    for (const [wait, extra] of [[WAIT, {}], [900_000, { PERMISSION_CONFIRM_TIMEOUT_MS: '900000' }]] as const) {
+      const r = buildConfirmRequest({ ...ask, env: { ...env, ...extra } })
+      if (!('url' in r)) throw new Error('expected a request')
+      expect(r.httpTimeoutMs).toBe(wait + 5_000)
+      expect(JSON.parse(r.body)).toMatchObject({ timeout_ms: wait, limit_ms: wait + 5_000 })
+    }
   })
 
   test('the PermissionRequest hook tells its own limit', async () => {

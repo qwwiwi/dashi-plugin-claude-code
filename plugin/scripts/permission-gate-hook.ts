@@ -32,7 +32,7 @@
 //   TELEGRAM_PERMISSION_POLICY_PATH  policy.yaml path (default: workspace/chats/permission-policy.yaml)
 //   CLAUDE_WORKSPACE_DIR    workspace root (for the default policy path)
 //   CHAT_ID                 scope id for per-scope policy (default "main")
-//   PERMISSION_CONFIRM_TIMEOUT_MS  owner-tap wait, default 120000, at most 540000
+//   PERMISSION_CONFIRM_TIMEOUT_MS  owner-tap wait, default 120000; at most 540000 when silence may allow
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -51,11 +51,16 @@ import { validateLoopbackUrl, isConnectionRefused } from './ask-user-question-ho
 import { loadHookPassword } from '../src/preboot-env.js'
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 120_000
-// On top of the wait: the card has to be delivered first, and the owner's time
-// starts at the delivery when silence allows.
-const HTTP_MARGIN_MS = 30_000
+// The HTTP abort waits a little longer than the owner-tap timeout, so the relay's
+// clean timeout verdict wins over a cut connection.
+const HTTP_MARGIN_MS = 5_000
+// The same when silence may allow: the owner's time starts only at the delivery
+// of the card, and the plugin then needs up to 10 s to prove that no press is
+// still on its way.
+const SILENCE_HTTP_MARGIN_MS = 30_000
 // Claude Code stops this hook after 600 s (`timeout` of the settings entry), and
-// a stopped PreToolUse hook does not block the call: always answer before that.
+// a stopped PreToolUse hook does not block the call: when silence may allow,
+// always answer before that.
 const MAX_CONFIRM_TIMEOUT_MS = 540_000
 // Fail-safe (not fail-open): when no operator policy is loadable we fall back
 // to confirm-every-mutating-tool. The built-in hard-deny still applies, so
@@ -148,6 +153,45 @@ export function previewToolCall(toolName: string, toolInput: Record<string, unkn
   return ''
 }
 
+function relayOrigin(
+  base: string,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly origin: string } | { readonly reason: string } {
+  let origin: string
+  try {
+    const u = new URL(base)
+    origin = `${u.protocol}//${u.host}`
+  } catch {
+    return { reason: 'webhook URL not parseable' }
+  }
+  const loopback = validateLoopbackUrl(origin, env)
+  return loopback.ok ? { origin } : { reason: loopback.reason ?? 'loopback gate' }
+}
+
+const ANNOUNCE_LIMIT_MS = 2_000
+
+/**
+ * Asks the running plugin whether silence may allow there. No clear yes (an older
+ * plugin, an error, no answer in time) is a no, and the hook keeps the limits it
+ * always had; with those the plugin never answers silence with an allow.
+ */
+export async function silenceAnnounced(env: Readonly<Record<string, string | undefined>>): Promise<boolean> {
+  const { TELEGRAM_WEBHOOK_URL: base, TELEGRAM_WEBHOOK_TOKEN: token } = env
+  if (!base || !token) return false
+  const relay = relayOrigin(base, env)
+  if ('reason' in relay) return false
+  try {
+    const response = await fetch(`${relay.origin}/hooks/permission/silence`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(ANNOUNCE_LIMIT_MS),
+      redirect: 'manual',
+    })
+    return response.ok && ((await response.json()) as { may_allow?: unknown } | null)?.may_allow === true
+  } catch {
+    return false
+  }
+}
+
 export function buildConfirmRequest(args: {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly sessionId: string
@@ -155,8 +199,10 @@ export function buildConfirmRequest(args: {
   readonly toolName: string
   readonly preview: string
   readonly reason: string
+  /** What the running plugin said (silenceAnnounced). Changes the limits only. */
+  readonly silenceMayAllow?: boolean
 }): ConfirmRequest | BuildSkip {
-  const { env } = args
+  const { env, silenceMayAllow = false } = args
   const base = env.TELEGRAM_WEBHOOK_URL
   const token = env.TELEGRAM_WEBHOOK_TOKEN
   if (!base) return { kind: 'deny', reason: 'permission confirm unavailable: TELEGRAM_WEBHOOK_URL unset' }
@@ -165,24 +211,13 @@ export function buildConfirmRequest(args: {
   // The base may be a bare origin (http://127.0.0.1:8093) or already include
   // a path; normalize to the permission route. Validate loopback on the
   // origin so a misconfigured URL can't exfiltrate the bearer.
-  let origin: string
-  try {
-    const u = new URL(base)
-    origin = `${u.protocol}//${u.host}`
-  } catch {
-    return { kind: 'deny', reason: 'permission confirm unavailable: webhook URL not parseable' }
-  }
-  const loopback = validateLoopbackUrl(origin, env)
-  if (!loopback.ok) {
-    return { kind: 'deny', reason: `permission confirm unavailable: ${loopback.reason ?? 'loopback gate'}` }
-  }
-  const url = `${origin}/hooks/permission/request`
+  const relay = relayOrigin(base, env)
+  if ('reason' in relay) return { kind: 'deny', reason: `permission confirm unavailable: ${relay.reason}` }
+  const url = `${relay.origin}/hooks/permission/request`
 
-  const timeoutMs = Math.min(
-    parsePositiveInt(env.PERMISSION_CONFIRM_TIMEOUT_MS) ?? DEFAULT_CONFIRM_TIMEOUT_MS,
-    MAX_CONFIRM_TIMEOUT_MS,
-  )
-  const httpTimeoutMs = timeoutMs + HTTP_MARGIN_MS
+  const waitMs = parsePositiveInt(env.PERMISSION_CONFIRM_TIMEOUT_MS) ?? DEFAULT_CONFIRM_TIMEOUT_MS
+  const timeoutMs = silenceMayAllow ? Math.min(waitMs, MAX_CONFIRM_TIMEOUT_MS) : waitMs
+  const httpTimeoutMs = timeoutMs + (silenceMayAllow ? SILENCE_HTTP_MARGIN_MS : HTTP_MARGIN_MS)
   const body = JSON.stringify({
     session_id: args.sessionId,
     tool_use_id: args.toolUseId,
@@ -405,7 +440,8 @@ async function main(): Promise<void> {
   const preview = previewToolCall(toolName, ti)
   const reason = local.verdict?.reason ?? 'risky operation'
 
-  const built = buildConfirmRequest({ env, sessionId, toolUseId, toolName, preview, reason })
+  const silenceMayAllow = await silenceAnnounced(env)
+  const built = buildConfirmRequest({ env, sessionId, toolUseId, toolName, preview, reason, silenceMayAllow })
   if ('kind' in built) {
     warn(built.reason)
     emit(renderDeny(built.reason))

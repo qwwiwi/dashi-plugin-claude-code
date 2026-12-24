@@ -900,7 +900,7 @@ const permissionGateRelay = createPermissionGateRelay({
   log,
   defaultTimeoutMs: config.permission_gate.timeout_ms,
   ...(silenceAllowMs !== undefined
-    ? { silenceAllow: { afterMs: silenceAllowMs, canHear: () => poller?.isListening() ?? false } }
+    ? { silenceAllow: { afterMs: silenceAllowMs, watch: () => poller?.watchForPress() ?? (async () => false) } }
     : {}),
 })
 const permissionGateUi = createPermissionGateUi({
@@ -932,6 +932,8 @@ bot.on('callback_query:data', async ctx => {
       log.error('pgate callback_query handler threw', {
         error: err instanceof Error ? err.message : String(err),
       })
+      // The poller has to know that a press was lost: silence is no yes then.
+      throw err
     }
     return
   }

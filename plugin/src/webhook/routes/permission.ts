@@ -7,9 +7,10 @@ import { appendFileSync, mkdirSync } from 'fs'
 import { dirname } from 'path'
 
 import type { StatePaths } from '../../config.js'
-import { resolvePermissionGateAllowedUserIds } from '../../config.js'
+import { resolvePermissionGateAllowedUserIds, resolveSilenceAllowMs } from '../../config.js'
 import type { Logger } from '../../log.js'
 import { PermissionCancelRouteSchema, PermissionRequestRouteSchema, type PermissionRequestRoute } from '../../schemas.js'
+import { auditSummary } from '../../safety/audit-summary.js'
 import { maskSecrets, redactSecrets } from '../../safety/redact.js'
 import type { WebhookDeps } from '../server.js'
 import { silenceAllowedNote, type PermissionGateCardSource } from '../../telegram/permission-gate-ui.js'
@@ -25,30 +26,6 @@ const PERMISSION_REQUEST_BODY_LIMIT_BYTES = 1024 * 1024
 // request timeout, mirroring ASK_SOCKET_TIMEOUT_MARGIN_MS — the relay's clean
 // timeout verdict must win over a socket abort.
 const PERMISSION_SOCKET_TIMEOUT_MARGIN_MS = 15_000
-
-const MAX_SUMMARY = 160
-
-// The shared redaction knows secrets by their shape. A line that stays in a file
-// also loses whatever is secret by its name or place; hiding too much is fine.
-const SECRET_BY_PLACE: ReadonlyArray<readonly [RegExp, string]> = [
-  [/:\/\/[^\s/@]+@/g, '://***@'],
-  [/(\s(?:-u|--user)[\s=]+)\S+/g, '$1***'],
-  [/(\s-p)[^\s-]\S*/g, '$1***'],
-  [
-    /([\w-]*(?:pass|pwd|token|secret|api[-_]?key|credential|auth)[\w-]*["']?(?:\s*[=:]\s*|\s+))(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s"',}]+)/gi,
-    '$1***',
-  ],
-]
-
-// What was allowed, in one short line for the audit: the command, or the file
-// without its content. Secrets are hidden first, the cut comes after.
-function auditSummary(payload: PermissionRequestRoute, redact: (text: string) => string): string {
-  const whole = payload.full_text ?? payload.preview
-  const isFile = ['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(payload.tool_name)
-  const what = isFile ? whole.split('\n', 1)[0]! : whole
-  const safe = SECRET_BY_PLACE.reduce((t, [re, to]) => t.replace(re, to), redact(what))
-  return Array.from(safe.replace(/\s+/g, ' ').trim()).slice(0, MAX_SUMMARY).join('')
-}
 
 // Append-only audit JSONL for the permission-gate route. Mirrors
 // writeAskAuditEvent; failures are swallowed (audit loss must never block a
@@ -218,7 +195,9 @@ export async function handlePermissionRequest(
     ...(verdict.status === 'silence_allow' && sentMessageId !== undefined
       ? {
           tool_name: label(payload.tool_name),
-          summary: auditSummary(payload, deps.redact ?? ((t) => redactSecrets(t, webhookToken ? [webhookToken] : []))),
+          summary: (deps.redact ?? ((t) => redactSecrets(t, webhookToken ? [webhookToken] : [])))(
+            auditSummary(payload.tool_name, payload.full_text ?? payload.preview),
+          ),
         }
       : {}),
   })
@@ -260,19 +239,26 @@ export async function handlePermissionRequest(
           .catch(() => {})
       }
       return
-    case 'timeout':
+    case 'timeout': {
+      const timedOut = (): void =>
+        answer({
+          status: 'timeout',
+          reason: verdict.reason ?? `no tap in ${effectiveTimeoutMs}ms`,
+          timeout_ms: effectiveTimeoutMs,
+        })
+      // A card that promised a permission is closed with a retry, which may take
+      // longer than the hook waits: the hook gets its answer first.
+      const answerFirst = card?.silenceAllowMs !== undefined
+      if (answerFirst) timedOut()
       // Strip the stale keyboard so a late tap can't resolve a future request.
       if (sentMessageId !== undefined && permissionUi.clearKeyboard) {
         await permissionUi
           .clearKeyboard(chatId, sentMessageId, 'Истёк: ответа не было, действие отклонено', card)
           .catch(() => {})
       }
-      answer({
-        status: 'timeout',
-        reason: verdict.reason ?? `no tap in ${effectiveTimeoutMs}ms`,
-        timeout_ms: effectiveTimeoutMs,
-      })
+      if (!answerFirst) timedOut()
       return
+    }
     case 'deny':
     case 'pass_through':
     case 'idempotent':
@@ -280,6 +266,21 @@ export async function handlePermissionRequest(
       answer({ status: 'deny', reason: verdict.reason ?? 'denied' })
       return
   }
+}
+
+// GET /hooks/permission/silence — the gate hook asks, before its request, whether
+// silence may allow in this running plugin. Only then does it stay alive longer.
+// The answer changes how long the hook waits and nothing else: the verdict is
+// still the relay's.
+export function handlePermissionSilence(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: WebhookDeps,
+  webhookToken: string | undefined,
+): void {
+  if (!authGate(req, res, webhookToken)) return
+  const { config } = deps
+  reply(res, 200, { may_allow: config.permission_gate.enabled && resolveSilenceAllowMs(config) !== undefined })
 }
 
 // POST /hooks/permission/cancel — the hook withdraws its own pending request.

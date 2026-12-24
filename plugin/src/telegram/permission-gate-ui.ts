@@ -28,10 +28,12 @@ import type { AppConfig } from '../config.js'
 import type { Logger } from '../log.js'
 import type { TelegramApi, InlineKeyboardLike } from '../channel/tools.js'
 import type { PendingPermissionGate, PermissionGateRelay, PermissionGateStatus } from '../channel/permission-gate-relay.js'
-import { resolvePermissionGateAllowedUserIds } from '../config.js'
+import { resolvePermissionGateAllowedUserIds, resolveSilenceAllowMs } from '../config.js'
 import { isShortId } from '../channel/short-id.js'
 import { programSpans } from '../safety/program-words.js'
-import { maskSecrets, type MaskedText } from '../safety/redact.js'
+import { auditSummary } from '../safety/audit-summary.js'
+import { maskSecrets, redactSecrets, type MaskedText } from '../safety/redact.js'
+import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import { waitText } from '../dialogs/ui.js'
 
 const CALLBACK_RE = /^pgate:(allow|deny):([a-km-z]{5})$/
@@ -64,7 +66,7 @@ export interface PgateCallbackContext {
 // What the card needs from a request (pending or already settled).
 export type PermissionGateCardSource = Pick<
   PendingPermissionGate,
-  'toolName' | 'reason' | 'preview' | 'description' | 'fullText' | 'source' | 'cwd' | 'flags'
+  'toolName' | 'reason' | 'preview' | 'description' | 'fullText' | 'source' | 'cwd' | 'flags' | 'silenceAllowMs'
 >
 
 export interface PermissionGateCard {
@@ -98,6 +100,18 @@ export interface PermissionGateUiDeps {
   relay: PermissionGateRelay
   // Exact values to hide, the same list the safe Telegram wrapper has.
   secrets: ReadonlyArray<string>
+  /** Test seam for the pause before a closing edit is repeated. */
+  pause?: (ms: number) => Promise<void>
+}
+
+// Between two attempts to say how a card ended, unless Telegram names a longer one.
+const CLOSE_RETRY_PAUSE_MS = 5_000
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+function pauseFor(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.min(ms, MAX_TIMER_MS)).unref()
+  })
 }
 
 // How much of the command / path the card itself shows. Anything longer is
@@ -336,6 +350,8 @@ export function pgateContextOf(ctx: {
 
 export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGateUi {
   const { config, log, telegramApi, relay, secrets } = deps
+  const pause = deps.pause ?? pauseFor
+  const silenceMayAllow = resolveSilenceAllowMs(config) !== undefined
 
   // Ship the whole redacted text as a .txt document; returns its message id.
   async function sendFullText(chatId: string, requestId: string, fullText: string): Promise<number> {
@@ -417,11 +433,12 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
   }
 
   // The pressed card belongs to no open request (decided, expired, or sent by an
-  // earlier run of the plugin): say what was decided, when this run knows it,
-  // and take its buttons off.
+  // earlier run of the plugin): say so and take its buttons off. Where silence
+  // may allow, «closed» alone does not tell whether the action ran, so the popup
+  // says what was decided, when this run knows it.
   async function rejectClosed(ctx: PgateCallbackContext): Promise<void> {
     const { chatId, messageId } = ctx.callbackQuery
-    const decided = chatId !== undefined && messageId !== undefined
+    const decided = silenceMayAllow && chatId !== undefined && messageId !== undefined
       ? relay.decisionFor(String(chatId), messageId)
       : undefined
     const how = decided !== undefined ? DECISION_TOAST[decided] : undefined
@@ -526,14 +543,40 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
     // With the request at hand the card keeps its content, so the owner can
     // still see WHAT expired or was closed.
     const head = request !== undefined ? buildPermissionGateCard(request, secrets).html : TITLE
-    await telegramApi
-      .editMessageText(chatId, messageId, `${head}\n\n<b>${escapeHtml(note)}</b>`, {
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: [] },
-      })
-      .catch((err) => {
+    // Returns the error of a failed edit, undefined when the card says it.
+    const edit = async (): Promise<unknown> => {
+      try {
+        await telegramApi.editMessageText(chatId, messageId, `${head}\n\n<b>${escapeHtml(note)}</b>`, {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [] },
+        })
+        return undefined
+      } catch (err) {
         log.warn('permission_gate clearKeyboard failed', { error: err instanceof Error ? err.message : String(err) })
+        // «not modified»: an earlier attempt arrived, only its answer was lost.
+        return classifyEditError(err).kind === 'benign' ? undefined : (err ?? new Error('unknown'))
+      }
+    }
+    const pauseAfter = (err: unknown): Promise<void> => {
+      const c = classifyEditError(err)
+      return pause(Math.max(CLOSE_RETRY_PAUSE_MS, c.kind === 'flood' ? ((c.retryAfterSec ?? 0) + 1) * 1000 : 0))
+    }
+    const first = await edit()
+    // A card that promised a permission must not stay without its verdict: one
+    // more attempt, then a message of its own. Any other card promised a refusal.
+    if (first === undefined || request?.silenceAllowMs === undefined) return
+    await pauseAfter(first)
+    const second = await edit()
+    if (second === undefined) return
+    await pauseAfter(second)
+    const what = auditSummary(request.toolName, request.fullText ?? request.preview)
+    const text = `Запрос разрешения (${request.toolName}${what.length > 0 ? `: ${what}` : ''}). ${note}`
+    await telegramApi.sendMessage(chatId, redactSecrets(text, secrets), {}).catch((err) => {
+      log.warn('permission_gate verdict not delivered', {
+        message_id: messageId,
+        error: err instanceof Error ? err.message : String(err),
       })
+    })
   }
 
   return { sendPrompt, handlePgateCallback, clearKeyboard }

@@ -26,20 +26,27 @@ The owner can decide that silence on a permission card allows the action. Off by
   sleeps, irreversible actions pass too**; deny rules of `settings.json`, hard denies
   of the gate and other blocking hooks still win. Set it in `config.json` of the
   channel only (no tool, command or environment variable), read once at start.
-- Silence allows only when Telegram accepted the card, the full time passed since then,
-  no button was pressed and updates from Telegram are arriving. Everything else (not
-  delivered, plugin down or restarted, an error, a withdrawn request) is a refusal.
+- Silence allows only when Telegram accepted the card, the full time passed since then
+  and the plugin then proved that no press is waiting: one more round of updates that
+  started after the deadline came back and was handled completely, within 10 seconds.
+  A press found by that round wins. Everything else (no connection, a 409 from another
+  consumer or a webhook, a flood wait longer than the 10 seconds, an update that failed,
+  not delivered, plugin down or restarted, an error, a withdrawn request) is a refusal.
+- Silence never answers a question to the owner: AskUserQuestion, ExitPlanMode and
+  EnterPlanMode stay refusals. An MCP tool is an ordinary permission.
 - The card says what silence will do, and after the wait «Разрешено автоматически:
-  ответа не было 2 минуты». One line per automatic permission in
-  `logs/permission-gate.jsonl` (`"status":"silence_allow"`).
+  ответа не было 2 минуты». A failed closing edit is repeated once, then a short message
+  tells the verdict. One line per automatic permission in `logs/permission-gate.jsonl`
+  (`"status":"silence_allow"`): programs and subcommands, a file path or the names of
+  the input fields, never a value.
 
 ### Changed
-- A press on a decided card says what was decided, for example «Запрос уже закрыт:
-  отклонено, ответа не было».
-- The permission-gate hook gives up 30 s after its wait (was 5 s), waits at most
-  9 minutes, and its `settings.json` entry has `timeout: 600`: Claude Code never stops
-  it before it has answered. An installed entry gets the key on the next
-  `install-hooks.sh --permission-gate`.
+- With `"allow"` only: a press on a decided card says what was decided, for example
+  «Запрос уже закрыт: разрешено автоматически, ответа не было»; the permission-gate
+  hook gives up 30 s after its wait (otherwise 5 s, as before) and waits at most
+  9 minutes. The hook asks the running plugin first (`GET /hooks/permission/silence`).
+- The gate's `settings.json` entry names its limit, `timeout: 600`. An installed entry
+  gets the key on the next `install-hooks.sh --permission-gate`.
 
 ### Fixed
 - The same permission request posted twice while the first card was still being sent

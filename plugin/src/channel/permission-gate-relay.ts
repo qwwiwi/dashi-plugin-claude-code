@@ -29,8 +29,9 @@
 // "allow"` (deps.silenceAllow). THIS file is the only place that decides
 // "silence means allow", and it says so with a status of its own,
 // `silence_allow`. It takes all of: the setting, a card Telegram accepted, the
-// full time counted from that delivery, a channel that can hear the owner at
-// that moment, and a hook that is still waiting. Anything less is a `timeout`.
+// full time counted from that delivery, proof gathered AFTER that time that no
+// press is waiting in Telegram's queue, and a hook that is still there. Anything
+// less is a `timeout`. A press that arrives during the proof still decides.
 
 import { createHash } from 'crypto'
 
@@ -101,6 +102,8 @@ export interface PendingPermissionGate {
   _fingerprint: string
   /** The asking hook is gone after this moment. */
   _aliveUntil: number
+  /** Set together with silenceAllowMs. */
+  _proveNoPress?: (signal: AbortSignal) => Promise<boolean>
   _settled: boolean
   _cancelTimer: (() => void) | null
   _resolve: (result: PermissionGateResult) => void
@@ -117,8 +120,12 @@ export interface PermissionGateSubmitted {
 export interface SilenceAllow {
   /** The owner's time to refuse, counted from the delivery of the card. */
   afterMs: number
-  /** False when an answer of the owner might not reach us right now. */
-  canHear: () => boolean
+  /**
+   * Called when the request opens. The result is called after the owner's time is
+   * over and says whether every press made until then has reached us; when the
+   * signal fires, the proof has taken too long.
+   */
+  watch: () => (signal: AbortSignal) => Promise<boolean>
 }
 
 export interface PermissionGateRelayDeps {
@@ -166,9 +173,14 @@ const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_COMPLETED_TTL_MS = 60_000
 // The verdict has to reach the hook before the hook gives up.
 const ANSWER_MARGIN_MS = 2_000
+// How long the proof after the owner's time may take. Together with the owner's
+// time it has to fit into the stated life of the hook.
+const PROOF_LIMIT_MS = 10_000
 const MAX_DECISIONS = 500
-// A question to the owner is not a permission: silence never answers it.
-const NEVER_ON_SILENCE: ReadonlySet<string> = new Set(['AskUserQuestion'])
+// A question to the owner is not a permission, silence never answers it: a choice
+// of options, the approval of a plan, the consent to start planning. Only Claude
+// Code's own tools can be known by name; an MCP tool is an ordinary permission.
+const NEVER_ON_SILENCE: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode'])
 
 function scheduleTimeout(fn: () => void, ms: number): () => void {
   const timer = setTimeout(fn, ms)
@@ -179,7 +191,8 @@ function scheduleTimeout(fn: () => void, ms: number): () => void {
 
 export function createPermissionGateRelay(deps: PermissionGateRelayDeps): PermissionGateRelay {
   const log = deps.log
-  const now = deps.now ?? (() => Date.now())
+  // Monotonic: a step of the wall clock must not stretch or shorten a deadline.
+  const now = deps.now ?? (() => performance.now())
   const defaultTimeoutMs = deps.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
   const completedTtlMs = deps.completedTtlMs ?? DEFAULT_COMPLETED_TTL_MS
   const schedule = deps.schedule ?? scheduleTimeout
@@ -229,12 +242,37 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     settle(req, { status: 'timeout', requestId: req.requestId, toolUseId: req.toolUseId, reason })
   }
 
-  function ownerCanAnswer(silence: SilenceAllow): boolean {
-    try {
-      return silence.canHear()
-    } catch {
-      return false
+  // The owner's time is over. Allow only with the proof; the request stays open
+  // meanwhile, so a press found by the last round settles it first.
+  async function decideOnSilence(req: PendingPermissionGate, waitMs: number): Promise<void> {
+    const ctl = new AbortController()
+    const giveUp = (): void => {
+      if (!req._settled) {
+        log.warn('permission_gate silence not trusted: no proof that every press has arrived', { request_id: req.requestId })
+      }
+      settleTimeout(req, 'no answer, and no proof that one could have arrived from Telegram; fail-closed')
     }
+    const cancelLimit = schedule(() => {
+      ctl.abort()
+      giveUp()
+    }, PROOF_LIMIT_MS)
+    let proven = false
+    try {
+      proven = (await req._proveNoPress?.(ctl.signal)) === true
+    } catch (err) {
+      log.warn('permission_gate proof of silence failed', { error: err instanceof Error ? err.message : String(err) })
+    }
+    cancelLimit()
+    if (!proven || now() > req._aliveUntil) {
+      giveUp()
+      return
+    }
+    settle(req, {
+      status: 'silence_allow',
+      requestId: req.requestId,
+      toolUseId: req.toolUseId,
+      reason: `no answer for ${waitMs}ms; allowed by the owner's setting`,
+    })
   }
 
   function setTelegramMessageId(requestId: string, messageId: number): void {
@@ -245,7 +283,7 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     if (silenceAllow === undefined || req.silenceAllowMs === undefined || !first) return
     const waitMs = req.silenceAllowMs
     const deadline = now() + waitMs
-    if (!Number.isInteger(messageId) || messageId <= 0 || deadline > req._aliveUntil) {
+    if (!Number.isInteger(messageId) || messageId <= 0 || deadline + PROOF_LIMIT_MS > req._aliveUntil) {
       // No proof of delivery, or the hook would be gone before the full time is
       // over: this request stays on the timer of submit(), which refuses.
       delete req.silenceAllowMs
@@ -253,19 +291,7 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     }
     req.expiresAt = deadline
     req._cancelTimer?.()
-    req._cancelTimer = schedule(() => {
-      if (!ownerCanAnswer(silenceAllow)) {
-        log.warn('permission_gate silence not trusted: updates from Telegram are not arriving', { request_id: requestId })
-        settleTimeout(req, 'no answer, and the channel could not receive one from Telegram; fail-closed')
-        return
-      }
-      settle(req, {
-        status: 'silence_allow',
-        requestId,
-        toolUseId: req.toolUseId,
-        reason: `no answer for ${waitMs}ms; allowed by the owner's setting`,
-      })
-    }, waitMs)
+    req._cancelTimer = schedule(() => void decideOnSilence(req, waitMs), waitMs)
   }
 
   function submit(input: PermissionGateSubmitInput): PermissionGateSubmitted {
@@ -356,8 +382,9 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
       silenceAllow !== undefined &&
       input.toolUseId.length > 0 &&
       !NEVER_ON_SILENCE.has(input.toolName) &&
-      createdAt + silenceAllow.afterMs <= req._aliveUntil
+      createdAt + silenceAllow.afterMs + PROOF_LIMIT_MS <= req._aliveUntil
     ) {
+      req._proveNoPress = silenceAllow.watch()
       req.silenceAllowMs = silenceAllow.afterMs
     }
 

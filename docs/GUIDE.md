@@ -306,7 +306,7 @@ bash plugin/scripts/install-hooks.sh \
 
 Normally silence is a refusal: no answer within the wait, and the action does not run. Every installation works this way until its owner changes the setting.
 
-`on_silence: "allow"` turns that around: no answer within the wait, and the agent gets the permission. It covers **every** «Нужно твоё разрешение» message (the gate and Claude Code's own dialogs alike), with no exceptions by kind of action.
+`on_silence: "allow"` turns that around: no answer within the wait, and the agent gets the permission. It covers **every** «Нужно твоё разрешение» message (the gate and Claude Code's own dialogs alike), with no exceptions by kind of action. Only the agent's questions to you are not covered, see below.
 
 > **The risk.** While you sleep, travel or have no connection, irreversible actions pass too: deleted files, sent messages, a deploy, a payment. They cannot be undone later. Switch it on only if an idle agent costs you more than such a mistake. Put whatever must never run into `permissions.deny` of `settings.json`: those rules still win.
 
@@ -320,22 +320,24 @@ Normally silence is a refusal: no answer within the wait, and the action does no
 
 **Switch off:** set `"deny"` or remove the key, and restart the channel.
 
-**Silence allows** only when all of this is true: Telegram accepted the message and returned its id; the full wait has passed since then; no button was pressed; and at that moment the plugin is receiving updates from Telegram, so a press would have arrived.
+**Silence allows** only when all of this is true: Telegram accepted the message and returned its id; the full wait has passed since then; no button was pressed; and after that the plugin asked Telegram once more and received everything that was waiting there. So a press that got stuck on the way is found and counts. This last check usually takes a moment, at most 10 seconds.
 
-**Still a refusal:** the message was not delivered, or too late; the plugin is down or restarted while waiting; the connection to Telegram is lost; an error or an unreadable answer; a withdrawn request; too much of the call is hidden as a secret. A typo in `on_silence`, or a wait under 10 seconds or over an hour, is a refusal as well, as if the setting were absent.
+**Still a refusal:** the message was not delivered, or too late; the plugin is down or restarted while waiting; the connection to Telegram is lost and the last check does not succeed within 10 seconds; another program reads the same bot's updates or a webhook is set on the bot (Telegram answers 409); Telegram asked the plugin to wait longer than that; a message or press of that time could not be handled; an error or an unreadable answer; a withdrawn request; too much of the call is hidden as a secret. A typo in `on_silence`, or a wait under 10 seconds or over an hour, is a refusal as well, as if the setting were absent.
 
-**What you see.** The last line of the message is «Не ответишь за 2 минуты – разрешу сам.» After the wait: «Разрешено автоматически: ответа не было 2 минуты». «Отклонить» works until the last second. A later press changes nothing, and its popup says what was decided. Only a button is an answer: the word "no" in the chat does not close the message.
+**What you see.** The last line of the message is «Не ответишь за 2 минуты – разрешу сам.» After the wait: «Разрешено автоматически: ответа не было 2 минуты». «Отклонить» works until the last second, and during the last check too. A later press changes nothing, and its popup says what was decided. If the message cannot be updated after two attempts, a short new message tells the verdict. Only a button is an answer: the word "no" in the chat does not close the message.
 
-**Journal.** Every automatic permission is one line with `"status":"silence_allow"` in `logs/permission-gate.jsonl` of the state directory: time, tool, a short summary without secrets, request id.
+**Journal.** Every automatic permission is one line with `"status":"silence_allow"` in `logs/permission-gate.jsonl` of the state directory: time, tool, request id and a short summary. For a shell command that is the programs and their subcommands (`git push`), for a file its path, for other tools the names of the input fields. Arguments and values are not written.
 
 **Another wait.** The hook has to outlive the message. When you raise `timeout_ms`:
 
 - the gate is ready for the default 2 minutes; for more, add `PERMISSION_CONFIRM_TIMEOUT_MS=` with the same number to `channel.env` (at most `540000`, 9 minutes);
 - the hook for Claude Code's dialogs waits 5 minutes. From 4 and a half minutes up, register it again with `--permission-request-timeout-ms`, 30 seconds above the wait.
 
-If the hook waits less, silence stays a refusal, and the message says so.
+The hook needs at least 12 seconds on top of the wait: 10 for the last check and 2 for the answer, plus the time to deliver the message. If it has less, silence stays a refusal, and the message says so.
 
-**What it does not touch.** The agent's questions with options (AskUserQuestion) and the questions about autonomy and mandates work as before: silence there is never a yes. The deny rules of `settings.json`, the gate's hard denies and other blocking hooks still win.
+**What it does not touch.** The agent's questions to you: options to choose from (AskUserQuestion), the approval of a plan (ExitPlanMode), the consent to start planning (EnterPlanMode), and the questions about autonomy and mandates. Silence there is never a yes. A tool of a connected MCP server counts as an ordinary action, even if it asks you something.
+
+**Without the setting** nothing changes: the same texts and the same waiting times as before. The deny rules of `settings.json`, the gate's hard denies and other blocking hooks still win.
 
 **Who can switch it on.** Whoever can edit `config.json` or the launch environment of the channel, and restart it. There is no tool, chat command or environment variable for this setting. Known limit: an agent that writes files as the same system user can technically edit `config.json` too, and the setting works after a restart. The plugin does not protect against that. Running the agent as a separate user helps, and so does a `permissions.deny` rule for writing that file (shell commands get around the latter).
 

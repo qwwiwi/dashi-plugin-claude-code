@@ -41,7 +41,7 @@ import type { TaskMirror } from '../status/task-mirror.js'
 import type { InboundWatcher } from '../telegram/watcher.js'
 import { handleAskAnswer, handleAskRequest } from './routes/ask.js'
 import { handleFallbackReply } from './routes/fallback-reply.js'
-import { handlePermissionCancel, handlePermissionRequest } from './routes/permission.js'
+import { handlePermissionCancel, handlePermissionSilence, handlePermissionRequest } from './routes/permission.js'
 import { handleReact } from './routes/react.js'
 import { ASK_SOCKET_TIMEOUT_MARGIN_MS, bearerEquals, chatIdAllowed, reply } from './routes/shared.js'
 
@@ -393,6 +393,10 @@ async function handleRequest(
   // feature gate (config.permission_gate.enabled), then submit + long-wait.
   if (method === 'POST' && path === '/hooks/permission/request') {
     await handlePermissionRequest(req, res, deps, webhookToken)
+    return
+  }
+  if (method === 'GET' && path === '/hooks/permission/silence') {
+    handlePermissionSilence(req, res, deps, webhookToken)
     return
   }
   if (method === 'POST' && path === '/hooks/permission/cancel') {

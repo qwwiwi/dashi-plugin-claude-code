@@ -77,11 +77,23 @@ type GetUpdatesFn = (params: {
   offset?: number
   timeout: number
   allowed_updates?: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
-}) => Promise<Update[]>
+}, signal?: AbortSignal) => Promise<Update[]>
+
+/**
+ * Asks for proof that no press of the owner is waiting in Telegram's queue.
+ * True only when a round of updates that STARTED after this call came back and
+ * was handled completely, and nothing was lost since the watch began. False when
+ * that is impossible, or when `signal` fires first: the caller owns the limit.
+ */
+export type ProveNoPress = (signal: AbortSignal) => Promise<boolean>
+
+interface ProofWaiter {
+  readonly finish: (proven: boolean) => void
+}
 
 const LONG_POLL_TIMEOUT_SEC = 25
-// A healthy round ends within the long poll; past this the connection is dead.
-const LISTENING_MAX_AGE_MS = 40_000
+// The most updates Telegram returns at once: after a full batch more may wait.
+const FULL_BATCH = 100
 const MAX_409_ATTEMPTS = 8
 const MAX_401_ATTEMPTS = 3
 const BACKOFF_CAP_MS = 15_000
@@ -428,10 +440,13 @@ export class TelegramPoller {
   private readonly deps: PollerDeps
   private readonly getUpdates: GetUpdatesFn
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
-  private readonly now: () => number
   private stopping = false
-  // When the last round ended with every update handled; 0 = not listening.
-  private caughtUpAt = 0
+  // Updates that failed or may have gone to another consumer: each one could
+  // have been a press.
+  private lostUpdates = 0
+  private readonly proofWaiters = new Set<ProofWaiter>()
+  // The getUpdates call in flight and the waiters it is a proof for.
+  private request: { readonly ctl: AbortController; readonly serves: ReadonlyArray<ProofWaiter> } | undefined
   private offset: number | undefined
   private readonly stopCtl = new AbortController()
   private runningLoop: Promise<void> | undefined
@@ -443,16 +458,14 @@ export class TelegramPoller {
       // Test seam: replace the backoff sleep so retry-loop tests don't pay
       // real wall-clock time (1+2+…+7s adds 28s to the 409 fatal test).
       sleep?: (ms: number, signal: AbortSignal) => Promise<void>
-      now?: () => number
     },
   ) {
     this.deps = deps
     this.offset = readUpdateOffset(deps.statePaths)
     this.sleepFn = overrides?.sleep ?? sleep
-    this.now = overrides?.now ?? Date.now
     // Default: real grammY API. Test seam: override.
     this.getUpdates = overrides?.getUpdates
-      ?? ((params): Promise<Update[]> => {
+      ?? ((params, signal): Promise<Update[]> => {
         // grammY's getUpdates signature accepts a single options object;
         // we shape ours to match.
         const options: {
@@ -462,7 +475,9 @@ export class TelegramPoller {
         } = { timeout: params.timeout }
         if (params.offset !== undefined) options.offset = params.offset
         if (params.allowed_updates !== undefined) options.allowed_updates = params.allowed_updates
-        return deps.bot.api.getUpdates(options)
+        // grammY types its signal after its own Node shim; at run time it takes
+        // the standard one.
+        return deps.bot.api.getUpdates(options, signal as Parameters<Bot['api']['getUpdates']>[1])
       })
   }
 
@@ -495,12 +510,38 @@ export class TelegramPoller {
     await this.runningLoop
   }
 
-  /**
-   * True while a press of the owner would reach us: updates keep arriving and
-   * none is waiting behind one that is still being handled.
-   */
-  isListening(): boolean {
-    return !this.stopping && this.caughtUpAt > 0 && this.now() - this.caughtUpAt <= LISTENING_MAX_AGE_MS
+  /** Starts watching for lost updates; the result asks for the proof itself. */
+  watchForPress(): ProveNoPress {
+    const lostBefore = this.lostUpdates
+    return async (signal) => (await this.nextRoundHandled(signal)) && this.lostUpdates === lostBefore
+  }
+
+  // The loop stays the only caller of getUpdates: it is told to drop a long poll
+  // that nobody can trust any more and to run a short round instead. A back-off
+  // is never cut short, so retry_after holds; the proof waits or fails. Updates
+  // of a dropped request are not confirmed, Telegram sends them again.
+  private nextRoundHandled(signal: AbortSignal): Promise<boolean> {
+    if (this.stopping || signal.aborted) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const waiter: ProofWaiter = {
+        finish: (proven) => {
+          this.proofWaiters.delete(waiter)
+          signal.removeEventListener('abort', onAbort)
+          resolve(proven)
+        },
+      }
+      const onAbort = (): void => {
+        waiter.finish(false)
+        const { request } = this
+        // A short round that hangs for nobody is a dead connection: let it go.
+        if (request?.serves.includes(waiter) && !request.serves.some((w) => this.proofWaiters.has(w))) {
+          request.ctl.abort()
+        }
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.proofWaiters.add(waiter)
+      if (this.request?.serves.length === 0) this.request.ctl.abort()
+    })
   }
 
   /**
@@ -512,6 +553,7 @@ export class TelegramPoller {
     if (!this.stopCtl.signal.aborted) {
       this.stopCtl.abort()
     }
+    for (const waiter of [...this.proofWaiters]) waiter.finish(false)
     if (this.runningLoop) {
       try {
         await this.runningLoop
@@ -608,19 +650,27 @@ export class TelegramPoller {
     let floodCounter = 0
 
     while (!this.stopping) {
+      // Whoever waits for a proof now is served by the round that starts here.
+      const serves = [...this.proofWaiters]
+      const ctl = new AbortController()
       try {
         const getUpdatesParams: {
           offset?: number
           timeout: number
           allowed_updates: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
         } = {
-          timeout: LONG_POLL_TIMEOUT_SEC,
+          timeout: serves.length > 0 ? 0 : LONG_POLL_TIMEOUT_SEC,
           allowed_updates: ALLOWED_UPDATES,
         }
         if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
-        const updates = await this.getUpdates(getUpdatesParams)
-        this.caughtUpAt = 0
+        this.request = { ctl, serves }
+        let updates: Update[]
+        try {
+          updates = await this.getUpdates(getUpdatesParams, ctl.signal)
+        } finally {
+          this.request = undefined
+        }
 
         // Success — reset error counters.
         attempt = 0
@@ -632,6 +682,7 @@ export class TelegramPoller {
           if (this.stopping) break
           const v = validateUpdate(update)
           if (!v.ok) {
+            this.lostUpdates++
             log.error('update failed Zod validation — dead-letter, advancing offset', {
               update_id: v.update_id,
               error: v.error,
@@ -655,6 +706,7 @@ export class TelegramPoller {
           try {
             await this.deps.onUpdate(update as Update)
           } catch (err) {
+            this.lostUpdates++
             log.error('handler error — dead-letter, advancing offset', {
               update_id: v.update_id,
               error: err instanceof Error ? err.message : String(err),
@@ -673,15 +725,20 @@ export class TelegramPoller {
           this.offset = v.update_id + 1
           writeUpdateOffset(this.deps.statePaths, this.offset)
         }
-        this.caughtUpAt = this.now()
+        if (!this.stopping && updates.length < FULL_BATCH) {
+          for (const waiter of serves) waiter.finish(true)
+        }
       } catch (err) {
-        this.caughtUpAt = 0
         if (this.stopping) return
+        // Our own cut of the long poll, not a failure: the short round is next.
+        if (ctl.signal.aborted && serves.length === 0 && !(err instanceof GrammyError)) continue
         const cls = classifyError(err)
         attempt++
 
         if (cls.kind === 'conflict') {
           conflict401Counter++
+          // Whoever else reads the queue may have taken a press with it.
+          this.lostUpdates++
           if (conflict401Counter >= MAX_409_ATTEMPTS) {
             log.error('409 Conflict persists — another poller owns the token; giving up', {
               attempts: conflict401Counter,
