@@ -69,7 +69,7 @@ describe('events of another turn (N1)', () => {
     rig.live.handleEvent(OWNER, bash('Проверить состояние сервера', 'toolu_a'))
     await rig.clock.advance(10_000)
     expect(lastText(rig)).toContain('1 шаг')
-    expect(lastText(rig)).not.toContain('×')
+    expect(lastText(rig)).not.toContain('(2)')
     // The duplicate start after the end did not reopen the step.
     expect(lastText(rig)).not.toContain('▸')
   })

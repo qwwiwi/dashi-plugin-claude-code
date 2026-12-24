@@ -109,7 +109,7 @@ describe('working view (mock A, owner-approved look)', () => {
       items: [{ kind: 'step', label: 'Правлю файл', state: 'done', count: 3, subActions: 0 }, step('Проверяю сервер', 'running')],
     }
     expect(renderWorking(view, T0 + 10_000)).toBe(
-      '<blockquote expandable><b>3 шага</b>\n✓ Правлю файл ×3</blockquote>\n<i>▸ Проверяю сервер</i>\n\n<i>работаю · 4 шага · 10 сек</i>',
+      '<blockquote expandable><b>3 шага</b>\n✓ Правлю файл (3)</blockquote>\n<i>▸ Проверяю сервер</i>\n\n<i>работаю · 4 шага · 10 сек</i>',
     )
   })
 
@@ -265,5 +265,108 @@ describe('step label: a human step, never a command or a path', () => {
   test('an unknown tool gets the generic label, never its name or input', () => {
     expect(stepLabel('mcp__some-server__do_thing', { id: 'abc-123', path: '/x' })).toBe('Выполняю действие')
     expect(stepLabel('BrandNewTool', { description: 'Проверяю сервер' })).toBe('Выполняю действие')
+  })
+})
+
+describe('step label: every step says what happens', () => {
+  const label = (name: string, input: Record<string, unknown> = {}): string => stepLabel(name, input)
+
+  test('reading and searching tools have their own labels', () => {
+    expect(label('Read', { file_path: '/srv/app/config.ts' })).toBe('Читаю файл')
+    expect(label('Read', {})).toBe('Читаю файл')
+    expect(label('Read', { file_path: 42 })).toBe('Читаю файл')
+    for (const file of ['/tmp/a.png', '/tmp/b.JPG', '/tmp/c.jpeg', '/tmp/d.webp', '/tmp/e.gif', '/tmp/f.heic']) {
+      expect(label('Read', { file_path: file })).toBe('Смотрю снимок')
+    }
+    expect(label('Read', { file_path: '/tmp/png/notes.md' })).toBe('Читаю файл')
+    expect(label('Grep', { pattern: 'x' })).toBe('Ищу в файлах')
+    expect(label('Glob', { pattern: '**/*' })).toBe('Ищу в файлах')
+    expect(label('ToolSearch', { query: 'x' })).toBe('Подключаю инструменты')
+  })
+
+  const known: Array<[string, string]> = [
+    ['mcp__agent-jobs__job_start', 'Запускаю джобу'],
+    ['mcp__agent-jobs__job_result', 'Читаю отчёт джобы'],
+    ['mcp__agent-jobs__job_list', 'Смотрю, как идут джобы'],
+    ['mcp__agent-jobs__job_status', 'Смотрю, как идут джобы'],
+    ['mcp__agent-jobs__job_stop', 'Ставлю джобу на паузу'],
+    ['mcp__agent-jobs__job_resume', 'Продолжаю джобу'],
+    ['mcp__agent-jobs__job_outcome', 'Отмечаю итог джобы'],
+    ['mcp__agent-jobs__job_outcome_set', 'Отмечаю итог джобы'],
+    ['mcp__agent-jobs__milestone_add', 'Обновляю план работ'],
+    ['mcp__agent-jobs__memory_search', 'Ищу в памяти'],
+    ['mcp__agent-jobs__memory_write', 'Записываю в память'],
+    ['mcp__agent-jobs__notify_owner', 'Отправляю сообщение'],
+    ['mcp__agent-jobs__check_mark', 'Отмечаю проверку'],
+    ['mcp__dashi-gbrain-recall__recall', 'Ищу в памяти'],
+    ['mcp__dashi-gbrain-swarm__notify', 'Пишу другому агенту'],
+    ['mcp__dashi-gbrain-swarm__ack', 'Отмечаю письмо агента прочитанным'],
+    ['mcp__dashi-gbrain-swarm__list_my_pending', 'Смотрю данные'],
+    ['mcp__dashi-gbrain-tasks__task_done', 'Обновляю задачи'],
+    ['mcp__dashi-gbrain-tasks__task_list', 'Смотрю задачи'],
+    ['mcp__dashi-gbrain-memory__memory_write', 'Записываю в память'],
+    ['mcp__dashi-gbrain-memory__memory_search', 'Ищу в памяти'],
+    ['mcp__dashi-gbrain__swarm_notify', 'Пишу другому агенту'],
+    ['mcp__dashi-gbrain__task_create', 'Обновляю задачи'],
+    ['mcp__dashi-gbrain__recall', 'Ищу в памяти'],
+    ['mcp__aos-crm__get_contact', 'Смотрю карточку в CRM'],
+    ['mcp__aos-crm__update_contact', 'Обновляю CRM'],
+    ['mcp__aos-crm__do_thing', 'Работаю с CRM'],
+    ['mcp__loore__transcribe', 'Собираю данные через Loore'],
+    ['mcp__claude-artifacts__list_artifacts', 'Смотрю артефакты'],
+    ['mcp__claude-artifacts__update_artifact', 'Обновляю артефакты'],
+    ['mcp__claude-artifacts__publish', 'Работаю с артефактами'],
+    ['mcp__mobile__mobile_take_screenshot', 'Смотрю снимок'],
+    ['mcp__mobile__mobile_click_on_screen', 'Работаю с телефоном'],
+    ['mcp__plugin_context7_context7__query-docs', 'Читаю документацию'],
+    ['mcp__some-docs__fetch', 'Читаю документацию'],
+  ]
+  test('tools of known MCP servers', () => {
+    for (const [name, expected] of known) expect([name, label(name)]).toEqual([name, expected])
+  })
+
+  const byVerb: Array<[string, string]> = [
+    ['get_item', 'Смотрю данные'],
+    ['list_items', 'Смотрю данные'],
+    ['read-page', 'Смотрю данные'],
+    ['searchItems', 'Смотрю данные'],
+    ['create_item', 'Создаю'],
+    ['add_item', 'Создаю'],
+    ['item_start', 'Создаю'],
+    ['set_value', 'Обновляю'],
+    ['item_update', 'Обновляю'],
+    ['edit_item', 'Обновляю'],
+    ['delete_all', 'Удаляю'],
+    ['removeItem', 'Удаляю'],
+    ['send_mail', 'Отправляю сообщение'],
+    ['notify', 'Отправляю сообщение'],
+    ['widget_target', 'Выполняю действие'],
+    ['', 'Выполняю действие'],
+  ]
+  test('an unknown server is labelled by the verb of the action', () => {
+    for (const [action, expected] of byVerb) {
+      expect([action, label(`mcp__very_long_server_name__${action}`)]).toEqual([action, expected])
+    }
+  })
+
+  test('an unknown action of a known server falls back to the verb too', () => {
+    expect(label('mcp__agent-jobs__get_something')).toBe('Смотрю данные')
+    expect(label('mcp__agent-jobs__frobnicate')).toBe('Выполняю действие')
+  })
+
+  test('names that match object internals stay generic strings', () => {
+    for (const name of ['constructor', 'toString', '__proto__', 'mcp__constructor__constructor', 'mcp__x', 'mcp__']) {
+      expect(label(name)).toBe('Выполняю действие')
+    }
+  })
+
+  test('the arguments, the server and the action never reach a label', () => {
+    const input = { file_path: '/srv/private/key.pem', query: 'token=abc', url: 'https://internal.example.com' }
+    for (const [name] of known) {
+      const text = label(name, input)
+      expect(text).not.toContain('mcp__')
+      expect(text).not.toContain('example')
+      expect(text).not.toContain('private')
+    }
   })
 })
