@@ -454,7 +454,7 @@ describe('what the message may contain', () => {
     await rig.clock.advance(7_000)
     const last = rig.api.calls[rig.api.calls.length - 1]!
     expect('text' in last ? last.text : '').toBe(
-      '<blockquote expandable><b>3 шага</b>\n✓ Правлю файл ×3</blockquote>\n\n<i>работаю · 3 шага · 6 сек</i>',
+      '<blockquote expandable><b>3 шага</b>\n✓ Правлю файл (3)</blockquote>\n\n<i>работаю · 3 шага · 6 сек</i>',
     )
   })
 
@@ -667,4 +667,65 @@ test('LiveProgress works without a state file (nothing persisted, nothing thrown
   await flushMicrotasks()
   await live.recoverOrphans()
   expect(api.methods()).toEqual(['sendMessage'])
+})
+
+describe('service calls are not steps', () => {
+  const SERVICE_CALLS = [
+    'ToolSearch',
+    'mcp__agent-jobs__owner_replied',
+    'mcp__dashi-gbrain-swarm__ack',
+    'mcp__dashi-gbrain__swarm_ack',
+    'mcp__dashi-channel__reply',
+  ]
+
+  // A started and finished call.
+  function run(rig: Rig, name: string, id: string): void {
+    rig.live.handleEvent(OWNER, toolStart(name, {}, { toolUseId: id }))
+    rig.live.handleEvent(OWNER, toolEnd(name, id))
+  }
+
+  test('a turn of service calls only opens no card', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    SERVICE_CALLS.forEach((name, i) => run(rig, name, `s${i}`))
+    await rig.clock.advance(60_000)
+    rig.live.handleEvent(OWNER, STOP)
+    await rig.clock.advance(60_000)
+    expect(rig.api.calls).toHaveLength(0)
+  })
+
+  test('they are neither counted nor listed, and equal steps around them stay one line', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    run(rig, 'mcp__agent-jobs__job_list', 'a1')
+    // Every service call but the reply, which closes the segment.
+    SERVICE_CALLS.slice(0, -1).forEach((name, i) => run(rig, name, `s${i}`))
+    run(rig, 'mcp__agent-jobs__job_status', 'a2')
+    run(rig, 'mcp__agent-jobs__job_list', 'a3')
+    await rig.clock.advance(7_000)
+    const working = rig.api.texts()[rig.api.calls.length - 1]!
+    expect(working).toBe(
+      '<blockquote expandable><b>3 шага</b>\n✓ Смотрю, как идут джобы (3)</blockquote>\n\n<i>работаю · 3 шага · 6 сек</i>',
+    )
+
+    rig.live.handleEvent(OWNER, STOP)
+    await rig.clock.advance(7_000)
+    const folded = rig.api.calls[rig.api.calls.length - 1]!
+    expect(folded.method).toBe('editRichMessage')
+    expect('text' in folded ? folded.text : '').toContain(
+      '<summary>Ход работы: 3 шага, 7 сек</summary>\n\n- Смотрю, как идут джобы (3)',
+    )
+  })
+
+  test('a card already on screen survives service calls that follow', async () => {
+    const rig = makeRig()
+    rig.live.onOwnerMessage(OWNER)
+    run(rig, 'mcp__agent-jobs__job_start', 'a1')
+    await rig.clock.advance(7_000)
+    const before = rig.api.calls.length
+    run(rig, 'mcp__agent-jobs__owner_replied', 's1')
+    await rig.clock.advance(60_000)
+    expect(rig.api.calls).toHaveLength(before)
+    expect(rig.api.methods()).not.toContain('deleteMessage')
+  })
 })

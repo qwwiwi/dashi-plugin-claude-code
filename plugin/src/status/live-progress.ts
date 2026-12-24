@@ -47,6 +47,7 @@ import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import {
   INTERRUPTED_TEXT,
   isHelperTool,
+  parseMcpTool,
   renderFoldedHtml,
   renderFoldedRich,
   renderWorking,
@@ -119,7 +120,8 @@ export interface LiveStatus {
   withMirror: boolean
 }
 
-// Tools that never become a step: bookkeeping reads and lookups.
+// Tools that never become a step: bookkeeping reads and lookups (see also
+// `isServiceCall`).
 const QUIET_TOOL_NAMES: ReadonlySet<string> = new Set(['Read', 'Grep', 'Glob', 'ToolSearch'])
 const QUIET_TOOL_PREFIXES: ReadonlyArray<string> = ['mcp__dashi-gbrain-recall__']
 const CHANNEL_TOOL_PREFIX = 'mcp__dashi-channel__'
@@ -130,6 +132,14 @@ const CHANNEL_TOOLS_THAT_POST: ReadonlySet<string> = new Set([
   `${CHANNEL_TOOL_PREFIX}send_widget`,
   `${CHANNEL_TOOL_PREFIX}send_component`,
 ])
+
+// Calls between agents that tell the owner nothing: never a step.
+function isServiceCall(toolName: string): boolean {
+  const mcp = parseMcpTool(toolName)
+  if (mcp === undefined) return false
+  if (mcp.action === 'owner_replied') return true
+  return mcp.server.startsWith('dashi-gbrain') && (mcp.action === 'ack' || mcp.action === 'swarm_ack')
+}
 
 const PRIVATE_CHAT_ID_RE = /^[1-9]\d*$/
 // Pause applied when a 429 carried no retry_after.
@@ -649,6 +659,7 @@ export class LiveProgress {
       return
     }
     if (QUIET_TOOL_NAMES.has(toolName) || QUIET_TOOL_PREFIXES.some((p) => toolName.startsWith(p))) return
+    if (isServiceCall(toolName)) return
     if (!this.isArmed(chat, event.turnId)) return
 
     const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}

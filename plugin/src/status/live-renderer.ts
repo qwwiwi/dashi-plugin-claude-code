@@ -9,7 +9,8 @@
 // Safety contract: nothing from a tool call reaches the text except a Bash /
 // Agent `description` that passed `isHumanStep` (Russian, short, no command,
 // path, file name, id or address). Everything else maps to a fixed Russian
-// label. Every string also goes through `redactSecrets` before it is escaped.
+// label picked by the tool name (for Read, also by the file extension).
+// Every string also goes through `redactSecrets` before it is escaped.
 
 import { redactSecrets } from '../safety/redact.js'
 
@@ -22,8 +23,8 @@ export interface LiveStepItem {
   readonly kind: 'step'
   readonly label: string
   readonly state: 'running' | 'done'
-  // How many consecutive tool calls this line stands for (a repeated fixed
-  // label is shown once with a multiplier).
+  // How many consecutive tool calls this line stands for (a repeated label is
+  // shown once with the count in brackets).
   readonly count: number
   // Tool calls made by a helper (subagent) under this step.
   readonly subActions: number
@@ -205,6 +206,9 @@ const FIXED_LABELS: Readonly<Record<string, string>> = {
   TaskUpdate: 'Обновляю задачу',
   TodoWrite: 'Обновляю план',
   Skill: 'Открываю инструкцию',
+  Grep: 'Ищу в файлах',
+  Glob: 'Ищу в файлах',
+  ToolSearch: 'Подключаю инструменты',
 }
 
 export const STEP_LABEL_COMMAND = 'Выполняю команду'
@@ -216,10 +220,146 @@ export function isHelperTool(toolName: string): boolean {
   return toolName === 'Agent' || toolName === 'Task'
 }
 
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|heic|bmp)$/i
+
+// Only the extension picks the label; the path itself is never shown.
+function readLabel(toolInput: Record<string, unknown>): string {
+  const file = toolInput.file_path
+  return typeof file === 'string' && IMAGE_FILE_RE.test(file) ? 'Смотрю снимок' : 'Читаю файл'
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// MCP tools: mcp__<server>__<action>
+// ─────────────────────────────────────────────────────────────────────
+
+export interface McpToolName {
+  readonly server: string
+  readonly action: string
+}
+
+export function parseMcpTool(toolName: string): McpToolName | undefined {
+  const match = /^mcp__(.+?)__(.+)$/.exec(toolName)
+  const server = match?.[1]
+  const action = match?.[2]
+  return server !== undefined && action !== undefined ? { server, action } : undefined
+}
+
+type Verb = 'read' | 'create' | 'update' | 'delete' | 'send'
+
+const VERBS: ReadonlyMap<string, Verb> = new Map<string, Verb>([
+  ['get', 'read'],
+  ['list', 'read'],
+  ['read', 'read'],
+  ['search', 'read'],
+  ['create', 'create'],
+  ['add', 'create'],
+  ['start', 'create'],
+  ['set', 'update'],
+  ['update', 'update'],
+  ['edit', 'update'],
+  ['delete', 'delete'],
+  ['remove', 'delete'],
+  ['send', 'send'],
+  ['notify', 'send'],
+])
+
+const VERB_LABELS: Readonly<Record<Verb, string>> = {
+  read: 'Смотрю данные',
+  create: 'Создаю',
+  update: 'Обновляю',
+  delete: 'Удаляю',
+  send: 'Отправляю сообщение',
+}
+
+// `take_screenshot`, `query-docs`, `createRecord` → lower-case words.
+function actionWords(action: string): string[] {
+  return action
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 0)
+}
+
+// The first verb in the name wins: `get_send_status` reads, it sends nothing.
+function actionVerb(words: ReadonlyArray<string>): Verb | undefined {
+  for (const word of words) {
+    const verb = VERBS.get(word)
+    if (verb !== undefined) return verb
+  }
+  return undefined
+}
+
+const AGENT_JOBS_LABELS: ReadonlyMap<string, string> = new Map([
+  ['job_start', 'Запускаю джобу'],
+  ['job_result', 'Читаю отчёт джобы'],
+  ['job_list', 'Смотрю, как идут джобы'],
+  ['job_status', 'Смотрю, как идут джобы'],
+  ['job_stop', 'Ставлю джобу на паузу'],
+  ['job_resume', 'Продолжаю джобу'],
+  ['memory_search', 'Ищу в памяти'],
+  ['memory_write', 'Записываю в память'],
+  ['check_mark', 'Отмечаю проверку'],
+])
+
+function agentJobsLabel(action: string): string | undefined {
+  if (action.startsWith('job_outcome')) return 'Отмечаю итог джобы'
+  if (action.startsWith('milestone_')) return 'Обновляю план работ'
+  return AGENT_JOBS_LABELS.get(action)
+}
+
+// One server for everything (`dashi-gbrain`) or one per area
+// (`dashi-gbrain-tasks`, `-swarm`, …).
+function gbrainLabel(server: string, words: ReadonlyArray<string>): string | undefined {
+  const verb = actionVerb(words)
+  if (words.includes('ack')) return 'Отмечаю письмо агента прочитанным'
+  if (words.includes('notify')) return 'Пишу другому агенту'
+  if (server.endsWith('-recall') || words.includes('recall')) return 'Ищу в памяти'
+  if (server.endsWith('-tasks') || words.includes('task') || words.includes('tasks')) {
+    return verb === 'read' ? 'Смотрю задачи' : 'Обновляю задачи'
+  }
+  if (server.endsWith('-swarm') || words.includes('swarm')) {
+    return verb === 'send' ? 'Пишу другому агенту' : undefined
+  }
+  return verb === 'read' ? 'Ищу в памяти' : 'Записываю в память'
+}
+
+// A server with a reading label, a writing label and one for anything else.
+function readWriteLabel(verb: Verb | undefined, read: string, write: string, other: string): string {
+  if (verb === undefined) return other
+  return verb === 'read' ? read : write
+}
+
+const DOCS_SERVER_RE = /(^|[-_])(docs|documentation|context7)($|[-_])/
+
+// Labels for the servers we know. General words only: the plugin is public.
+function knownServerLabel({ server, action }: McpToolName, words: ReadonlyArray<string>): string | undefined {
+  if (server === 'agent-jobs') return agentJobsLabel(action)
+  if (server === 'dashi-gbrain' || server.startsWith('dashi-gbrain-')) return gbrainLabel(server, words)
+  if (server === 'aos-crm') {
+    return readWriteLabel(actionVerb(words), 'Смотрю карточку в CRM', 'Обновляю CRM', 'Работаю с CRM')
+  }
+  if (server === 'claude-artifacts') {
+    return readWriteLabel(actionVerb(words), 'Смотрю артефакты', 'Обновляю артефакты', 'Работаю с артефактами')
+  }
+  if (server === 'loore') return 'Собираю данные через Loore'
+  if (server === 'mobile') return words.includes('screenshot') ? 'Смотрю снимок' : 'Работаю с телефоном'
+  if (DOCS_SERVER_RE.test(server)) return 'Читаю документацию'
+  return undefined
+}
+
+// Never the server or action name: a known server, else the verb, else generic.
+function mcpLabel(tool: McpToolName): string {
+  const words = actionWords(tool.action)
+  const known = knownServerLabel(tool, words)
+  if (known !== undefined) return known
+  const verb = actionVerb(words)
+  return verb !== undefined ? VERB_LABELS[verb] : STEP_LABEL_UNKNOWN
+}
+
 /**
  * The line shown for one tool call. Reads `description` of Bash / Agent only
- * and only when it passes `isHumanStep`; never the command, a file name, an
- * id or the tool output.
+ * and only when it passes `isHumanStep`, and the extension of a Read path;
+ * never shows the command, a file name, an id or the tool output.
  */
 export function stepLabel(
   toolName: string,
@@ -228,10 +368,12 @@ export function stepLabel(
 ): string {
   if (toolName === 'Bash') return humanDescription(toolInput, redact) ?? STEP_LABEL_COMMAND
   if (isHelperTool(toolName)) return humanDescription(toolInput, redact) ?? STEP_LABEL_HELPER
-  const fixed = FIXED_LABELS[toolName]
+  if (toolName === 'Read') return readLabel(toolInput)
+  // Own keys only: a tool named `constructor` must not pick up the prototype.
+  const fixed = Object.hasOwn(FIXED_LABELS, toolName) ? FIXED_LABELS[toolName] : undefined
   if (fixed !== undefined) return fixed
-  if (toolName.startsWith('mcp__dashi-gbrain__')) return 'Записываю в память'
-  return STEP_LABEL_UNKNOWN
+  const mcp = parseMcpTool(toolName)
+  return mcp !== undefined ? mcpLabel(mcp) : STEP_LABEL_UNKNOWN
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -259,7 +401,7 @@ function safeMarkdownWith(text: string, redact: Redact): string {
 
 function stepText(item: LiveStepItem): string {
   let text = item.label
-  if (item.count > 1) text += ` ×${item.count}`
+  if (item.count > 1) text += ` (${item.count})`
   if (item.subActions > 0) text += ` · помощник: ${actionsCount(item.subActions)}`
   return text
 }
