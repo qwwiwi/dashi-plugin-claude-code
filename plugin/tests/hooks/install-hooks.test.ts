@@ -306,7 +306,7 @@ describe('applyPatch (pure)', () => {
     expect(ours[0]!.hooks?.[0]?.command).not.toContain('http://old')
   })
 
-  type GateHooks = { hooks: Record<string, Array<{ marker?: string; matcher?: string; hooks?: Array<{ command?: string }> }>> }
+  type GateHooks = { hooks: Record<string, Array<{ marker?: string; matcher?: string; hooks?: Array<{ command?: string; timeout?: number }> }>> }
 
   test('permission gate: registers a PreToolUse gate entry FIRST, only on PreToolUse', () => {
     const out = applyPatch({}, {
@@ -321,6 +321,8 @@ describe('applyPatch (pure)', () => {
     // the notification feeder no longer lands here).
     expect(pre[0]!.marker).toBe('dashi-permission-gate-hook')
     expect(pre[0]!.hooks?.[0]?.command).toContain('permission-gate-hook.ts')
+    // Above the longest wait of the hook (570 s): a killed PreToolUse hook does not block the call.
+    expect(pre[0]!.hooks?.[0]?.timeout).toBe(600)
     // Hands the bare origin (no /hooks/agent path) to the gate hook.
     expect(pre[0]!.hooks?.[0]?.command).toContain("TELEGRAM_WEBHOOK_URL='http://127.0.0.1:8093'")
     expect(pre[0]!.hooks?.[0]?.command).not.toContain('/hooks/agent')

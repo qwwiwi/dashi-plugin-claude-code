@@ -27,7 +27,7 @@ import { join } from 'path'
 import type { AppConfig } from '../config.js'
 import type { Logger } from '../log.js'
 import type { TelegramApi, InlineKeyboardLike } from '../channel/tools.js'
-import type { PendingPermissionGate, PermissionGateRelay } from '../channel/permission-gate-relay.js'
+import type { PendingPermissionGate, PermissionGateRelay, PermissionGateStatus } from '../channel/permission-gate-relay.js'
 import { resolvePermissionGateAllowedUserIds } from '../config.js'
 import { isShortId } from '../channel/short-id.js'
 import { programSpans } from '../safety/program-words.js'
@@ -118,8 +118,33 @@ const UNREVIEWABLE_REASON =
 
 const TITLE = `<b>Нужно твоё разрешение</b>`
 
-// How long the card waits, as the last line of an open card.
-function waitLine(req: Pick<PendingPermissionGate, 'createdAt' | 'expiresAt'>): string {
+// waitText rounds to whole minutes; before an automatic permission the owner is
+// told the exact time.
+function exactWait(ms: number): string {
+  const s = Math.floor(ms / 1000)
+  if (s < 60 || s % 60 === 0) return waitText(s * 1000)
+  return `${waitText(Math.floor(s / 60) * 60_000)} ${waitText((s % 60) * 1000)}`
+}
+
+/** Closing note of a card that nobody answered and the owner's setting allowed. */
+export function silenceAllowedNote(waitMs: number): string {
+  return `Разрешено автоматически: ответа не было ${exactWait(waitMs)}`
+}
+
+// What became of a card, for a press that comes after the decision.
+const DECISION_TOAST: Partial<Record<PermissionGateStatus, string>> = {
+  allow: 'разрешено',
+  silence_allow: 'разрешено автоматически, ответа не было',
+  deny: 'отклонено',
+  timeout: 'отклонено, ответа не было',
+  cancelled: 'отменён',
+}
+
+// How long the card waits and what happens then, as the last line of an open card.
+function waitLine(req: Pick<PendingPermissionGate, 'createdAt' | 'expiresAt' | 'silenceAllowMs'>): string {
+  if (req.silenceAllowMs !== undefined) {
+    return `Не ответишь за ${exactWait(req.silenceAllowMs)} – разрешу сам.`
+  }
   return `Без ответа ${waitText(Math.max(1000, req.expiresAt - req.createdAt))} – не выполняю.`
 }
 
@@ -360,6 +385,7 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
       // Expired or withdrawn while the file was on its way: nothing to ask.
       if (!relay.isPending(requestId)) return
     }
+    const promisedSilence = req.silenceAllowMs !== undefined
     const sent = await telegramApi.sendMessage(req.chatId, `${card.html}\n${waitLine(req)}`, {
       parse_mode: 'HTML',
       reply_markup: buildKeyboard(requestId),
@@ -372,12 +398,36 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
       return
     }
     relay.setTelegramMessageId(requestId, sent.message_id)
+    if (promisedSilence && req.silenceAllowMs === undefined) {
+      // Delivered too late for the full time: silence will refuse after all, so
+      // the card must not promise the opposite. Not awaited: a slow edit must not
+      // hold back the answer to a press.
+      void telegramApi
+        .editMessageText(req.chatId, sent.message_id, `${card.html}\n${waitLine(req)}`, {
+          parse_mode: 'HTML',
+          reply_markup: buildKeyboard(requestId),
+        })
+        .catch((err) => {
+          log.warn('permission_gate wait line correction failed', {
+            request_id: requestId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        })
+    }
   }
 
   // The pressed card belongs to no open request (decided, expired, or sent by an
-  // earlier run of the plugin): say so and take its buttons off.
+  // earlier run of the plugin): say what was decided, when this run knows it,
+  // and take its buttons off.
   async function rejectClosed(ctx: PgateCallbackContext): Promise<void> {
-    await ctx.answerCallbackQuery({ text: 'Запрос уже закрыт' }).catch(() => {})
+    const { chatId, messageId } = ctx.callbackQuery
+    const decided = chatId !== undefined && messageId !== undefined
+      ? relay.decisionFor(String(chatId), messageId)
+      : undefined
+    const how = decided !== undefined ? DECISION_TOAST[decided] : undefined
+    await ctx
+      .answerCallbackQuery({ text: how !== undefined ? `Запрос уже закрыт: ${how}` : 'Запрос уже закрыт' })
+      .catch(() => {})
     await ctx.removeKeyboard?.().catch((err: unknown) => {
       log.debug('permission_gate could not take the buttons off a closed card', {
         error: err instanceof Error ? err.message : String(err),
@@ -413,8 +463,14 @@ export function createPermissionGateUi(deps: PermissionGateUiDeps): PermissionGa
     }
 
     // The card is on its way but its message id is not known yet: the press
-    // cannot be bound to it, so it decides nothing.
+    // cannot be bound to it, so it decides nothing. A refusal does count when
+    // silence would allow: the owner has answered and may not press again.
     if (pendingBefore && pendingBefore.telegramMessageId === undefined) {
+      if (parsed.behavior === 'deny' && pendingBefore.silenceAllowMs !== undefined) {
+        relay.answer(parsed.requestId, 'deny')
+        await ctx.answerCallbackQuery({ text: 'Запрещено' }).catch(() => {})
+        return true
+      }
       await ctx.answerCallbackQuery({ text: 'Подожди секунду' }).catch(() => {})
       return true
     }

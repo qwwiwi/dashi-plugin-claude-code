@@ -264,11 +264,15 @@ function buildGateCommand(opts: PatchOptions): string {
   return `${envParts.join(' ')} bun ${sq(helper)}`
 }
 
+// Seconds. The hook itself always answers within 570 s: a PreToolUse hook that
+// Claude Code stops does not block the call, so it must never come to that.
+const GATE_SETTINGS_TIMEOUT_S = 600
+
 function buildGateEntry(opts: PatchOptions): HookEntry {
   return {
     marker: GATE_MARKER,
     matcher: '.*',
-    hooks: [{ type: 'command', command: buildGateCommand(opts) }],
+    hooks: [{ type: 'command', command: buildGateCommand(opts), timeout: GATE_SETTINGS_TIMEOUT_S }],
   }
 }
 

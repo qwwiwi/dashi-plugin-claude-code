@@ -80,6 +80,8 @@ type GetUpdatesFn = (params: {
 }) => Promise<Update[]>
 
 const LONG_POLL_TIMEOUT_SEC = 25
+// A healthy round ends within the long poll; past this the connection is dead.
+const LISTENING_MAX_AGE_MS = 40_000
 const MAX_409_ATTEMPTS = 8
 const MAX_401_ATTEMPTS = 3
 const BACKOFF_CAP_MS = 15_000
@@ -426,7 +428,10 @@ export class TelegramPoller {
   private readonly deps: PollerDeps
   private readonly getUpdates: GetUpdatesFn
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
+  private readonly now: () => number
   private stopping = false
+  // When the last round ended with every update handled; 0 = not listening.
+  private caughtUpAt = 0
   private offset: number | undefined
   private readonly stopCtl = new AbortController()
   private runningLoop: Promise<void> | undefined
@@ -438,11 +443,13 @@ export class TelegramPoller {
       // Test seam: replace the backoff sleep so retry-loop tests don't pay
       // real wall-clock time (1+2+…+7s adds 28s to the 409 fatal test).
       sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+      now?: () => number
     },
   ) {
     this.deps = deps
     this.offset = readUpdateOffset(deps.statePaths)
     this.sleepFn = overrides?.sleep ?? sleep
+    this.now = overrides?.now ?? Date.now
     // Default: real grammY API. Test seam: override.
     this.getUpdates = overrides?.getUpdates
       ?? ((params): Promise<Update[]> => {
@@ -486,6 +493,14 @@ export class TelegramPoller {
     //    can await it.
     this.runningLoop = this.loop()
     await this.runningLoop
+  }
+
+  /**
+   * True while a press of the owner would reach us: updates keep arriving and
+   * none is waiting behind one that is still being handled.
+   */
+  isListening(): boolean {
+    return !this.stopping && this.caughtUpAt > 0 && this.now() - this.caughtUpAt <= LISTENING_MAX_AGE_MS
   }
 
   /**
@@ -605,6 +620,7 @@ export class TelegramPoller {
         if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
         const updates = await this.getUpdates(getUpdatesParams)
+        this.caughtUpAt = 0
 
         // Success — reset error counters.
         attempt = 0
@@ -657,7 +673,9 @@ export class TelegramPoller {
           this.offset = v.update_id + 1
           writeUpdateOffset(this.deps.statePaths, this.offset)
         }
+        this.caughtUpAt = this.now()
       } catch (err) {
+        this.caughtUpAt = 0
         if (this.stopping) return
         const cls = classifyError(err)
         attempt++

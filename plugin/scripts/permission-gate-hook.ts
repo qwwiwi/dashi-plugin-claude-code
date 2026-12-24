@@ -13,7 +13,9 @@
 //   4. confirm → POSTs to the plugin's /hooks/permission/request, sends the
 //      owner an Allow/Deny keyboard in Telegram, and waits (bounded). The
 //      owner's tap maps back to allow/deny. Timeout / plugin-down / error →
-//      DENY (fail-closed — there is no terminal UI to fall back to).
+//      DENY (fail-closed — there is no terminal UI to fall back to). Whether
+//      the owner's silence may allow is decided by the plugin alone, which then
+//      answers with the explicit status `silence_allow`.
 //
 // Hard invariants (mirror ask-user-question-hook.ts):
 //   * The decision travels via stdout JSON. Exit code is 0 on normal paths;
@@ -30,7 +32,7 @@
 //   TELEGRAM_PERMISSION_POLICY_PATH  policy.yaml path (default: workspace/chats/permission-policy.yaml)
 //   CLAUDE_WORKSPACE_DIR    workspace root (for the default policy path)
 //   CHAT_ID                 scope id for per-scope policy (default "main")
-//   PERMISSION_CONFIRM_TIMEOUT_MS  owner-tap wait, default 120000
+//   PERMISSION_CONFIRM_TIMEOUT_MS  owner-tap wait, default 120000, at most 540000
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -49,7 +51,12 @@ import { validateLoopbackUrl, isConnectionRefused } from './ask-user-question-ho
 import { loadHookPassword } from '../src/preboot-env.js'
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 120_000
-const HTTP_MARGIN_MS = 5_000
+// On top of the wait: the card has to be delivered first, and the owner's time
+// starts at the delivery when silence allows.
+const HTTP_MARGIN_MS = 30_000
+// Claude Code stops this hook after 600 s (`timeout` of the settings entry), and
+// a stopped PreToolUse hook does not block the call: always answer before that.
+const MAX_CONFIRM_TIMEOUT_MS = 540_000
 // Fail-safe (not fail-open): when no operator policy is loadable we fall back
 // to confirm-every-mutating-tool. The built-in hard-deny still applies, so
 // secrets/destructive calls stay blocked even with this minimal policy.
@@ -171,7 +178,11 @@ export function buildConfirmRequest(args: {
   }
   const url = `${origin}/hooks/permission/request`
 
-  const timeoutMs = parsePositiveInt(env.PERMISSION_CONFIRM_TIMEOUT_MS) ?? DEFAULT_CONFIRM_TIMEOUT_MS
+  const timeoutMs = Math.min(
+    parsePositiveInt(env.PERMISSION_CONFIRM_TIMEOUT_MS) ?? DEFAULT_CONFIRM_TIMEOUT_MS,
+    MAX_CONFIRM_TIMEOUT_MS,
+  )
+  const httpTimeoutMs = timeoutMs + HTTP_MARGIN_MS
   const body = JSON.stringify({
     session_id: args.sessionId,
     tool_use_id: args.toolUseId,
@@ -179,12 +190,13 @@ export function buildConfirmRequest(args: {
     preview: args.preview,
     reason: args.reason,
     timeout_ms: timeoutMs,
+    limit_ms: httpTimeoutMs,
   })
   return {
     url,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body,
-    httpTimeoutMs: timeoutMs + HTTP_MARGIN_MS,
+    httpTimeoutMs,
   }
 }
 
@@ -207,6 +219,7 @@ export function mapConfirmResponse(payload: PluginVerdict): ConfirmDecision {
   const reason = typeof payload.reason === 'string' ? payload.reason : ''
   switch (payload.status) {
     case 'allow':
+    case 'silence_allow':
       return { kind: 'allow' }
     case 'deny':
       return { kind: 'deny', reason: reason || 'owner denied via Telegram' }
@@ -297,7 +310,15 @@ async function postConfirm(req: ConfirmRequest): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), req.httpTimeoutMs)
   try {
-    return await fetch(req.url, { method: 'POST', headers: { ...req.headers }, body: req.body, signal: controller.signal })
+    // `timeout: false`: Bun's own 300 s limit must not cut a longer wait.
+    const init: RequestInit & { timeout: false } = {
+      method: 'POST',
+      headers: { ...req.headers },
+      body: req.body,
+      signal: controller.signal,
+      timeout: false,
+    }
+    return await fetch(req.url, init)
   } finally {
     clearTimeout(timer)
   }

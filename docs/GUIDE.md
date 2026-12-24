@@ -287,8 +287,8 @@ bash plugin/scripts/install-hooks.sh \
 
 **Safety:**
 
-- Only a press on «Разрешить» by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows.
-- Plugin not running, an error, an unreadable answer, the wait is over – always a deny. The agent gets the deny text and carries on; the Telegram message is marked «Истёк».
+- Only a press on «Разрешить» by the owner (`permission_gate.allowed_user_ids`), in that same private chat and on that same message, allows. The exception is [the setting `on_silence: "allow"`](#what-silence-means-a-refusal-or-a-permission-permission_gateon_silence), which the owner switches on personally.
+- Plugin not running, an error, an unreadable answer, the wait is over (without that setting) – always a deny. The agent gets the deny text and carries on; the Telegram message is marked «Истёк».
 - A second press or a button on an old message changes nothing; the press takes the buttons off a closed message, also after a plugin restart. While the message is still being sent, a press answers «Подожди секунду». Two requests at once are two messages, each decided on its own.
 - There is no "always allow": the hook writes no rules.
 - Residual risk: the hook does not verify who answers on the local port. A program of the same user on the same host could answer instead of the plugin; it could read the token and edit the settings anyway.
@@ -301,6 +301,43 @@ bash plugin/scripts/install-hooks.sh \
 - Dialogs for which Claude Code sends no event do not reach Telegram through this hook. The screen watchdog catches them, see the next section.
 
 **Check on your Claude Code version.** The event's behaviour depends on the version. In a test session with its own settings directory (`CLAUDE_CONFIG_DIR`), add a `PermissionRequest` hook with the command `cat >> /path/to/probe.jsonl`, start `claude --permission-mode bypassPermissions` in an empty project and ask it to write a file into that project's `.claude/` or `.git/` directory. If the dialog appears and `probe.jsonl` gets a line, the event fires; the line shows all of its fields.
+
+### What silence means: a refusal or a permission (`permission_gate.on_silence`)
+
+Normally silence is a refusal: no answer within the wait, and the action does not run. Every installation works this way until its owner changes the setting.
+
+`on_silence: "allow"` turns that around: no answer within the wait, and the agent gets the permission. It covers **every** «Нужно твоё разрешение» message (the gate and Claude Code's own dialogs alike), with no exceptions by kind of action.
+
+> **The risk.** While you sleep, travel or have no connection, irreversible actions pass too: deleted files, sent messages, a deploy, a payment. They cannot be undone later. Switch it on only if an idle agent costs you more than such a mistake. Put whatever must never run into `permissions.deny` of `settings.json`: those rules still win.
+
+**Switch on.** In `config.json` of the channel's state directory (usually `~/.claude/channels/<agent>/config.json`):
+
+```json
+"permission_gate": { "enabled": true, "on_silence": "allow", "timeout_ms": 120000 }
+```
+
+`timeout_ms` is the wait in milliseconds, `120000` is 2 minutes. Then restart the channel: the setting is read once, at start. The plugin log gets a line `permission_gate: what silence means` with the value in force.
+
+**Switch off:** set `"deny"` or remove the key, and restart the channel.
+
+**Silence allows** only when all of this is true: Telegram accepted the message and returned its id; the full wait has passed since then; no button was pressed; and at that moment the plugin is receiving updates from Telegram, so a press would have arrived.
+
+**Still a refusal:** the message was not delivered, or too late; the plugin is down or restarted while waiting; the connection to Telegram is lost; an error or an unreadable answer; a withdrawn request; too much of the call is hidden as a secret. A typo in `on_silence`, or a wait under 10 seconds or over an hour, is a refusal as well, as if the setting were absent.
+
+**What you see.** The last line of the message is «Не ответишь за 2 минуты – разрешу сам.» After the wait: «Разрешено автоматически: ответа не было 2 минуты». «Отклонить» works until the last second. A later press changes nothing, and its popup says what was decided. Only a button is an answer: the word "no" in the chat does not close the message.
+
+**Journal.** Every automatic permission is one line with `"status":"silence_allow"` in `logs/permission-gate.jsonl` of the state directory: time, tool, a short summary without secrets, request id.
+
+**Another wait.** The hook has to outlive the message. When you raise `timeout_ms`:
+
+- the gate is ready for the default 2 minutes; for more, add `PERMISSION_CONFIRM_TIMEOUT_MS=` with the same number to `channel.env` (at most `540000`, 9 minutes);
+- the hook for Claude Code's dialogs waits 5 minutes. From 4 and a half minutes up, register it again with `--permission-request-timeout-ms`, 30 seconds above the wait.
+
+If the hook waits less, silence stays a refusal, and the message says so.
+
+**What it does not touch.** The agent's questions with options (AskUserQuestion) and the questions about autonomy and mandates work as before: silence there is never a yes. The deny rules of `settings.json`, the gate's hard denies and other blocking hooks still win.
+
+**Who can switch it on.** Whoever can edit `config.json` or the launch environment of the channel, and restart it. There is no tool, chat command or environment variable for this setting. Known limit: an agent that writes files as the same system user can technically edit `config.json` too, and the setting works after a restart. The plugin does not protect against that. Running the agent as a separate user helps, and so does a `permissions.deny` rule for writing that file (shell commands get around the latter).
 
 ### Dialogs on the session's screen: the watchdog and the buttons (`dialogs`)
 

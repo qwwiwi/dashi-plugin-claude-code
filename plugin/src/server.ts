@@ -25,6 +25,7 @@ import {
   RuntimeEnvSchema,
   getStatePaths,
   loadConfig,
+  resolveSilenceAllowMs,
   redactToken,
   resolveContextWindowTokens,
   resolveContextWindowOverride,
@@ -887,9 +888,20 @@ askUserQuestionUiRef = askUserQuestionUi
 // to /hooks/permission/request (webhook layer reads `permissionGateRelay`);
 // the UI's keyboard callback (`pgate:*`) is dispatched below. Dormant until
 // config.permission_gate.enabled — the route 503s and the hook fails closed.
+// Read once at start: nothing in the session can change it while it runs.
+const silenceAllowMs = resolveSilenceAllowMs(config)
+if (config.permission_gate.enabled) {
+  log.info('permission_gate: what silence means', {
+    on_silence: silenceAllowMs !== undefined ? 'allow' : 'deny',
+    timeout_ms: config.permission_gate.timeout_ms,
+  })
+}
 const permissionGateRelay = createPermissionGateRelay({
   log,
   defaultTimeoutMs: config.permission_gate.timeout_ms,
+  ...(silenceAllowMs !== undefined
+    ? { silenceAllow: { afterMs: silenceAllowMs, canHear: () => poller?.isListening() ?? false } }
+    : {}),
 })
 const permissionGateUi = createPermissionGateUi({
   config,

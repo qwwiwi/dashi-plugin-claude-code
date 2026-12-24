@@ -318,10 +318,16 @@ export const AppConfigSchema = z.object({
   //
   // `allowed_user_ids` omitted → inherit permission_relay.allowed_user_ids
   // (single source of truth; see resolvePermissionGateAllowedUserIds).
+  //
+  // `on_silence` says what no answer within `timeout_ms` means: "deny"
+  // (default) or "allow". Read it through resolveSilenceAllowMs only. A value
+  // that is not exactly one of the two is a deny, not a start-up error. There
+  // is deliberately NO environment override: config.json is the only place.
   permission_gate: z.object({
     enabled: z.boolean().default(false),
     timeout_ms: z.number().int().positive().default(120_000),
     allowed_user_ids: z.array(z.number().int().positive()).optional(),
+    on_silence: z.enum(['deny', 'allow']).optional().catch(undefined),
   }).default({}),
   // Guest Mode (Bot API 10.0, 2026-07-04) — @-mention the bot in ANY chat
   // (including chats the bot is not a member of); Telegram delivers a
@@ -964,6 +970,23 @@ export function resolvePermissionGateAllowedUserIds(
   const inherited = config.permission_relay.allowed_user_ids
   if (log) log.info('permission_gate: allowed_user_ids unset, inheriting from permission_relay', { count: inherited.length, fallback: true })
   return inherited
+}
+
+// Outside these limits `timeout_ms` is taken for a slip (seconds written as
+// milliseconds; a number a timer cannot hold fires at once), and a slip must
+// not shorten the owner's time to refuse.
+const SILENCE_ALLOW_MIN_MS = 10_000
+const SILENCE_ALLOW_MAX_MS = 3_600_000
+
+/**
+ * How long the owner may stay silent before a permission card is allowed
+ * automatically, or undefined when silence is a refusal (the default, and the
+ * answer for anything missing, unreadable or implausible).
+ */
+export function resolveSilenceAllowMs(config: AppConfig): number | undefined {
+  const { on_silence: onSilence, timeout_ms: timeoutMs } = config.permission_gate
+  if (onSilence !== 'allow') return undefined
+  return timeoutMs >= SILENCE_ALLOW_MIN_MS && timeoutMs <= SILENCE_ALLOW_MAX_MS ? timeoutMs : undefined
 }
 
 // ─────────────────────────────────────────────────────────────────────

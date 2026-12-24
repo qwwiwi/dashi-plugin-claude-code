@@ -52,7 +52,8 @@ function makeFakeRelay(initial?: Partial<PendingPermissionGate>) {
         chatId: '164795011',
         telegramMessageId: undefined,
         _settled: false,
-        _timer: null,
+        _aliveUntil: 0,
+        _cancelTimer: null,
         _resolve: () => {},
         ...initial,
       } as PendingPermissionGate)
@@ -74,6 +75,7 @@ function makeFakeRelay(initial?: Partial<PendingPermissionGate>) {
     },
     pendingCount: () => (pending ? 1 : 0),
     listPendingIds: () => (pending ? [pending.requestId] : []),
+    decisionFor: () => undefined,
   } as unknown as PermissionGateRelay
   return { relay, answered, getPending: () => pending }
 }

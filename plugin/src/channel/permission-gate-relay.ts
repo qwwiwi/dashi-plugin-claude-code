@@ -20,17 +20,24 @@
 // live in the UI / webhook layers. We expose `telegramMessageId` + `chatId`
 // for the UI to stash render state.
 //
-// Fail-closed posture: the relay only ever resolves to allow on an explicit
-// owner tap. Timeout, expire, and any non-allow transition resolve to deny
-// (the hook maps `timeout` → deny too, but we keep the status distinct for
-// audit). One Promise per submit(); first transition wins.
+// Fail-closed posture: the relay resolves to `allow` only on an explicit owner
+// tap. Timeout, expire, and any other transition resolve to deny (the hook maps
+// `timeout` → deny too, but we keep the status distinct for audit). One Promise
+// per submit(); first transition wins.
+//
+// The one exception is the owner's setting `permission_gate.on_silence:
+// "allow"` (deps.silenceAllow). THIS file is the only place that decides
+// "silence means allow", and it says so with a status of its own,
+// `silence_allow`. It takes all of: the setting, a card Telegram accepted, the
+// full time counted from that delivery, a channel that can hear the owner at
+// that moment, and a hook that is still waiting. Anything less is a `timeout`.
 
 import { createHash } from 'crypto'
 
 import { generateUniqueShortId } from './short-id.js'
 import type { Logger } from '../log.js'
 
-export type PermissionGateStatus = 'allow' | 'deny' | 'timeout' | 'pass_through' | 'idempotent' | 'cancelled'
+export type PermissionGateStatus = 'allow' | 'silence_allow' | 'deny' | 'timeout' | 'pass_through' | 'idempotent' | 'cancelled'
 
 export type PermissionGateSource = 'pre_tool_use' | 'permission_request'
 
@@ -58,6 +65,8 @@ export interface PermissionGateSubmitInput {
   chatId?: string
   /** Hard override; otherwise deps.defaultTimeoutMs. */
   timeoutMs?: number
+  /** How long the asking hook itself stays alive, counted from the submit. */
+  limitMs?: number
   /** The tool call's own description (PermissionRequest hook). */
   description?: string
   /** The whole command / path; the card cuts it and attaches the rest. */
@@ -81,6 +90,8 @@ export interface PendingPermissionGate {
   expiresAt: number
   chatId?: string
   telegramMessageId?: number
+  /** Set while silence for this long after the delivery allows the call. */
+  silenceAllowMs?: number
   description?: string
   fullText?: string
   source?: PermissionGateSource
@@ -88,8 +99,10 @@ export interface PendingPermissionGate {
   flags?: ReadonlyArray<PermissionGateFlag>
   /** What was asked; a replay of the id must ask exactly the same. */
   _fingerprint: string
+  /** The asking hook is gone after this moment. */
+  _aliveUntil: number
   _settled: boolean
-  _timer: ReturnType<typeof setTimeout> | null
+  _cancelTimer: (() => void) | null
   _resolve: (result: PermissionGateResult) => void
 }
 
@@ -97,6 +110,15 @@ export interface PermissionGateSubmitted {
   /** Undefined when submit() resolved synchronously (pass_through / replay). */
   requestId: string | undefined
   result: Promise<PermissionGateResult>
+  /** True when this submit joined a request that was already waiting. */
+  attached?: boolean
+}
+
+export interface SilenceAllow {
+  /** The owner's time to refuse, counted from the delivery of the card. */
+  afterMs: number
+  /** False when an answer of the owner might not reach us right now. */
+  canHear: () => boolean
 }
 
 export interface PermissionGateRelayDeps {
@@ -104,6 +126,10 @@ export interface PermissionGateRelayDeps {
   now?: () => number
   defaultTimeoutMs?: number
   completedTtlMs?: number
+  /** Present only when the owner's setting says that silence allows. */
+  silenceAllow?: SilenceAllow
+  /** Timer seam for tests; returns the cancel function. */
+  schedule?: (fn: () => void, ms: number) => () => void
 }
 
 export interface PermissionGateRelay {
@@ -119,7 +145,10 @@ export interface PermissionGateRelay {
   cancel(toolUseId: string, reason?: string): boolean
   isPending(requestId: string): boolean
   getPending(requestId: string): Readonly<PendingPermissionGate> | undefined
+  /** The card was delivered. Starts the owner's time when silence allows. */
   setTelegramMessageId(requestId: string, messageId: number): void
+  /** What was decided on the card with this message id, if this run knows it. */
+  decisionFor(chatId: string, messageId: number): PermissionGateStatus | undefined
   pendingCount(): number
   listPendingIds(): string[]
 }
@@ -135,18 +164,34 @@ function fingerprintOf(input: PermissionGateSubmitInput): string {
 
 const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_COMPLETED_TTL_MS = 60_000
+// The verdict has to reach the hook before the hook gives up.
+const ANSWER_MARGIN_MS = 2_000
+const MAX_DECISIONS = 500
+// A question to the owner is not a permission: silence never answers it.
+const NEVER_ON_SILENCE: ReadonlySet<string> = new Set(['AskUserQuestion'])
+
+function scheduleTimeout(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms)
+  const { unref } = timer as unknown as { unref?: () => void }
+  if (typeof unref === 'function') unref.call(timer)
+  return () => clearTimeout(timer)
+}
 
 export function createPermissionGateRelay(deps: PermissionGateRelayDeps): PermissionGateRelay {
   const log = deps.log
   const now = deps.now ?? (() => Date.now())
   const defaultTimeoutMs = deps.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
   const completedTtlMs = deps.completedTtlMs ?? DEFAULT_COMPLETED_TTL_MS
+  const schedule = deps.schedule ?? scheduleTimeout
+  const silenceAllow = deps.silenceAllow
 
   const pending = new Map<string, PendingPermissionGate>()
   const toolUseIndex = new Map<string, string>()
   const completedIds = new Map<string, { result: PermissionGateResult; expiresAt: number }>()
   const completedByToolUseId = new Map<string, { result: PermissionGateResult; expiresAt: number; fingerprint: string }>()
   const liveResultPromise = new Map<string, Promise<PermissionGateResult>>()
+  // Keyed by the card itself: a short id may be reused, a message id is not.
+  const decisions = new Map<string, PermissionGateStatus>()
 
   function pruneCompleted(): void {
     const t = now()
@@ -157,9 +202,12 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
   function settle(req: PendingPermissionGate, result: PermissionGateResult): void {
     if (req._settled) return
     req._settled = true
-    if (req._timer !== null) {
-      clearTimeout(req._timer)
-      req._timer = null
+    req._cancelTimer?.()
+    req._cancelTimer = null
+    if (req.telegramMessageId !== undefined) {
+      decisions.set(`${req.chatId}:${req.telegramMessageId}`, result.status)
+      const oldest = decisions.keys().next().value
+      if (decisions.size > MAX_DECISIONS && oldest !== undefined) decisions.delete(oldest)
     }
     pending.delete(req.requestId)
     toolUseIndex.delete(req.toolUseId)
@@ -175,6 +223,49 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
         error: err instanceof Error ? err.message : String(err),
       })
     }
+  }
+
+  function settleTimeout(req: PendingPermissionGate, reason: string): void {
+    settle(req, { status: 'timeout', requestId: req.requestId, toolUseId: req.toolUseId, reason })
+  }
+
+  function ownerCanAnswer(silence: SilenceAllow): boolean {
+    try {
+      return silence.canHear()
+    } catch {
+      return false
+    }
+  }
+
+  function setTelegramMessageId(requestId: string, messageId: number): void {
+    const req = pending.get(requestId)
+    if (!req) return
+    const first = req.telegramMessageId === undefined
+    req.telegramMessageId = messageId
+    if (silenceAllow === undefined || req.silenceAllowMs === undefined || !first) return
+    const waitMs = req.silenceAllowMs
+    const deadline = now() + waitMs
+    if (!Number.isInteger(messageId) || messageId <= 0 || deadline > req._aliveUntil) {
+      // No proof of delivery, or the hook would be gone before the full time is
+      // over: this request stays on the timer of submit(), which refuses.
+      delete req.silenceAllowMs
+      return
+    }
+    req.expiresAt = deadline
+    req._cancelTimer?.()
+    req._cancelTimer = schedule(() => {
+      if (!ownerCanAnswer(silenceAllow)) {
+        log.warn('permission_gate silence not trusted: updates from Telegram are not arriving', { request_id: requestId })
+        settleTimeout(req, 'no answer, and the channel could not receive one from Telegram; fail-closed')
+        return
+      }
+      settle(req, {
+        status: 'silence_allow',
+        requestId,
+        toolUseId: req.toolUseId,
+        reason: `no answer for ${waitMs}ms; allowed by the owner's setting`,
+      })
+    }, waitMs)
   }
 
   function submit(input: PermissionGateSubmitInput): PermissionGateSubmitted {
@@ -219,7 +310,7 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
           tool_use_id: input.toolUseId,
           request_id: existingReqId,
         })
-        return { requestId: existingReqId, result: live }
+        return { requestId: existingReqId, result: live, attached: true }
       }
     }
     const cached = completedByToolUseId.get(input.toolUseId)
@@ -256,23 +347,25 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(input.flags !== undefined ? { flags: input.flags } : {}),
       _fingerprint: fingerprint,
+      _aliveUntil: createdAt + (input.limitMs ?? 0) - ANSWER_MARGIN_MS,
       _settled: false,
-      _timer: null,
+      _cancelTimer: null,
       _resolve: resolver,
     }
+    if (
+      silenceAllow !== undefined &&
+      input.toolUseId.length > 0 &&
+      !NEVER_ON_SILENCE.has(input.toolName) &&
+      createdAt + silenceAllow.afterMs <= req._aliveUntil
+    ) {
+      req.silenceAllowMs = silenceAllow.afterMs
+    }
 
-    req._timer = setTimeout(() => {
-      const stillHere = pending.get(requestId)
-      if (!stillHere || stillHere._settled) return
-      settle(stillHere, {
-        status: 'timeout',
-        requestId,
-        toolUseId: req.toolUseId,
-        reason: `permission confirm timed out after ${timeoutMs}ms`,
-      })
-    }, timeoutMs)
-    const timer = req._timer as unknown as { unref?: () => void }
-    if (typeof timer.unref === 'function') timer.unref()
+    // Until the card is delivered this is the only timer, and it never allows.
+    req._cancelTimer = schedule(
+      () => settleTimeout(req, `permission confirm timed out after ${timeoutMs}ms`),
+      timeoutMs,
+    )
 
     pending.set(requestId, req)
     toolUseIndex.set(input.toolUseId, requestId)
@@ -339,10 +432,8 @@ export function createPermissionGateRelay(deps: PermissionGateRelayDeps): Permis
     cancel,
     isPending: (id) => pending.has(id),
     getPending: (id) => pending.get(id),
-    setTelegramMessageId: (id, messageId) => {
-      const req = pending.get(id)
-      if (req) req.telegramMessageId = messageId
-    },
+    setTelegramMessageId,
+    decisionFor: (chatId, messageId) => decisions.get(`${chatId}:${messageId}`),
     pendingCount: () => pending.size,
     listPendingIds: () => Array.from(pending.keys()),
   }

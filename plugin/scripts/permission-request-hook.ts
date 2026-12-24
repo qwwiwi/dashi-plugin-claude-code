@@ -14,8 +14,10 @@
 // permission-gate-hook.ts).
 //
 // Hard invariants:
-//   * allow is emitted only for `{status:"allow"}` from the plugin, which the
-//     relay produces only on the owner's press. Everything else — plugin
+//   * allow is emitted only for two explicit statuses of the plugin: `allow`
+//     (the owner's press) and `silence_allow` (the relay itself decided that
+//     the owner's setting and a delivered card make silence an allow; this
+//     script never concludes that from a timeout). Everything else — plugin
 //     down, HTTP error, malformed answer, timeout, bad stdin — is a deny with
 //     a message for the agent. Nothing here allows by default and nothing
 //     leaves the agent waiting without a limit.
@@ -183,6 +185,8 @@ export interface PermissionHookRequest {
   readonly headers: Readonly<Record<string, string>>
   readonly body: string
   readonly waitMs: number
+  // When this script gives up; the plugin is told, so it never promises more.
+  readonly limitMs: number
   // For withdrawing the request if this process is told to stop.
   readonly cancelUrl: string
   readonly toolUseId: string
@@ -197,6 +201,7 @@ export function buildRequest(args: {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly envelope: Record<string, unknown>
   readonly ask: PermissionAsk
+  readonly httpMarginMs?: number | undefined
 }): PermissionHookRequest | { readonly deny: string } {
   const { env, envelope, ask } = args
   const base = env.TELEGRAM_WEBHOOK_URL
@@ -215,6 +220,7 @@ export function buildRequest(args: {
   if (!loopback.ok) return { deny: `the Telegram relay URL is refused (${loopback.reason ?? 'loopback gate'})` }
 
   const waitMs = parsePositiveInt(env.PERMISSION_REQUEST_TIMEOUT_MS) ?? DEFAULT_PERMISSION_REQUEST_TIMEOUT_MS
+  const limitMs = waitMs + (args.httpMarginMs ?? HTTP_MARGIN_MS)
   // The relay keys a request by this id, so every dialog gets a fresh one. The
   // id of the event, when there is one, goes along for the audit only.
   const toolUseId = `preq-${randomUUID()}`
@@ -236,12 +242,14 @@ export function buildRequest(args: {
     reason: '',
     source: 'permission_request',
     timeout_ms: waitMs,
+    limit_ms: limitMs,
   })
   return {
     url: `${origin}/hooks/permission/request`,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body,
     waitMs,
+    limitMs,
     cancelUrl: `${origin}/hooks/permission/cancel`,
     toolUseId,
   }
@@ -255,6 +263,7 @@ export function decisionFromAnswer(payload: unknown, waitMs: number): string {
   const p = asRecord(payload)
   switch (p.status) {
     case 'allow':
+    case 'silence_allow':
       return renderAllow()
     case 'deny':
       return renderDeny(
@@ -362,7 +371,7 @@ export async function runPermissionRequestHook(args: RunArgs): Promise<string> {
     )
   }
 
-  const built = buildRequest({ env: args.env, envelope: e, ask })
+  const built = buildRequest({ env: args.env, envelope: e, ask, httpMarginMs: args.httpMarginMs })
   if ('deny' in built) {
     warn(built.deny)
     return renderDeny(`Permission could not be requested: ${built.deny}. ${NOT_PERFORMED}`)
@@ -381,7 +390,7 @@ export async function runPermissionRequestHook(args: RunArgs): Promise<string> {
   const timer = setTimeout(() => {
     limitHit = true
     controller.abort()
-  }, built.waitMs + (args.httpMarginMs ?? HTTP_MARGIN_MS))
+  }, built.limitMs)
   const onStop = (): void => {
     stopped = true
     controller.abort()

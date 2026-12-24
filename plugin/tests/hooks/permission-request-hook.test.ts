@@ -306,7 +306,7 @@ describe('PermissionRequest hook: the owner decides from Telegram', () => {
     expect(hx.edits[0]!.text).toContain('Истёк')
     expect(hx.edits[0]!.text).toContain('rm -rf .git/hooks')
     expect(hx.edits[0]!.keyboard?.inline_keyboard).toEqual([])
-    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт')
+    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт: отклонено, ответа не было')
     expect(hx.edits).toHaveLength(1)
   })
 
@@ -388,7 +388,7 @@ describe('PermissionRequest hook: the owner decides from Telegram', () => {
     expect(decisionOf(await run).behavior).toBe('deny')
     const editsAfterDecision = hx.edits.length
     // Second press, now on Allow: the decision stays deny.
-    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт')
+    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт: отклонено')
     expect(hx.edits).toHaveLength(editsAfterDecision)
     expect(hx.edits.at(-1)!.text).toContain('Запрещено')
   })
@@ -498,7 +498,7 @@ describe('PermissionRequest hook: the owner decides from Telegram', () => {
     expect(hx.edits[0]!.text).toContain('rm -rf .git/hooks')
     expect(hx.edits[0]!.keyboard?.inline_keyboard).toEqual([])
     expect(hx.relay.pendingCount()).toBe(0)
-    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт')
+    expect(await press(hx, card, 'Allow')).toBe('Запрос уже закрыт: отменён')
   })
 
   test('withdrawing closes only the request of that hook', async () => {

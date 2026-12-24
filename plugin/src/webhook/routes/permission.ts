@@ -10,9 +10,9 @@ import type { StatePaths } from '../../config.js'
 import { resolvePermissionGateAllowedUserIds } from '../../config.js'
 import type { Logger } from '../../log.js'
 import { PermissionCancelRouteSchema, PermissionRequestRouteSchema, type PermissionRequestRoute } from '../../schemas.js'
-import { maskSecrets } from '../../safety/redact.js'
+import { maskSecrets, redactSecrets } from '../../safety/redact.js'
 import type { WebhookDeps } from '../server.js'
-import type { PermissionGateCardSource } from '../../telegram/permission-gate-ui.js'
+import { silenceAllowedNote, type PermissionGateCardSource } from '../../telegram/permission-gate-ui.js'
 import { authGate, readJsonBody, reply } from './shared.js'
 
 // Permission-request bodies carry tool_name + a bounded preview/reason
@@ -25,6 +25,30 @@ const PERMISSION_REQUEST_BODY_LIMIT_BYTES = 1024 * 1024
 // request timeout, mirroring ASK_SOCKET_TIMEOUT_MARGIN_MS — the relay's clean
 // timeout verdict must win over a socket abort.
 const PERMISSION_SOCKET_TIMEOUT_MARGIN_MS = 15_000
+
+const MAX_SUMMARY = 160
+
+// The shared redaction knows secrets by their shape. A line that stays in a file
+// also loses whatever is secret by its name or place; hiding too much is fine.
+const SECRET_BY_PLACE: ReadonlyArray<readonly [RegExp, string]> = [
+  [/:\/\/[^\s/@]+@/g, '://***@'],
+  [/(\s(?:-u|--user)[\s=]+)\S+/g, '$1***'],
+  [/(\s-p)[^\s-]\S*/g, '$1***'],
+  [
+    /([\w-]*(?:pass|pwd|token|secret|api[-_]?key|credential|auth)[\w-]*["']?(?:\s*[=:]\s*|\s+))(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s"',}]+)/gi,
+    '$1***',
+  ],
+]
+
+// What was allowed, in one short line for the audit: the command, or the file
+// without its content. Secrets are hidden first, the cut comes after.
+function auditSummary(payload: PermissionRequestRoute, redact: (text: string) => string): string {
+  const whole = payload.full_text ?? payload.preview
+  const isFile = ['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(payload.tool_name)
+  const what = isFile ? whole.split('\n', 1)[0]! : whole
+  const safe = SECRET_BY_PLACE.reduce((t, [re, to]) => t.replace(re, to), redact(what))
+  return Array.from(safe.replace(/\s+/g, ' ').trim()).slice(0, MAX_SUMMARY).join('')
+}
 
 // Append-only audit JSONL for the permission-gate route. Mirrors
 // writeAskAuditEvent; failures are swallowed (audit loss must never block a
@@ -50,7 +74,8 @@ function writePermissionAuditEvent(
 // 2026-06-09: POST /hooks/permission/request — interactive permission confirm.
 // The PreToolUse permission-gate hook posts a `confirm`-tier tool call here.
 // We submit to the relay, send the Allow/Deny keyboard via permissionUi, and
-// long-wait for the verdict, then respond {status: 'allow'|'deny'|'timeout'}.
+// long-wait for the verdict, then respond
+// {status: 'allow'|'silence_allow'|'deny'|'timeout'}.
 // Auth: loopback origin + bearer (same fence as the ask routes). The hook is
 // fail-closed: any non-200 / non-allow verdict denies the tool, so the unhappy
 // paths here all map to a safe deny on the hook side.
@@ -110,9 +135,12 @@ export async function handlePermissionRequest(
   const requestedTimeoutMs = payload.timeout_ms ?? configTimeoutMs
   const effectiveTimeoutMs = Math.min(requestedTimeoutMs, configTimeoutMs)
 
+  // The owner's time may start only at the delivery of the card, so the socket
+  // stays open at least as long as the hook does.
+  const socketTimeoutMs = Math.max(effectiveTimeoutMs, payload.limit_ms ?? 0) + PERMISSION_SOCKET_TIMEOUT_MARGIN_MS
   try {
-    req.setTimeout(effectiveTimeoutMs + PERMISSION_SOCKET_TIMEOUT_MARGIN_MS)
-    res.setTimeout(effectiveTimeoutMs + PERMISSION_SOCKET_TIMEOUT_MARGIN_MS)
+    req.setTimeout(socketTimeoutMs)
+    res.setTimeout(socketTimeoutMs)
   } catch {
     /* old runtime — best effort */
   }
@@ -125,7 +153,7 @@ export async function handlePermissionRequest(
   const answer = (body: Record<string, unknown>): void =>
     reply(res, 200, { ...body, tool_use_id: payload.tool_use_id })
 
-  const { requestId, result } = permissionRelay.submit({
+  const { requestId, result, attached } = permissionRelay.submit({
     toolUseId: payload.tool_use_id,
     sessionId: payload.session_id,
     toolName: payload.tool_name,
@@ -133,6 +161,7 @@ export async function handlePermissionRequest(
     reason: payload.reason,
     chatId,
     timeoutMs: effectiveTimeoutMs,
+    ...(payload.limit_ms !== undefined ? { limitMs: payload.limit_ms } : {}),
     ...(payload.description !== undefined ? { description: payload.description } : {}),
     ...(payload.full_text !== undefined ? { fullText: payload.full_text } : {}),
     ...(payload.source !== undefined ? { source: payload.source } : {}),
@@ -141,12 +170,13 @@ export async function handlePermissionRequest(
   })
 
   // Fresh request → send the keyboard. Replay / sync-resolution → skip
-  // (requestId undefined means the relay already has a verdict).
+  // (requestId undefined means the relay already has a verdict; attached means
+  // the first submit of this request sends the one card and closes it).
   let sentMessageId: number | undefined
   // Snapshot of the request for the closing edit: the relay forgets a request
   // the moment it settles.
   let card: PermissionGateCardSource | undefined
-  if (requestId !== undefined) {
+  if (requestId !== undefined && attached !== true) {
     writePermissionAuditEvent(statePaths, log, {
       event: 'request_created',
       request_id: requestId,
@@ -181,7 +211,16 @@ export async function handlePermissionRequest(
     event: 'request_resolved',
     request_id: verdict.requestId ?? requestId,
     tool_use_id: label(payload.tool_use_id),
-    status: verdict.status,
+    // A joined or replayed request is the same permission: no second line of it.
+    ...(verdict.status === 'silence_allow' && sentMessageId === undefined
+      ? { status: 'silence_allow_replay' }
+      : { status: verdict.status }),
+    ...(verdict.status === 'silence_allow' && sentMessageId !== undefined
+      ? {
+          tool_name: label(payload.tool_name),
+          summary: auditSummary(payload, deps.redact ?? ((t) => redactSecrets(t, webhookToken ? [webhookToken] : []))),
+        }
+      : {}),
   })
 
   // The hook withdrew the request (POST /hooks/permission/cancel: its process
@@ -203,12 +242,23 @@ export async function handlePermissionRequest(
     return
   }
 
-  // Map the relay status to the hook's {allow|deny|timeout} contract. Anything
-  // that isn't an explicit allow becomes deny on the hook side anyway, but we
-  // surface the precise status for the hook's reason string + audit.
+  // Map the relay status to the hook's {allow|silence_allow|deny|timeout}
+  // contract. Anything that isn't an explicit allow becomes deny on the hook
+  // side anyway, but we surface the precise status for the hook's reason
+  // string + audit.
   switch (verdict.status) {
     case 'allow':
       answer({ status: 'allow' })
+      return
+    case 'silence_allow':
+      // The hook first: its own limit is running, and the edit may have to wait
+      // for the chat's rate budget.
+      answer({ status: 'silence_allow' })
+      if (sentMessageId !== undefined && permissionUi.clearKeyboard) {
+        await permissionUi
+          .clearKeyboard(chatId, sentMessageId, silenceAllowedNote(configTimeoutMs), card)
+          .catch(() => {})
+      }
       return
     case 'timeout':
       // Strip the stale keyboard so a late tap can't resolve a future request.

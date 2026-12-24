@@ -138,6 +138,9 @@ export const PermissionRequestRouteSchema = z.object({
   preview: z.string().max(4096).default(''),
   reason: z.string().max(1024).default(''),
   timeout_ms: z.number().int().positive().optional(),
+  // How long the hook itself stays alive, from now. Without it silence can only
+  // refuse: nobody knows whether the hook would still be there for an allow.
+  limit_ms: z.number().int().positive().optional(),
   // PermissionRequest hook (scripts/permission-request-hook.ts) only. All
   // are optional so the PreToolUse gate hook keeps posting its old body.
   //   description: the tool call's own plain-words description;
