@@ -21,8 +21,9 @@ The live progress message names each step in plain words and no longer lists cal
 that tell the owner nothing.
 
 ### Changed
-- Every tool call has a fixed Russian label: files, search, tasks, skills, and MCP
-  tools by known server or by the verb in the action name (#189).
+- Steps have Russian labels: `Bash` and `Agent` use their Russian description; files,
+  search, tasks, skills and MCP tools (by known server or by the verb in the action
+  name) get fixed ones (#189).
 - Service calls (`owner_replied`, the acknowledgement of an agent's message) are not
   steps: they are neither counted nor listed and open no message (#189).
 
