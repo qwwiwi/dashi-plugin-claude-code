@@ -703,11 +703,9 @@ function guestAuthorRejection(msg: NonNullable<Context['update']['guest_message'
   if (msg.from?.is_bot === true) return 'author_is_bot'
   // Anonymous admins and channels: `from` is then a fake user (Bot API).
   if (msg.sender_chat !== undefined) return 'sent_on_behalf_of_chat'
-  // On a message SENT BY a guest bot these name the user / chat whose message
-  // triggered that bot. The text is the bot's, so they grant nothing. The same
-  // person in both fields contradicts nothing: the author still decides.
-  if (msg.guest_bot_caller_chat !== undefined) return 'sent_by_guest_bot'
-  if (msg.guest_bot_caller_user !== undefined && msg.guest_bot_caller_user.id !== msg.from?.id) {
+  // Set only on a message SENT BY a guest bot (TDLib: «the user or chat that caused
+  // the bot to send the guest message»). The text is the bot's, whoever `from` is.
+  if (msg.guest_bot_caller_user !== undefined || msg.guest_bot_caller_chat !== undefined) {
     return 'sent_by_guest_bot'
   }
   // The person pressed send, but a bot wrote the text.
@@ -773,10 +771,14 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
   // inbox, voice transcribed, everything else surfaced as a descriptor. This
   // is the SAME shared builder the DM per-kind handlers use. Computed BEFORE
   // the drop gate so a media-only mention is never dropped for empty text.
-  const descriptors = await buildOwnMediaDescriptors(msg, {
-    photo: photoDownloadDeps(deps),
-    voice: voiceTranscribeDeps(deps),
-  })
+  // A forward is not the caller's own media: its transcript would stand outside
+  // the untrusted block, as if the caller had said it. So it is not opened.
+  const descriptors = isTelegramForward(msg)
+    ? []
+    : await buildOwnMediaDescriptors(msg, {
+        photo: photoDownloadDeps(deps),
+        voice: voiceTranscribeDeps(deps),
+      })
   const renderedMedia = renderInboundMedia(descriptors, deps.botToken)
 
   // Drop only when the mention carries NOTHING — no text/caption AND no

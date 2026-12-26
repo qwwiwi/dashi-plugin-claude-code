@@ -236,6 +236,24 @@ describe('handleGuestMessage', () => {
     expect(content!.replace(match![0]!, '')).not.toContain(text)
   })
 
+  test('guest forward: somebody else\'s voice is never transcribed as the caller\'s words', async () => {
+    const forward = { forward_origin: { type: 'hidden_user', date: 1690000000, sender_user_name: 'Private' } }
+    const voice = { file_id: 'VFWD', duration: 4, mime_type: 'audio/ogg' }
+
+    const withText = makeDeps()
+    const ctx = makeGuestCtx({ text: '@canarybot послушай', fromId: 164795011, guestQueryId: 'gq-fv', voice })
+    Object.assign(ctx.update.guest_message!, forward)
+    await handleGuestMessage(ctx, withText.deps)
+    expect(withText.serverSpy.calls).toHaveLength(1)
+    expect(withText.serverSpy.calls[0]!.params.content).not.toContain('kind="voice"')
+
+    const voiceOnly = makeDeps()
+    const bare = makeGuestCtx({ fromId: 164795011, guestQueryId: 'gq-fv2', voice })
+    Object.assign(bare.update.guest_message!, forward)
+    await handleGuestMessage(bare, voiceOnly.deps)
+    expect(voiceOnly.serverSpy.calls).toHaveLength(0)
+  })
+
   test('allowed caller → registry entry + MCP notification with guest meta', async () => {
     const { deps, serverSpy, registry } = makeDeps()
     const ctx = makeGuestCtx({
@@ -325,6 +343,7 @@ describe('handleGuestMessage', () => {
 
   test('guest_bot_caller_user never replaces the author, even when from looks human', async () => {
     await expectDropped({ fromId: 999, callerId: OWNER }, 'sent_by_guest_bot')
+    await expectDropped({ fromId: OWNER, callerId: OWNER }, 'sent_by_guest_bot')
     await expectDropped({ callerId: OWNER }, 'sent_by_guest_bot')
   })
 
@@ -332,15 +351,6 @@ describe('handleGuestMessage', () => {
     const bot = { id: 42, is_bot: true, first_name: 'b' }
     await expectDropped({ fromId: OWNER, extra: { via_bot: bot } }, 'written_by_bot')
     await expectDropped({ fromId: OWNER, extra: { sender_business_bot: bot } }, 'written_by_bot')
-  })
-
-  test('the owner named in both from and guest_bot_caller_user → delivered', async () => {
-    const { deps, serverSpy } = makeDeps()
-    await handleGuestMessage(
-      makeGuestCtx({ fromId: OWNER, callerId: OWNER, text: 'hi', guestQueryId: 'gq-same' }),
-      deps,
-    )
-    expect(serverSpy.calls.length).toBe(1)
   })
 
   test('guest_bot_caller_chat marks a guest bot message too → drop', async () => {

@@ -25,10 +25,14 @@ Guest mode takes orders only from the person who wrote the message.
   sent by another guest bot, so text written by somebody else's bot passed as an order
   of the owner who had called that bot.
 - Dropped before any download, transcription or answer: a message by a bot, on behalf
-  of a chat (`sender_chat`: anonymous admins, channels), with `guest_bot_caller_chat`
-  or a `guest_bot_caller_user` other than the author, or with text written by an inline
+  of a chat (`sender_chat`: anonymous admins, channels), with
+  `guest_bot_caller_user` / `guest_bot_caller_chat`, or with text written by an inline
   or a business bot (`via_bot`, `sender_business_bot`). The log names the reason, never
   the text.
+- Media of a forwarded guest message is not downloaded or transcribed: the transcript
+  of somebody else's voice note would have read as the caller's own words.
+- Known limit: a business bot connected to the allowlisted account that writes in that
+  person's name cannot be told apart in guest mode, the Bot API does not mark it there.
 - The metadata given to the agent names the author as `sender`, not the user who
   caused a bot's reply.
 
