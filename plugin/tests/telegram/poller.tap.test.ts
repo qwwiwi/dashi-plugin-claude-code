@@ -11,7 +11,9 @@ import { getStatePaths, loadConfig, type AppConfig, type StatePaths } from '../.
 import { createLogger } from '../../src/log.js'
 import { ensureStateDirs, readUpdateOffset } from '../../src/state/store.js'
 import { TelegramPoller } from '../../src/telegram/poller.js'
+import { AlbumBuffer } from '../../src/telegram/album-buffer.js'
 import { startUpdateTap, type UpdateTap, type UpdateTapOptions } from '../../src/telegram/update-tap.js'
+import { breakFiles } from '../helpers/file-handle.js'
 
 const TOKEN = '123456789:AAH-fake_test_token_with_at_least_thirty_chars'
 const OWNER = 164795011
@@ -26,8 +28,8 @@ const log = createLogger('test', {
   stream: { write: (text: string) => { printed += text; return true } } as unknown as NodeJS.WritableStream,
 })
 
-function configured(update_tap?: { dir: string; max_files: number }): AppConfig {
-  writeFileSync(join(root, 'config.json'), JSON.stringify(update_tap === undefined ? {} : { update_tap }))
+function configured(update_tap?: { dir: string; max_files: number }, more: Record<string, unknown> = {}): AppConfig {
+  writeFileSync(join(root, 'config.json'), JSON.stringify(update_tap === undefined ? more : { ...more, update_tap }))
   return loadConfig({ TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_ALLOWED_USER_IDS: String(OWNER), TELEGRAM_STATE_DIR: root })
 }
 
@@ -88,8 +90,9 @@ async function rig(
   return { poller, handled, asked, tap }
 }
 
-async function until(met: () => boolean): Promise<void> {
-  for (let i = 0; i < 200 && !met(); i++) await new Promise((r) => setTimeout(r, 5))
+const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+async function until(met: () => boolean, rounds = 200): Promise<void> {
+  for (let i = 0; i < rounds && !met(); i++) await new Promise((r) => setTimeout(r, 5))
   expect(met()).toBe(true)
 }
 
@@ -173,6 +176,38 @@ describe('with update_tap', () => {
     await run
     expect(readUpdateOffset(paths)).toBe(41)
     expect(JSON.parse(readFileSync(join(dir, 'gap.json'), 'utf8'))).toMatchObject({ n: 20, update_id: 39 })
+  })
+
+  test.each([2000, 400])('an album whose second part waits in Telegram while the disk hangs stays one (%i ms)', async (flush_ms) => {
+    const albums: number[][] = []
+    const buffer = new AlbumBuffer<number>({ flushMs: flush_ms })
+    const { poller } = await rig([[inGroup(1), ofOwner(2)], [ofOwner(3)]], {
+      config: configured({ dir, max_files: 10 }, { album: { flush_ms } }),
+      tap: { writeDraft: () => new Promise(() => {}) },
+      onUpdate: async (u) => {
+        if (u.update_id > 1) buffer.push('album', u.update_id, (album) => void albums.push(album.messages))
+      },
+    })
+    const back = await breakFiles('write', () => new Promise(() => {})) // gap.json hangs too
+    try {
+      const run = poller.start()
+      await until(() => albums.length > 0, 1000)
+      await poller.stop()
+      await run
+      expect(albums).toEqual([[2, 3]])
+    } finally {
+      back()
+    }
+  })
+
+  test('a full batch leaves no mark when the session has everything', async () => {
+    const { poller, handled, asked } = await rig([Array.from({ length: 100 }, (_, i) => ofOwner(i + 1))], {
+      onUpdate: () => pause(1),
+    })
+    await poller.pollOnce()
+    expect(handled.length).toBe(100)
+    expect(asked.length).toBe(1)
+    await until(() => !existsSync(join(dir, 'owner')))
   })
 
   test('a folder that is gone stops nobody', async () => {

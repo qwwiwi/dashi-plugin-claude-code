@@ -571,8 +571,8 @@ export class TelegramPoller {
    * first. The updates themselves are handled by now, so only a message that
    * arrives at this very moment waits, and the tap has a limit for that.
    */
-  private async finishTap(tap: UpdateTap, complete: boolean): Promise<void> {
-    tap.roundOver(complete)
+  private async finishTap(tap: UpdateTap): Promise<void> {
+    if (!this.stopping) tap.roundOver() // else some of them may not be handled
     await tap.done()
     if (!this.offsetWaits || this.offset === undefined) return
     this.offsetWaits = false
@@ -666,7 +666,7 @@ export class TelegramPoller {
       // bad update poisons the queue forever.
       this.advance(v.update_id)
     }
-    if (this.deps.tap) await this.finishTap(this.deps.tap, updates.length < FULL_BATCH)
+    if (this.deps.tap) await this.finishTap(this.deps.tap)
 
     return { handled, errors, offsetAfter: this.offset }
   }
@@ -764,7 +764,7 @@ export class TelegramPoller {
         if (!this.stopping && updates.length < FULL_BATCH) {
           for (const waiter of serves) waiter.finish(true)
         }
-        if (this.deps.tap) await this.finishTap(this.deps.tap, !this.stopping && updates.length < FULL_BATCH)
+        if (this.deps.tap) await this.finishTap(this.deps.tap)
       } catch (err) {
         if (this.stopping) return
         // Our own cut of the long poll, not a failure: the short round is next.

@@ -1,9 +1,11 @@
 // The update tap: updates of groups and channels as files for another program.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { execFileSync } from 'child_process'
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -21,14 +23,17 @@ import { join } from 'path'
 import type { AppConfig } from '../../src/config.js'
 import type { Logger } from '../../src/log.js'
 import { startUpdateTap, type UpdateTap, type UpdateTapOptions } from '../../src/telegram/update-tap.js'
+import { breakFiles, writeOnly } from '../helpers/file-handle.js'
 
 const OWNER = 164795011
 const STRANGER = 700100
+const COLLEAGUE = 700200
 const GROUP = { id: -1001, type: 'supergroup', title: 'Секретный чат' }
 
 let root: string
 let dir: string
 let lines: Array<{ msg: string; ctx: Record<string, unknown> | undefined }>
+let repair: Array<() => void>
 
 const log: Logger = {
   debug: (msg, ctx) => void lines.push({ msg, ctx }),
@@ -42,19 +47,23 @@ beforeEach(() => {
   dir = join(root, 'updates')
   mkdirSync(dir, { mode: 0o700 })
   lines = []
+  repair = []
 })
 
 afterEach(() => {
+  for (const back of repair) back()
   chmodSync(dir, 0o700)
   rmSync(root, { recursive: true, force: true })
 })
 
-function settings(max_files = 100, at = dir): Pick<AppConfig, 'allowed_user_ids' | 'bot_id' | 'update_tap'> {
-  return { bot_id: 42, allowed_user_ids: [OWNER], update_tap: { dir: at, max_files } }
+type Settings = Pick<AppConfig, 'album' | 'allowed_user_ids' | 'bot_id' | 'owner_chat_ids' | 'update_tap'>
+
+function settings(max_files = 100, at = dir): Settings {
+  return { bot_id: 42, album: { flush_ms: 2000 }, allowed_user_ids: [OWNER], update_tap: { dir: at, max_files } }
 }
 
-async function started(max = 100, options: UpdateTapOptions = {}): Promise<UpdateTap> {
-  const tap = await startUpdateTap(settings(max), log, options)
+async function started(max = 100, options: UpdateTapOptions = {}, more: Partial<Settings> = {}): Promise<UpdateTap> {
+  const tap = await startUpdateTap({ ...settings(max), ...more }, log, options)
   if (tap === undefined) throw new Error('the tap did not start')
   return tap
 }
@@ -93,6 +102,7 @@ const left = (): string[] => readdirSync(dir).filter((n) => /^\d+\.json$/.test(n
 const drafts = (): string[] => readdirSync(dir).filter((n) => n.startsWith('.'))
 const read = (name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'))
 const gap = (): unknown => read('gap.json')
+const pause = (ms = 30): Promise<void> => new Promise((r) => setTimeout(r, ms))
 async function until(met: () => boolean): Promise<void> {
   for (let i = 0; i < 200 && !met(); i++) await new Promise((r) => setTimeout(r, 5))
   expect(met()).toBe(true)
@@ -130,6 +140,49 @@ describe('start', () => {
     expect(lines.length).toBe(1)
     expect(JSON.stringify(lines)).not.toContain(root)
     expect(readdirSync(dir)).toEqual([])
+  })
+
+  test('a folder of another bot stays as it is, the tap is off with one line', async () => {
+    const said = '{"version": 2, "bot_id": 43, "started_at": 1}'
+    writeFileSync(join(dir, 'tap.json'), said)
+    expect(await startUpdateTap(settings(), log)).toBeUndefined()
+    expect(readFileSync(join(dir, 'tap.json'), 'utf8')).toBe(said)
+    expect(readdirSync(dir)).toEqual(['tap.json'])
+    expect(lines.length).toBe(1)
+  })
+
+  test('a new start of the same bot renews tap.json', async () => {
+    await started(100, { now: () => 1000_000 })
+    await started(100, { now: () => 2000_000 })
+    expect(read('tap.json')).toEqual({ version: 2, bot_id: 42, started_at: 2000 })
+  })
+
+  test.each([
+    ['tap.json cannot be replaced', () => mkdirSync(join(dir, 'tap.json'))],
+    ['tap.json is too long to be ours', () => writeFileSync(join(dir, 'tap.json'), '{"bot_id": 43}'.padEnd(5000))],
+    ['tap.json is a link', () => { writeFileSync(join(root, 'far'), '{}'); symlinkSync(join(root, 'far'), join(dir, 'tap.json')) }],
+    ['gap.json has another name elsewhere', () => { writeFileSync(join(root, 'far'), ''); linkSync(join(root, 'far'), join(dir, 'gap.json')) }],
+    ['gap.json is a pipe', () => { execFileSync('mkfifo', [join(dir, 'gap.json')]) }],
+    ['the disk is full', async () => {
+      repair.push(await breakFiles('sync', async () => { throw new Error('ENOSPC') }))
+    }],
+  ])('%s: no header, so no tap, with one line', async (_name, make) => {
+    await make()
+    expect(await startUpdateTap(settings(), log)).toBeUndefined()
+    expect(lines.length).toBe(1)
+    expect(JSON.stringify(lines)).not.toContain(root)
+    expect(left()).toEqual([])
+  })
+
+  test('a disk that hangs at the start: the tap is off and publishes no header later', async () => {
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    repair.push(await breakFiles('sync', async (sync, args) => { await hangs; return sync(...args) }))
+    expect(await startUpdateTap(settings(), log, { startLimitMs: 40, limitMs: 40 })).toBeUndefined()
+    expect(lines.length).toBe(1)
+    free()
+    await pause()
+    expect(existsSync(join(dir, 'tap.json'))).toBe(false)
   })
 
   test('drafts of a crash go away, files that wait stay', async () => {
@@ -171,16 +224,54 @@ describe('what is left', () => {
     })
   })
 
-  test('of my_chat_member of a private chat only who and when', async () => {
+  test('my_chat_member of a private chat is not written at all', async () => {
     const tap = await started()
-    await put(tap, member(13, { id: STRANGER, type: 'private', first_name: 'Имя' }, STRANGER))
-    expect(read('13.json')).toEqual({
-      update_id: 13,
-      my_chat_member: {
-        date: 9, chat: { id: STRANGER, type: 'private' },
-        from: { id: STRANGER, is_bot: false, first_name: 'Имя', last_name: 'Фамилия', username: 'login' },
-      },
+    await put(
+      tap,
+      member(13, { id: STRANGER, type: 'private', first_name: 'Имя' }, STRANGER),
+      member(14, { id: OWNER, type: 'private', first_name: 'Имя' }),
+      member(15, { ...GROUP, is_direct_messages: true }, STRANGER),
+    )
+    expect(left()).toEqual([])
+    expect(gap()).toEqual({ n: 0, update_id: 0, member: false })
+  })
+
+  test.each(['message', 'edited_message', 'channel_post', 'edited_channel_post'])(
+    '%s in the direct messages of a channel is private: only who and when', async (kind) => {
+      const tap = await started()
+      const chat = { id: -1002, type: 'supergroup', title: 'Канал', is_direct_messages: true }
+      const event = { message_id: 7, date: 5, chat, direct_messages_topic: { topic_id: 1 }, text: 'личное', caption: 'личное' }
+      await put(tap, { update_id: 12, [kind]: { ...event, from: from(STRANGER) } }, { update_id: 13, [kind]: { ...event, from: from(OWNER) } })
+      expect(read('12.json')).toEqual({
+        update_id: 12,
+        [kind]: {
+          message_id: 7, date: 5, chat: { id: -1002, type: 'private' },
+          from: { id: STRANGER, is_bot: false, first_name: 'Имя', last_name: 'Фамилия', username: 'login' },
+        },
+      })
+      expect(left()).toEqual(['12.json'])
+      expect(existsSync(join(dir, 'owner'))).toBe(false) // the session does not get these
+      expect(gap()).toEqual({ n: 0, update_id: 0, member: false })
     })
+
+  test('the owner is whom owner_chat_ids names, another allowed user is not', async () => {
+    const boss = 700300
+    const tap = await started(100, {}, { allowed_user_ids: [OWNER, COLLEAGUE], owner_chat_ids: [OWNER, boss] })
+    await put(tap, dm(1, COLLEAGUE), dm(2, OWNER), dm(3, boss))
+    expect(left()).toEqual(['1.json'])
+    expect(readFileSync(join(dir, '1.json'), 'utf8')).not.toContain('личное')
+    tap.ownerHanded(2)
+    tap.ownerHanded(3)
+    await pause()
+    expect(existsSync(join(dir, 'owner'))).toBe(false) // the colleague is not waited for
+  })
+
+  test('several allowed users and no owner_chat_ids: nobody is taken for the owner', async () => {
+    const tap = await started(100, {}, { allowed_user_ids: [OWNER, COLLEAGUE] })
+    await put(tap, dm(1, COLLEAGUE), dm(2, OWNER))
+    expect(left()).toEqual(['1.json', '2.json'])
+    for (const name of left()) expect(readFileSync(join(dir, name), 'utf8')).not.toContain('личное')
+    expect(existsSync(join(dir, 'owner'))).toBe(false)
   })
 
   test('nothing of the owner in private, and nothing of other kinds', async () => {
@@ -208,6 +299,38 @@ describe('what is left', () => {
     expect(read('21.json')).toEqual(group(21, 'первый'))
     expect(left()).toEqual(['21.json'])
     expect(gap()).toEqual({ n: 0, update_id: 0, member: false })
+  })
+
+  test('what has the name of an update but is no file of ours is a loss and stays as it is', async () => {
+    const far = join(root, 'far')
+    writeFileSync(far, 'чужое')
+    symlinkSync(far, join(dir, '1.json'))
+    linkSync(far, join(dir, '2.json'))
+    mkdirSync(join(dir, '3.json'))
+    const tap = await started()
+    await put(tap, group(1), group(2), group(3), group(4))
+    expect(gap()).toEqual({ n: 3, update_id: 3, member: false })
+    expect(readFileSync(far, 'utf8')).toBe('чужое')
+    expect(lstatSync(join(dir, '1.json')).isSymbolicLink()).toBe(true)
+    expect(statSync(join(dir, '3.json')).isDirectory()).toBe(true)
+    expect(read('4.json')).toEqual(group(4))
+    expect(drafts()).toEqual([])
+  })
+
+  test('a file that appears during the write is not replaced', async () => {
+    const tap = await started(100, {
+      writeDraft: async (path, text) => {
+        writeFileSync(path, text)
+        if (path.endsWith('.1.json')) writeFileSync(join(dir, '1.json'), 'раньше')
+        if (path.endsWith('.2.json')) symlinkSync(join(root, 'far'), join(dir, '2.json'))
+      },
+    })
+    await put(tap, group(1), group(2), group(3))
+    expect(readFileSync(join(dir, '1.json'), 'utf8')).toBe('раньше')
+    expect(lstatSync(join(dir, '2.json')).isSymbolicLink()).toBe(true)
+    expect(gap()).toEqual({ n: 1, update_id: 2, member: false })
+    expect(statSync(join(dir, '3.json')).nlink).toBe(1)
+    expect(drafts()).toEqual([])
   })
 })
 
@@ -240,6 +363,37 @@ describe('limits', () => {
     expect(existsSync(join(dir, '3.json'))).toBe(true)
     expect(existsSync(join(dir, '4.json'))).toBe(false)
     expect(gap()).toEqual({ n: 2, update_id: 4, member: false })
+  })
+})
+
+describe('separate places', () => {
+  test('news about the bot take no place of messages, also after a restart', async () => {
+    const tap = await started(2)
+    await put(tap, member(1), member(2), member(3))
+    await put(tap, group(4))
+    const again = await started(2)
+    await put(again, group(5), group(6), member(7))
+    expect(left()).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json', '7.json'])
+    expect(gap()).toEqual({ n: 1, update_id: 6, member: false })
+  })
+
+  test('and have 200 places, not those of messages', async () => {
+    const tap = await started(100)
+    await put(tap, ...Array.from({ length: 201 }, (_, i) => member(1000 + i)), group(5000))
+    expect(left().length).toBe(201)
+    expect(gap()).toEqual({ n: 1, update_id: 1200, member: true })
+  })
+
+  test('a draft that cannot be removed takes a place', async () => {
+    const tap = await started(1, {
+      // Neither to be published nor to be removed.
+      writeDraft: async (path) => { mkdirSync(path); writeFileSync(join(path, 'x'), '') },
+    })
+    await put(tap, group(1))
+    await put(tap, group(2))
+    await put(tap, group(3))
+    expect(drafts()).toEqual(['.1.json'])
+    expect(gap()).toEqual({ n: 3, update_id: 3, member: false })
   })
 })
 
@@ -309,7 +463,95 @@ describe('the gap', () => {
   })
 })
 
+describe('the gap on a disk that fails', () => {
+  const tooBig = (id: number): Record<string, unknown> => group(id, 'x'.repeat(300 * 1024))
+
+  test('short writes are finished', async () => {
+    const tap = await started()
+    repair.push(await breakFiles('write', (write, args) => writeOnly(5, write, args)))
+    await put(tap, tooBig(1))
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+    expect(statSync(join(dir, 'gap.json')).size).toBe(256)
+  })
+
+  test('a write of nothing is a failure: the loss is kept', async () => {
+    const tap = await started()
+    const back = await breakFiles('write', async () => ({ bytesWritten: 0 }))
+    repair.push(back)
+    await put(tap, tooBig(1))
+    back()
+    await put(tap)
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+  })
+
+  test('a write that breaks in the middle counts nothing twice', async () => {
+    const tap = await started()
+    await put(tap, tooBig(1))
+    const back = await breakFiles('write', async (write, args) => { await writeOnly(8, write, args); throw new Error('EIO') })
+    repair.push(back)
+    await put(tap, tooBig(2))
+    back()
+    await put(tap)
+    expect(gap()).toEqual({ n: 2, update_id: 2, member: false })
+  })
+
+  test('a loss during the write does not disappear and does not become one about the bot', async () => {
+    const tap = await started(100, { limitMs: 40 })
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    repair.push(await breakFiles('write', async (write, args) => { await hangs; return write(...args) }))
+    await put(tap, { update_id: 1, my_chat_member: null })
+    await put(tap, tooBig(2))
+    writeFileSync(join(dir, 'gap.seen'), '1') // the reader has the first one
+    free()
+    await until(() => (gap() as { n: number }).n === 2)
+    expect(gap()).toEqual({ n: 2, update_id: 2, member: false })
+  })
+
+  test('gap.json with a second name is refused, the loss is kept', async () => {
+    const tap = await started()
+    const before = readFileSync(join(dir, 'gap.json'), 'utf8')
+    linkSync(join(dir, 'gap.json'), join(root, 'second'))
+    await put(tap, tooBig(1))
+    expect(readFileSync(join(root, 'second'), 'utf8')).toBe(before)
+    rmSync(join(root, 'second'))
+    await put(tap)
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+  })
+
+  test.each([
+    ['a pipe', (at: string) => void execFileSync('mkfifo', [at])],
+    ['a link', (at: string) => { writeFileSync(join(root, 'far'), '1'); symlinkSync(join(root, 'far'), at) }],
+    ['a folder', (at: string) => mkdirSync(at)],
+    ['too long', (at: string) => writeFileSync(at, `1${' '.repeat(1024 * 1024)}`)],
+  ])('gap.seen that is %s is no answer and stops nothing', async (_name, make) => {
+    const tap = await started()
+    await put(tap, { update_id: 1, my_chat_member: null })
+    make(join(dir, 'gap.seen'))
+    await put(tap, tooBig(2))
+    expect(gap()).toEqual({ n: 2, update_id: 2, member: true })
+  })
+
+  test('a gap.json that has grown is made anew', async () => {
+    writeFileSync(join(dir, 'gap.json'), '{"n": 3, "update_id": 1, "member": false}'.padEnd(1024 * 1024))
+    await started()
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true })
+    expect(statSync(join(dir, 'gap.json')).size).toBe(256)
+  })
+})
+
 describe('a slow disk', () => {
+  test.each([[2000, 1000], [400, 200]])(
+    'with an album timer of %i ms the poller waits %i ms at most, gap.json included', async (flush_ms, limit) => {
+      const tap = await started(100, { writeDraft: () => new Promise(() => {}) }, { album: { flush_ms } })
+      repair.push(await breakFiles('write', () => new Promise(() => {})))
+      for (const id of [1, 2, 3]) {
+        const begun = performance.now()
+        await put(tap, group(id))
+        expect(performance.now() - begun).toBeLessThan(limit + 50)
+      }
+    })
+
   test('a write has its limit, then it is a gap; what hangs is not waited for again', async () => {
     let free = (): void => {}
     const tap = await started(100, {
@@ -337,7 +579,7 @@ describe('the owner waits', () => {
   test('the mark has the time of the first message and goes with the last', async () => {
     let clock = 1_766_750_000_000
     const tap = await started(100, { now: () => clock })
-    tap.roundOver(true)
+    tap.roundOver()
     tap.take([dm(1, OWNER)])
     await until(() => existsSync(mark()))
     clock += 60_000
@@ -361,16 +603,74 @@ describe('the owner waits', () => {
     expect(existsSync(join(dir, 'other'))).toBe(false)
   })
 
-  test('a mark of a crash keeps its time until nothing more can come', async () => {
+  test('the mark of this run goes when all is handed over, however full the batch was', async () => {
+    const tap = await started()
+    tap.take([dm(1, OWNER)])
+    await until(() => existsSync(mark()))
+    tap.ownerHanded(1)
+    await until(() => !existsSync(mark()))
+  })
+
+  test('a mark of a crash keeps its time until the first round is handled', async () => {
     writeFileSync(mark(), '')
     utimesSync(mark(), 1000, 1000)
     const tap = await started()
+    tap.take([dm(1, OWNER), dm(2, OWNER)])
+    tap.ownerHanded(1)
+    await pause()
+    expect(statSync(mark()).mtimeMs).toBe(1_000_000)
+    tap.ownerHanded(2)
+    await pause()
+    expect(statSync(mark()).mtimeMs).toBe(1_000_000)
+    tap.roundOver()
+    await until(() => !existsSync(mark()))
+  })
+
+  test('a handler that is faster than the disk leaves no mark, and the next wait has its own time', async () => {
+    let clock = 1_766_750_000_000
+    const tap = await started(100, { now: () => clock })
+    tap.roundOver()
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    repair.push(await breakFiles('utimes', async (utimes, args) => { await hangs; return utimes(...args) }))
     tap.take([dm(1, OWNER)])
     tap.ownerHanded(1)
-    tap.roundOver(false) // a full batch: more messages may wait in Telegram
-    await new Promise((r) => setTimeout(r, 20))
-    expect(statSync(mark()).mtimeMs).toBe(1_000_000)
-    tap.roundOver(true)
+    clock += 60_000
+    tap.take([dm(2, OWNER)])
+    await pause()
+    free()
+    await until(() => existsSync(mark()) && statSync(mark()).mtimeMs === clock)
+    tap.ownerHanded(2)
+    await until(() => !existsSync(mark()))
+    await pause()
+    expect(existsSync(mark())).toBe(false)
+  })
+
+  test('a mark that was made only in part does not stay', async () => {
+    const tap = await started()
+    tap.roundOver()
+    const back = await breakFiles('utimes', async () => { throw new Error('EIO') })
+    repair.push(back)
+    tap.take([dm(1, OWNER)])
+    await pause()
+    tap.ownerHanded(1)
+    await pause()
+    back()
+    await put(tap)
+    await until(() => !existsSync(mark()))
+  })
+
+  test('every part that waits has its own number, and only the owner gets one', async () => {
+    const tap = await started()
+    tap.roundOver()
+    const first = tap.ownerWaits(OWNER)
+    const second = tap.ownerWaits(OWNER)
+    expect(tap.ownerWaits(STRANGER)).toBeUndefined()
+    if (first === undefined || second === undefined) throw new Error('the owner is not known')
+    tap.ownerHanded(first)
+    await pause()
+    expect(existsSync(mark())).toBe(true)
+    tap.ownerHanded(second)
     await until(() => !existsSync(mark()))
   })
 })

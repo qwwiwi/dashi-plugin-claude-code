@@ -116,6 +116,8 @@ export interface AlbumEntry {
    *  (those builds dropped unaddressed fragments at the gate, so anything
    *  on disk was addressed at the time). */
   addressedAtPush?: boolean
+  /** Update tap: under what the owner waits for this item. Never on disk. */
+  ownerWait?: symbol
 }
 
 // Album-level dispatch deps. Subset of HandlerDeps used by sendAlbumNotification.
@@ -1028,7 +1030,12 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
-  if (input.chatType === 'private') deps.ownerWaiting?.ownerWaits(bufferKey)
+  // A number for each part: an album that is being sent must not end the
+  // waiting of parts that came later under the same key.
+  const ownerWait = input.chatType === 'private'
+    ? deps.ownerWaiting?.ownerWaits(Number(senderIdAtPush))
+    : undefined
+  if (ownerWait !== undefined) entry.ownerWait = ownerWait
   deps.albumBuffer.push(bufferKey, entry, (album) => {
     // Flush callback — dispatch once, then either drop the on-disk dir
     // (success) or move it to dead-letter (failure inside dispatch).
@@ -1063,7 +1070,9 @@ async function tryRouteToAlbumBuffer(
           error: err instanceof Error ? err.message : String(err),
         })
       }
-      deps.ownerWaiting?.ownerHanded(bufferKey)
+      for (const { ownerWait: key } of album.messages) {
+        if (key !== undefined) deps.ownerWaiting?.ownerHanded(key)
+      }
       if (!deps.statePaths?.root) return
       if (flushOk) {
         await dropAlbumDir(deps.statePaths.root, bufferKey).catch((rmErr: unknown) => {
