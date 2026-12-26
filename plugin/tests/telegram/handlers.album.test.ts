@@ -454,6 +454,29 @@ describe('AlbumBuffer chat isolation (Bug #1)', () => {
 // Bug #2 — durability: persistence happens before the buffer is fed
 // ─────────────────────────────────────────────────────────────────────
 
+describe('update tap: the owner waits until the album is with the session', () => {
+  test.each([['delivered', false], ['refused by the session', true]])('%s', async (_name, fails) => {
+    const clock = makeClock()
+    const said: string[] = []
+    const { deps, statePaths } = makeDeps({
+      albumBuffer: makeBuffer(50, clock),
+      server: { notification: async () => { said.push('session'); if (fails) throw new Error('x') } },
+    })
+    deps.ownerWaiting = {
+      ownerWaits: (key) => void said.push(`waits ${key}`),
+      ownerHanded: (key) => void said.push(`handed ${key}`),
+    }
+    const key = compositeAlbumKey('164795011', 'mg')
+    await handleInboundDocument(
+      makeAlbumCtx({ chatId: 164795011, fromId: 164795011, messageId: 1, mediaGroupId: 'mg', fileId: 'd' }), deps,
+    )
+    expect(said).toEqual([`waits ${key}`])
+    await clock.tick(60)
+    expect(said).toEqual([`waits ${key}`, 'session', `handed ${key}`])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+})
+
 describe('Album fragment persistence (Bug #2)', () => {
   test('a buffered album fragment is written to disk before the timer fires', async () => {
     const clock = makeClock()

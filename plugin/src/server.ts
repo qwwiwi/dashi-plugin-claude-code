@@ -131,6 +131,7 @@ import {
 import { pickVoiceEnv, voiceSecrets } from './telegram/media.js'
 import { GuestQueryRegistry } from './telegram/guest-queries.js'
 import { AlbumBuffer } from './telegram/album-buffer.js'
+import { startUpdateTap } from './telegram/update-tap.js'
 import {
   ensureAlbumsDir,
   recoverPendingAlbums,
@@ -1687,11 +1688,16 @@ try {
 // which dispatches to the bot.on(...) handlers registered above.
 // ─────────────────────────────────────────────────────────────────────
 
+// Updates of chats for another program on this machine (config.update_tap).
+const updateTap = config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined
+if (updateTap !== undefined) handlerDeps.ownerWaiting = updateTap
+
 poller = new TelegramPoller({
   bot,
   config,
   statePaths,
   log,
+  ...(updateTap !== undefined ? { tap: updateTap } : {}),
   onUpdate: async (update) => {
     await bot.handleUpdate(update)
   },

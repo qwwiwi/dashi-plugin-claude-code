@@ -32,6 +32,7 @@ import type { AppConfig, StatePaths } from '../config.js'
 import type { Logger } from '../log.js'
 import { TelegramUpdateSchema } from '../schemas.js'
 import { readUpdateOffset, writeDeadLetter, writeUpdateOffset } from '../state/store.js'
+import type { UpdateTap } from './update-tap.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // Public types
@@ -61,6 +62,9 @@ export interface PollerDeps {
   statePaths: StatePaths
   log: Logger
   onUpdate: (update: Update) => Promise<void>
+  // Leaves updates of chats as files for another program. Absent unless
+  // config.update_tap is set and its folder is safe.
+  tap?: UpdateTap
 }
 
 export interface PollResult {
@@ -127,6 +131,8 @@ const ALLOWED_UPDATES: ReadonlyArray<Exclude<keyof Update, 'update_id'>> = [
   // handler itself is only registered when config.guest_mode.enabled.
   'guest_message',
 ]
+// Who added the bot to a chat, or put it out: only the reader of the tap asks.
+const ALLOWED_WITH_TAP: typeof ALLOWED_UPDATES = [...ALLOWED_UPDATES, 'my_chat_member']
 
 // ─────────────────────────────────────────────────────────────────────
 // Token lock: bot.pid file with PID liveness check.
@@ -448,6 +454,8 @@ export class TelegramPoller {
   // The getUpdates call in flight and the waiters it is a proof for.
   private request: { readonly ctl: AbortController; readonly serves: ReadonlyArray<ProofWaiter> } | undefined
   private offset: number | undefined
+  // The offset on disk is behind `offset`: files of the tap are not there yet.
+  private offsetWaits = false
   private readonly stopCtl = new AbortController()
   private runningLoop: Promise<void> | undefined
 
@@ -544,6 +552,33 @@ export class TelegramPoller {
     })
   }
 
+  private allowedUpdates(): typeof ALLOWED_UPDATES {
+    return this.deps.tap === undefined ? ALLOWED_UPDATES : ALLOWED_WITH_TAP
+  }
+
+  private advance(updateId: number): void {
+    this.offset = updateId + 1
+    if (this.deps.tap?.busy === true) {
+      this.offsetWaits = true
+      return
+    }
+    this.offsetWaits = false
+    writeUpdateOffset(this.deps.statePaths, this.offset)
+  }
+
+  /**
+   * After a round, before the next one confirms it to Telegram: the files come
+   * first. The updates themselves are handled by now, so only a message that
+   * arrives at this very moment waits, and the tap has a limit for that.
+   */
+  private async finishTap(tap: UpdateTap, complete: boolean): Promise<void> {
+    tap.roundOver(complete)
+    await tap.done()
+    if (!this.offsetWaits || this.offset === undefined) return
+    this.offsetWaits = false
+    writeUpdateOffset(this.deps.statePaths, this.offset)
+  }
+
   /**
    * Signal the loop to exit. Safe to call multiple times. Returns when
    * the loop has actually stopped.
@@ -575,10 +610,11 @@ export class TelegramPoller {
       offset?: number
       timeout: number
       allowed_updates: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
-    } = { timeout: 0, allowed_updates: ALLOWED_UPDATES }
+    } = { timeout: 0, allowed_updates: this.allowedUpdates() }
     if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
     const updates = await this.getUpdates(getUpdatesParams)
+    this.deps.tap?.take(updates)
 
     let handled = 0
     let errors = 0
@@ -601,8 +637,7 @@ export class TelegramPoller {
           })
         }
         if (v.update_id !== undefined) {
-          this.offset = v.update_id + 1
-          writeUpdateOffset(this.deps.statePaths, this.offset)
+          this.advance(v.update_id)
         }
         continue
       }
@@ -626,11 +661,12 @@ export class TelegramPoller {
           })
         }
       }
+      this.deps.tap?.ownerHanded(v.update_id)
       // ALWAYS advance offset, even on handler error. Otherwise a single
       // bad update poisons the queue forever.
-      this.offset = v.update_id + 1
-      writeUpdateOffset(this.deps.statePaths, this.offset)
+      this.advance(v.update_id)
     }
+    if (this.deps.tap) await this.finishTap(this.deps.tap, updates.length < FULL_BATCH)
 
     return { handled, errors, offsetAfter: this.offset }
   }
@@ -660,7 +696,7 @@ export class TelegramPoller {
           allowed_updates: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
         } = {
           timeout: serves.length > 0 ? 0 : LONG_POLL_TIMEOUT_SEC,
-          allowed_updates: ALLOWED_UPDATES,
+          allowed_updates: this.allowedUpdates(),
         }
         if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
@@ -677,6 +713,7 @@ export class TelegramPoller {
         conflict401Counter = 0
         unauthorizedCounter = 0
         floodCounter = 0
+        this.deps.tap?.take(updates)
 
         for (const update of updates as unknown[]) {
           if (this.stopping) break
@@ -698,8 +735,7 @@ export class TelegramPoller {
               })
             }
             if (v.update_id !== undefined) {
-              this.offset = v.update_id + 1
-              writeUpdateOffset(this.deps.statePaths, this.offset)
+              this.advance(v.update_id)
             }
             continue
           }
@@ -722,12 +758,13 @@ export class TelegramPoller {
               })
             }
           }
-          this.offset = v.update_id + 1
-          writeUpdateOffset(this.deps.statePaths, this.offset)
+          this.deps.tap?.ownerHanded(v.update_id)
+          this.advance(v.update_id)
         }
         if (!this.stopping && updates.length < FULL_BATCH) {
           for (const waiter of serves) waiter.finish(true)
         }
+        if (this.deps.tap) await this.finishTap(this.deps.tap, !this.stopping && updates.length < FULL_BATCH)
       } catch (err) {
         if (this.stopping) return
         // Our own cut of the long poll, not a failure: the short round is next.

@@ -730,3 +730,24 @@ describe('resolveAskGuardMode', () => {
     expect(resolveAskGuardMode(cfg)).toBe('advisory')
   })
 })
+
+describe('update_tap', () => {
+  const load = (block?: unknown) => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify(block === undefined ? {} : { update_tap: block }))
+    return loadConfig(env())
+  }
+
+  test('is not in the config unless it was set', () => {
+    expect('update_tap' in load()).toBe(false)
+  })
+
+  test('is taken as it is', () => {
+    expect(load({ dir: '/a', max_files: 5 }).update_tap).toEqual({ dir: '/a', max_files: 5 })
+  })
+
+  test('a block that makes no sense never stops the channel: it names no folder, so the tap stays off', () => {
+    for (const block of ['x', null, {}, { dir: 1, max_files: 5 }, { dir: '/a', max_files: 0 }]) {
+      expect(load(block).update_tap).toEqual({ dir: '', max_files: 1 })
+    }
+  })
+})

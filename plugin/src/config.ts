@@ -492,6 +492,14 @@ export const AppConfigSchema = z.object({
     fold_min_sec: z.number().int().nonnegative().default(30),
     with_mirror: z.boolean().default(false),
   }).optional(),
+  // Updates of groups and channels as files for another program on this
+  // machine, see telegram/update-tap.ts. No key: nothing is written, and
+  // Telegram is asked for the same updates as ever. A block that makes no sense
+  // names no folder: the tap stays off and says so, the channel runs.
+  update_tap: z.object({
+    dir: z.string(),
+    max_files: z.number().int().positive(),
+  }).optional().catch({ dir: '', max_files: 1 }),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
 export type LiveProgressConfig = NonNullable<AppConfig['live_progress']>

@@ -595,6 +595,8 @@ export const TelegramUpdateSchema = z
     channel_post: z.unknown().optional(),
     edited_channel_post: z.unknown().optional(),
     callback_query: z.unknown().optional(),
+    // Comes only with config.update_tap; no handler takes it.
+    my_chat_member: z.unknown().optional(),
     // Guest Mode (Bot API 10.0): one-shot @-mention from a chat the bot is
     // not a member of. Payload is a Message with guest_query_id; the handler
     // validates the fields it reads (guest_bot_caller_user/chat mean another

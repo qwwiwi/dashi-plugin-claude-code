@@ -77,6 +77,7 @@ import {
   persistFragment,
   type PersistedAlbumMeta,
 } from './album-persistence.js'
+import type { OwnerWaiting } from './update-tap.js'
 import type { InboundWatcher } from './watcher.js'
 import {
   collectTelegramMetadata,
@@ -163,6 +164,8 @@ export interface HandlerDeps {
   // tests still compile — when absent, every media message goes through
   // the single-media path (no album merging).
   albumBuffer?: AlbumBuffer<AlbumEntry>
+  // Update tap: an album waits in the buffer after its handler has returned.
+  ownerWaiting?: OwnerWaiting
   // PR-A3 (2026-05-20): InboundWatcher fires an auto-reply «Агент занят»
   // when the owner sends plain text mid-tool. Optional so older tests
   // compile — when absent, the watcher branch is skipped and behaviour
@@ -1025,6 +1028,7 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
+  if (input.chatType === 'private') deps.ownerWaiting?.ownerWaits(bufferKey)
   deps.albumBuffer.push(bufferKey, entry, (album) => {
     // Flush callback — dispatch once, then either drop the on-disk dir
     // (success) or move it to dead-letter (failure inside dispatch).
@@ -1059,6 +1063,7 @@ async function tryRouteToAlbumBuffer(
           error: err instanceof Error ? err.message : String(err),
         })
       }
+      deps.ownerWaiting?.ownerHanded(bufferKey)
       if (!deps.statePaths?.root) return
       if (flushOk) {
         await dropAlbumDir(deps.statePaths.root, bufferKey).catch((rmErr: unknown) => {
