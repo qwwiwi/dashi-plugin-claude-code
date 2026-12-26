@@ -703,11 +703,15 @@ function guestAuthorRejection(msg: NonNullable<Context['update']['guest_message'
   if (msg.from?.is_bot === true) return 'author_is_bot'
   // Anonymous admins and channels: `from` is then a fake user (Bot API).
   if (msg.sender_chat !== undefined) return 'sent_on_behalf_of_chat'
-  // Set on a message SENT BY a guest bot; they name the user / chat whose
-  // message triggered that bot. The text is the bot's, so they grant nothing.
-  if (msg.guest_bot_caller_user !== undefined || msg.guest_bot_caller_chat !== undefined) {
+  // On a message SENT BY a guest bot these name the user / chat whose message
+  // triggered that bot. The text is the bot's, so they grant nothing. The same
+  // person in both fields contradicts nothing: the author still decides.
+  if (msg.guest_bot_caller_chat !== undefined) return 'sent_by_guest_bot'
+  if (msg.guest_bot_caller_user !== undefined && msg.guest_bot_caller_user.id !== msg.from?.id) {
     return 'sent_by_guest_bot'
   }
+  // The person pressed send, but a bot wrote the text.
+  if (msg.via_bot !== undefined || msg.sender_business_bot !== undefined) return 'written_by_bot'
   return undefined
 }
 

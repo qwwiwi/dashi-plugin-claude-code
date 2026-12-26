@@ -167,6 +167,7 @@ function makeGuestCtx(opts: {
   fromIsBot?: boolean
   callerId?: number
   callerChatId?: number
+  extra?: Record<string, unknown>
   senderChat?: { id: number; type: string; title: string }
   guestQueryId?: string
   chatId?: number
@@ -202,6 +203,7 @@ function makeGuestCtx(opts: {
           ? { guest_bot_caller_chat: { id: opts.callerChatId, type: 'private', first_name: 'c' } }
           : {}),
         ...(opts.senderChat !== undefined ? { sender_chat: opts.senderChat } : {}),
+        ...opts.extra,
         ...(opts.guestQueryId !== undefined ? { guest_query_id: opts.guestQueryId } : {}),
         ...(opts.text !== undefined ? { text: opts.text } : {}),
         ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
@@ -323,8 +325,22 @@ describe('handleGuestMessage', () => {
 
   test('guest_bot_caller_user never replaces the author, even when from looks human', async () => {
     await expectDropped({ fromId: 999, callerId: OWNER }, 'sent_by_guest_bot')
-    await expectDropped({ fromId: OWNER, callerId: OWNER }, 'sent_by_guest_bot')
     await expectDropped({ callerId: OWNER }, 'sent_by_guest_bot')
+  })
+
+  test('text written by an inline or a business bot → drop, though the owner pressed send', async () => {
+    const bot = { id: 42, is_bot: true, first_name: 'b' }
+    await expectDropped({ fromId: OWNER, extra: { via_bot: bot } }, 'written_by_bot')
+    await expectDropped({ fromId: OWNER, extra: { sender_business_bot: bot } }, 'written_by_bot')
+  })
+
+  test('the owner named in both from and guest_bot_caller_user → delivered', async () => {
+    const { deps, serverSpy } = makeDeps()
+    await handleGuestMessage(
+      makeGuestCtx({ fromId: OWNER, callerId: OWNER, text: 'hi', guestQueryId: 'gq-same' }),
+      deps,
+    )
+    expect(serverSpy.calls.length).toBe(1)
   })
 
   test('guest_bot_caller_chat marks a guest bot message too → drop', async () => {
