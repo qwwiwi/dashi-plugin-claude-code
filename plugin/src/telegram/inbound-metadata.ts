@@ -12,7 +12,7 @@ type LegacyForward = {
   forward_date?: number
 }
 
-type InboundTelegramMessage = Message & LegacyForward & { guest_bot_caller_user?: User }
+type InboundTelegramMessage = Message & LegacyForward
 
 type ChatIdentity = {
   id: number
@@ -178,7 +178,7 @@ export function collectTelegramMetadata(
     message_id: message?.message_id,
     date: message?.date,
     edit_date: message?.edit_date,
-    sender: userIdentity(message?.guest_bot_caller_user ?? message?.from, clean),
+    sender: userIdentity(message?.from, clean),
     forward_origin: forward,
     is_automatic_forward: message?.is_automatic_forward,
     reply_to_message: reply && {

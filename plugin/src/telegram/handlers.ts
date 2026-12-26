@@ -684,8 +684,9 @@ async function gateAndNotify(
 // Deliberately does NOT reuse gateAndNotify: the gate there reasons
 // about chats the bot belongs to (DM allowlist / multichat policy),
 // while a guest message arrives from an arbitrary foreign chat. The
-// only authentication primitive that makes sense is the CALLER user id
-// — fail-closed against resolveGuestModeAllowedUserIds. Everything
+// only authentication primitive that makes sense is the user id of the
+// message AUTHOR (`from`), a person writing as themselves — fail-closed
+// against resolveGuestModeAllowedUserIds. Everything
 // about the drop path is silent (no reaction, no answerGuestQuery
 // spent) so strangers mentioning the bot learn nothing.
 //
@@ -696,17 +697,40 @@ async function gateAndNotify(
 // closes the loop through answerGuestQuery.
 // ─────────────────────────────────────────────────────────────────────
 
+// Why a guest message cannot be an order of a person, or undefined when it can.
+// The text belongs to whoever wrote it, not to whoever caused it.
+function guestAuthorRejection(msg: NonNullable<Context['update']['guest_message']>): string | undefined {
+  if (msg.from?.is_bot === true) return 'author_is_bot'
+  // Anonymous admins and channels: `from` is then a fake user (Bot API).
+  if (msg.sender_chat !== undefined) return 'sent_on_behalf_of_chat'
+  // Set only on a message SENT BY a guest bot (TDLib: «the user or chat that caused
+  // the bot to send the guest message»). The text is the bot's, whoever `from` is.
+  if (msg.guest_bot_caller_user !== undefined || msg.guest_bot_caller_chat !== undefined) {
+    return 'sent_by_guest_bot'
+  }
+  // The person pressed send, but a bot wrote the text.
+  if (msg.via_bot !== undefined || msg.sender_business_bot !== undefined) return 'written_by_bot'
+  return undefined
+}
+
 export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promise<void> {
   if (!resolveGuestModeEnabled(deps.config)) return
 
   const msg = ctx.update?.guest_message
   if (!msg) return
 
-  // Caller identity: Bot API docs describe guest_bot_caller_user on the
-  // outbound SentGuestMessage; on the inbound update the mentioning user
-  // is `from`. We accept either (caller wins) and fail closed when both
-  // are absent.
-  const caller = msg.guest_bot_caller_user ?? msg.from
+  const rejection = guestAuthorRejection(msg)
+  if (rejection !== undefined) {
+    deps.log.info('guest_message dropped', {
+      reason: rejection,
+      from_id: msg.from?.id,
+      chat_id: msg.chat?.id,
+    })
+    return
+  }
+
+  // The caller is the author of the message, nobody else.
+  const caller = msg.from
   if (caller === undefined) {
     deps.log.debug('guest_message dropped', { reason: 'missing_caller' })
     return
@@ -747,10 +771,14 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
   // inbox, voice transcribed, everything else surfaced as a descriptor. This
   // is the SAME shared builder the DM per-kind handlers use. Computed BEFORE
   // the drop gate so a media-only mention is never dropped for empty text.
-  const descriptors = await buildOwnMediaDescriptors(msg, {
-    photo: photoDownloadDeps(deps),
-    voice: voiceTranscribeDeps(deps),
-  })
+  // A forward is not the caller's own media: its transcript would stand outside
+  // the untrusted block, as if the caller had said it. So it is not opened.
+  const descriptors = isTelegramForward(msg)
+    ? []
+    : await buildOwnMediaDescriptors(msg, {
+        photo: photoDownloadDeps(deps),
+        voice: voiceTranscribeDeps(deps),
+      })
   const renderedMedia = renderInboundMedia(descriptors, deps.botToken)
 
   // Drop only when the mention carries NOTHING — no text/caption AND no

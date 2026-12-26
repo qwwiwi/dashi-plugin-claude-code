@@ -341,8 +341,9 @@ export const AppConfigSchema = z.object({
   // `allowed_user_ids` omitted → inherit the top-level `allowed_user_ids`
   // (the owner DM allowlist) via resolveGuestModeAllowedUserIds — same
   // single-source-of-truth pattern as permission_relay inheritance. The
-  // gate is fail-closed on `guest_bot_caller_user.id`: mentions from
-  // anyone else are silently dropped (no answerGuestQuery spent).
+  // gate is fail-closed on the author, `from.id`: mentions from anyone
+  // else, from bots and on behalf of a chat are silently dropped (no
+  // answerGuestQuery spent).
   //
   // The whole block is OPTIONAL (no `.default({})`) — same trick as `hud`
   // below — so the many pre-guest test config literals stay valid without
