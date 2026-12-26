@@ -684,8 +684,9 @@ async function gateAndNotify(
 // Deliberately does NOT reuse gateAndNotify: the gate there reasons
 // about chats the bot belongs to (DM allowlist / multichat policy),
 // while a guest message arrives from an arbitrary foreign chat. The
-// only authentication primitive that makes sense is the CALLER user id
-// — fail-closed against resolveGuestModeAllowedUserIds. Everything
+// only authentication primitive that makes sense is the user id of the
+// message AUTHOR (`from`), a person writing as themselves — fail-closed
+// against resolveGuestModeAllowedUserIds. Everything
 // about the drop path is silent (no reaction, no answerGuestQuery
 // spent) so strangers mentioning the bot learn nothing.
 //
@@ -696,17 +697,38 @@ async function gateAndNotify(
 // closes the loop through answerGuestQuery.
 // ─────────────────────────────────────────────────────────────────────
 
+// Why a guest message cannot be an order of a person, or undefined when it can.
+// The text belongs to whoever wrote it, not to whoever caused it.
+function guestAuthorRejection(msg: NonNullable<Context['update']['guest_message']>): string | undefined {
+  if (msg.from?.is_bot === true) return 'author_is_bot'
+  // Anonymous admins and channels: `from` is then a fake user (Bot API).
+  if (msg.sender_chat !== undefined) return 'sent_on_behalf_of_chat'
+  // Set on a message SENT BY a guest bot; they name the user / chat whose
+  // message triggered that bot. The text is the bot's, so they grant nothing.
+  if (msg.guest_bot_caller_user !== undefined || msg.guest_bot_caller_chat !== undefined) {
+    return 'sent_by_guest_bot'
+  }
+  return undefined
+}
+
 export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promise<void> {
   if (!resolveGuestModeEnabled(deps.config)) return
 
   const msg = ctx.update?.guest_message
   if (!msg) return
 
-  // Caller identity: Bot API docs describe guest_bot_caller_user on the
-  // outbound SentGuestMessage; on the inbound update the mentioning user
-  // is `from`. We accept either (caller wins) and fail closed when both
-  // are absent.
-  const caller = msg.guest_bot_caller_user ?? msg.from
+  const rejection = guestAuthorRejection(msg)
+  if (rejection !== undefined) {
+    deps.log.info('guest_message dropped', {
+      reason: rejection,
+      from_id: msg.from?.id,
+      chat_id: msg.chat?.id,
+    })
+    return
+  }
+
+  // The caller is the author of the message, nobody else.
+  const caller = msg.from
   if (caller === undefined) {
     deps.log.debug('guest_message dropped', { reason: 'missing_caller' })
     return

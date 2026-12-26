@@ -15,6 +15,22 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.2] — 2026-12-26
+
+Guest mode takes orders only from the person who wrote the message.
+
+### Security
+- A guest mention is accepted by its author (`from`) only. Before, the user named in
+  `guest_bot_caller_user` was checked first. Telegram sets that field on a message
+  sent by another guest bot, so text written by somebody else's bot passed as an order
+  of the owner who had called that bot.
+- Dropped before any download, transcription or answer: a message by a bot, on behalf
+  of a chat (`sender_chat`: anonymous admins, channels), or with
+  `guest_bot_caller_user` / `guest_bot_caller_chat`. The log names the reason, never
+  the text.
+- The metadata given to the agent names the author as `sender`, not the user who
+  caused a bot's reply.
+
 ## [1.7.1] — 2026-12-24
 
 The live progress message names each step in plain words and no longer lists calls
