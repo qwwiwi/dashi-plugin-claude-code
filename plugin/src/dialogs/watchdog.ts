@@ -38,6 +38,9 @@ export interface DialogWatchdogDeps {
   capture(): Promise<string>
   /** Cards with option buttons. Absent: every dialog is text with the keypad. */
   relay?: DialogRelay
+  /** True while a command of the owner drives the pane: whatever opens there
+   *  meanwhile is that command's to answer or to show. */
+  paused?(): boolean
   /** True while a card of the ask hook or of the permission gate waits. */
   pendingCards(): boolean
   secrets: ReadonlyArray<string>
@@ -55,6 +58,10 @@ export interface DialogWatchdog {
   noteHookEvent(): void
   /** True while a dialog the owner was told about still blocks the session. */
   hasOpenAlert(): boolean
+  /** The owner was shown this dialog by a command, not by the watchdog. */
+  noteShown(fingerprint: string): void
+  /** True while a dialog stands on the screen, told or not. */
+  dialogOnScreen(): boolean
 }
 
 const MINUTE = 60_000
@@ -257,10 +264,11 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
   }
 
   async function tick(): Promise<void> {
-    if (running) return
+    if (running || deps.paused?.() === true) return
     running = true
     try {
       const text = await deps.capture()
+      if (deps.paused?.() === true) return
       // An unreadable pane says nothing either way.
       if (text === '') return
       const t = now()
@@ -287,6 +295,25 @@ export function createDialogWatchdog(deps: DialogWatchdogDeps): DialogWatchdog {
     noteHookEvent: () => {
       lastHookAt = now()
     },
+    noteShown: (fingerprint) => {
+      const t = now()
+      lastCaptureAt = t
+      track = {
+        fingerprint,
+        since: t,
+        alertedAt: t,
+        messageId: undefined,
+        reminders: 0,
+        retryAt: 0,
+        told: true,
+        goneSince: undefined,
+      }
+    },
+    dialogOnScreen: () =>
+      track !== undefined &&
+      track.goneSince === undefined &&
+      lastCaptureAt !== undefined &&
+      now() - lastCaptureAt < ALERT_STALE_MS,
     hasOpenAlert: () =>
       track !== undefined &&
       track.alertedAt !== undefined &&

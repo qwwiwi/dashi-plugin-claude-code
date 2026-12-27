@@ -21,13 +21,16 @@
 //     only on a screen that holds nothing else: those dialogs come up before
 //     the session starts, when no tool has printed anything yet;
 //   - a picker is accepted only right under the echo of its slash command,
-//     which Claude Code prints from column 0.
+//     which Claude Code prints from column 0. So is the question «Switch
+//     model?», which `/model <name>` and the model picker lead to.
 // The permission prompt is deliberately not in the table: it has its own
 // card (PermissionRequest hook); seen only on the screen it stays text.
 //
 // The table is tied to the screens of Claude Code 2.1.354 (fixtures in
 // tests/dialogs/fixtures). A changed layout stops matching and falls back to
-// text with the keypad.
+// text with the keypad. «Switch model?» has no captured screen: its words and
+// their order come from the program itself (2.1.331; the same words are in
+// 2.1.346, 2.1.355 and 2.1.358), its frame from the other dialogs.
 //
 // PURE: no I/O.
 
@@ -35,6 +38,7 @@ import { fingerprintOf } from './fingerprint.js'
 
 export type DialogSignature =
   | 'model-picker'
+  | 'model-switch'
   | 'effort-picker'
   | 'resume-picker'
   | 'folder-trust'
@@ -64,6 +68,8 @@ export interface MenuDialog {
   risk: DialogRisk
   /** Esc leaves the dialog and changes nothing. */
   escCloses: boolean
+  /** «Switch model?» only: the model it names, and what stands after `/model` above it. */
+  modelSwitch?: { model: string; asked: string }
   /** The dialog as printed, to be redacted before it leaves the process. */
   text: string
   fingerprint: string
@@ -203,6 +209,50 @@ function matchModelPicker(s: Screen): Draft | null {
     axis: 'vertical',
     risk: 'neutral',
     escCloses: true,
+  }
+}
+
+// ── «Switch model?» ─────────────────────────────────────────────────────
+
+// The other subtitle this window can have, «A PreModelSwitch hook asked you to
+// confirm», is a question of somebody's hook in words of its own: not matched.
+const SWITCH_SUBTITLE = 'Your next response will be slower and use more tokens'
+const SWITCH_BODY_RE =
+  /^This conversation is cached for the current model\. Switching to (\S.{0,60}) means the full history gets re-read\.$/
+const SWITCH_FOOTER = 'enter to confirm · esc to cancel'
+
+function matchModelSwitch(s: Screen): Draft | null {
+  const c = s.content
+  const echo = /^❯[ \u00a0]\/model(?:[ \u00a0]+(\S.*))?$/.exec(lastNonBlank(s.above))
+  if (c.length < 6 || !echo) return null
+  if (c[0]!.trim() !== 'Switch model?' || c[1]!.trim() !== SWITCH_SUBTITLE) return null
+  if (c[c.length - 1]!.trim().toLowerCase() !== SWITCH_FOOTER) return null
+  // A narrow pane breaks the sentence over several lines.
+  const body = SWITCH_BODY_RE.exec(c.slice(2, -3).map((l) => l.trim()).join(' '))
+  if (!body) return null
+  const model = body[1]!
+  const wanted = [`Yes, switch to ${model}`, 'No, go back']
+  let cursor = -1
+  for (const [i, line] of c.slice(-3, -1).entries()) {
+    const m = /^\s*(❯\s+)?(\d)\.\s+(\S.*)$/.exec(line)
+    if (!m || Number(m[2]) !== i + 1 || m[3] !== wanted[i]) return null
+    if (m[1] === undefined) continue
+    if (cursor !== -1) return null
+    cursor = i
+  }
+  if (cursor === -1) return null
+  return {
+    signature: 'model-switch',
+    question: `Сменить модель на ${model}? Весь разговор прочитается заново: следующий ответ будет медленнее и потратит больше токенов.`,
+    options: [
+      { label: `Да, включить ${model}`, raw: wanted[0]! },
+      { label: 'Нет, оставить как есть', raw: wanted[1]! },
+    ],
+    cursor,
+    axis: 'vertical',
+    risk: 'neutral',
+    escCloses: true,
+    modelSwitch: { model, asked: echo[1] ?? '' },
   }
 }
 
@@ -392,6 +442,7 @@ function matchBypassWarning(s: Screen): Draft | null {
 // The versioned table. Order does not matter: the titles differ.
 const SIGNATURES: ReadonlyArray<(s: Screen) => Draft | null> = [
   matchModelPicker,
+  matchModelSwitch,
   matchEffortPicker,
   matchResumePicker,
   matchFolderTrust,

@@ -274,12 +274,12 @@ describe('handleCcmdCallback control routing', () => {
     expect(answers[0]).toContain('недоступно')
   })
 
-  test('compact busy → reports «не выполнено: busy» (state-aware refusal)', async () => {
+  test('compact busy → reports «не выполнено: агент занят» (state-aware refusal)', async () => {
     // busy then still busy after Escape → busy verdict.
     const { deps } = controlDeps([BUSY, BUSY])
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}compact`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
-    expect(answers[0]).toContain('не выполнено: busy')
+    expect(answers[0]).toContain('не выполнено: агент занят')
   })
 
   // IT2-1: the non-control `context` button now PROBES the pane (an idle gate)
@@ -307,7 +307,8 @@ describe('handleCcmdCallback control routing', () => {
     await handleCcmdCallback(ctx, deps)
     expect(sends.length).toBe(0) // never typed into an open dialog
     expect(answers[0]).toContain('сессия не готова')
-    expect(answers[0]).toContain('dialog')
+    expect(answers[0]).toContain('ждёт ответа')
+    expect(answers[0]).not.toContain('dialog')
   })
 
   // IT2-1: likewise a BUSY pane refuses (the command would be queued behind a
@@ -318,6 +319,6 @@ describe('handleCcmdCallback control routing', () => {
     await handleCcmdCallback(ctx, deps)
     expect(sends.length).toBe(0)
     expect(answers[0]).toContain('сессия не готова')
-    expect(answers[0]).toContain('busy')
+    expect(answers[0]).toContain('работает')
   })
 })

@@ -16,6 +16,7 @@ import {
 } from '../commands/keys.js'
 import type { TelegramApi } from '../channel/tools.js'
 import type { Logger } from '../log.js'
+import type { MenuDialog } from './detector.js'
 import { createDialogRelay, type DialogCallbackContext, type DialogRelay } from './relay.js'
 import { createDialogWatchdog, type DialogWatchdog } from './watchdog.js'
 
@@ -46,6 +47,14 @@ export interface DialogWatch {
   relay: DialogRelay | undefined
   /** Press whitelisted keys in the pane. False when any of them is refused. */
   pressKeys(tokens: readonly string[]): Promise<boolean>
+  /** Send the buttons for a menu to this chat now. False when it cannot get them. */
+  showCard(chatId: string, menu: MenuDialog): Promise<boolean>
+  /** A command showed this dialog in the owner's chat as text: no second message about it. */
+  noteShown(chatId: string, fingerprint: string): void
+  /** The watchdog stays out while `work` drives the pane. */
+  hold<T>(work: () => Promise<T>): Promise<T>
+  /** The session stands on a dialog, or its card is open. */
+  waitsForPerson(): boolean
   /** Start the capture loop. */
   start(): void
   stop(): void
@@ -103,6 +112,7 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
       })
     : undefined
 
+  let held = 0
   const watchdog = createDialogWatchdog({
     log,
     telegramApi: deps.telegramApi,
@@ -111,6 +121,7 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
     capture,
     ...(relay !== undefined ? { relay } : {}),
     pendingCards: deps.pendingCards,
+    paused: () => held > 0,
     secrets: deps.secrets,
     afterMs: cfg.afterMs,
     menuAfterMs: cfg.menuAfterMs,
@@ -123,6 +134,25 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
     watchdog,
     relay,
     pressKeys,
+    showCard: async (toChat, menu) => {
+      // The relay answers to the owner's private chat only.
+      if (relay === undefined || toChat !== chatId) return false
+      if ((await relay.open(menu, { again: true })) === undefined) return false
+      watchdog.noteShown(menu.fingerprint)
+      return true
+    },
+    noteShown: (toChat, fingerprint) => {
+      if (toChat === chatId) watchdog.noteShown(fingerprint)
+    },
+    hold: async (work) => {
+      held += 1
+      try {
+        return await work()
+      } finally {
+        held -= 1
+      }
+    },
+    waitsForPerson: () => relay?.openFingerprint() !== undefined || watchdog.dialogOnScreen(),
     start: () => {
       if (timer !== undefined) return
       timer = setInterval(() => void watchdog.tick(), cfg.pollMs)

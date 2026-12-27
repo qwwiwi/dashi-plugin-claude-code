@@ -63,7 +63,7 @@ import {
   type LiveProgressControl,
   type TmuxMirrorControl,
 } from '../commands/oob.js'
-import type { TmuxKeysTarget } from '../commands/keys.js'
+import type { SessionPane } from '../commands/session-command.js'
 import {
   isPermissionApprover,
   parsePermissionTextReply,
@@ -200,7 +200,7 @@ export interface HandlerDeps {
   // Optional so older tests compile; the HUD gates on owner internally.
   contextHud?: { bump(chatId: string): Promise<void> }
   // /keys target — resolved tmux pane of the agent session (server.ts wiring).
-  tmuxKeys?: { target: TmuxKeysTarget }
+  tmuxKeys?: SessionPane
   // Session facts (transcript_path + model) learned from Claude hook events,
   // surfaced by /status (context usage). Structural getter so handlers stay
   // decoupled from the concrete SessionInfoStore. Optional — absent in legacy

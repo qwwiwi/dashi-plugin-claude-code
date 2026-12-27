@@ -37,6 +37,27 @@ export function dialogBlock(name: ScreenName): string[] {
   return block
 }
 
+// «Switch model?». Not a capture: the words, their order and the numbered
+// options are taken from the program (2.1.331), the frame from the captures.
+export function switchBlock(
+  model: string,
+  over: { title?: string; subtitle?: string; extra?: string; options?: string[]; cursor?: number; footer?: string } = {},
+): string[] {
+  const options = over.options ?? [`Yes, switch to ${model}`, 'No, go back']
+  return [
+    RULE,
+    `  ${over.title ?? 'Switch model?'}`,
+    `  ${over.subtitle ?? 'Your next response will be slower and use more tokens'}`,
+    '',
+    `  This conversation is cached for the current model. Switching to ${model} means the full history gets re-read.`,
+    ...(over.extra !== undefined ? [`  ${over.extra}`] : []),
+    '',
+    ...options.map((o, i) => `  ${i === (over.cursor ?? 0) ? '❯' : ' '} ${i + 1}. ${o}`),
+    '',
+    `  ${over.footer ?? 'enter to confirm · esc to cancel'}`,
+  ]
+}
+
 // What stays at the bottom of the screen while a tool prints: the input box
 // and the mode line.
 export const COMPOSER = [RULE, '❯\u00a0', RULE, '  ⏵⏵ bypass permissions on (shift+tab to cycle)']

@@ -15,6 +15,25 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.5] — 2026-12-27
+
+### Added
+- «Switch model?» is a known window: it arrives as buttons like the model picker.
+- `/cc model <name>` confirms «Switch model?» itself, once, and only when the window is exactly
+  this one, opened by this command, for this model. Any other window is shown, never answered.
+  Works with the screen watchdog off as well.
+- `/cc model` and `/cc effort` without an argument, and the buttons of `/cc` (new: effort),
+  lead to a choice by buttons.
+- «печатает…» under the bot's name in the owner's private chat while the agent works, together
+  with the live phrase. `live_phrase.typing: false` switches it off.
+
+### Changed
+- `/cc model <name>` and `/cc effort <level>` answer with the result read back from the session
+  («Модель: Sonnet 5.6», «Усилие: high»), or say that it is not visible yet.
+- When the session waits on a window, `/cc` says so in plain words and brings that window with
+  its buttons or the `/keys` keypad at once, instead of «сессия не готова (dialog)».
+- A 429 answered to a typing action no longer costs a reply its retries.
+
 ## [1.7.4] — 2026-12-27
 
 ### Added

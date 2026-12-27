@@ -68,9 +68,10 @@ const CONSEQUENCE: Partial<Record<DialogSignature, string>> = {
   'bypass-warning': 'В этом режиме команды выполняются без вопроса.',
 }
 
-// Added under «Выбрано»: Enter in these pickers also saves the choice.
+// Added under «Выбрано»: Enter in these pickers also saves the choice. In a
+// conversation with history the model picker is followed by «Switch model?».
 const SAVED_NOTE: Partial<Record<DialogSignature, string>> = {
-  'model-picker': 'Она же сохранена для новых сессий.',
+  'model-picker': 'Она же сохранится для новых сессий. Если сессия переспросит, пришлю и это окно.',
   'effort-picker': 'Он же сохранён для новых сессий.',
 }
 

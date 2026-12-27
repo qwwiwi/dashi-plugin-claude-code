@@ -499,6 +499,12 @@ const livePhrase = new LivePhrase({
   policy: multichatPolicy ?? null,
   stateFile: join(statePaths.root, 'live-phrase.json'),
   holdsBot: () => tokenLock.held(statePaths),
+  // Read on every round of «печатает…», long after the relays below exist.
+  waitsForPerson: () =>
+    pendingPermissions.size > 0
+    || permissionGateRelay.pendingCount() > 0
+    || askUserQuestionRelay.pendingCount() > 0
+    || dialogWatch?.waitsForPerson() === true,
 })
 // Where the live phrase is on, no other surface shows the same work.
 const muted = (chatId: string): boolean => livePhrase.owns(chatId)
@@ -1031,6 +1037,14 @@ bot.on('callback_query:data', async ctx => {
               reply_markup: keyboard,
             })
           },
+          sendReply: async (chatId, html, keyboard) => {
+            await telegramApi.sendMessage(chatId, html, {
+              parse_mode: 'HTML',
+              ...(keyboard !== undefined ? { reply_markup: keyboard } : {}),
+            })
+          },
+          secrets: apiSecrets,
+          ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
         },
       )
     } catch (err) {
@@ -1464,7 +1478,16 @@ const handlerDeps: HandlerDeps = {
   // message, sequenced before the tmux-mirror bump inside handlers.ts.
   contextHud,
   // /keys — deterministic keystrokes into the agent pane (DM allowlist only).
-  ...(tmuxKeysTarget !== undefined ? { tmuxKeys: { target: tmuxKeysTarget } } : {}),
+  // /cc types there too and shows the windows it meets.
+  ...(tmuxKeysTarget !== undefined
+    ? {
+        tmuxKeys: {
+          target: tmuxKeysTarget,
+          secrets: apiSecrets,
+          ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
+        },
+      }
+    : {}),
   // Session facts (transcript_path + model) for /status context usage.
   sessionInfo: sessionInfoStore,
   // Launch `--model` flag — lets /status resolve a 1M window for models the

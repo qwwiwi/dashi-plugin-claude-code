@@ -70,8 +70,10 @@ export interface DialogRelayDeps {
 }
 
 export interface DialogRelay {
-  /** Send the card for a menu; one card per dialog. Returns its message id. */
-  open(dialog: MenuDialog): Promise<number | undefined>
+  /** Send the card for a menu; one card per dialog. Returns its message id.
+   *  `again`: the owner has just met the dialog, so a card far up in the chat
+   *  is replaced by a fresh one. */
+  open(dialog: MenuDialog, opts?: { again?: boolean }): Promise<number | undefined>
   /** Tell the relay what the screen shows now: closes a card whose dialog is
    *  gone and a picker nobody answered. */
   sync(detection: Detection): Promise<void>
@@ -132,10 +134,12 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     await edit(c, note)
   }
 
-  async function open(dialog: MenuDialog): Promise<number | undefined> {
+  async function open(dialog: MenuDialog, opts: { again?: boolean } = {}): Promise<number | undefined> {
     if (card !== undefined && card.state !== 'closed') {
-      if (card.dialog.fingerprint === dialog.fingerprint) return card.messageId
-      await close(card, `<b>${STALE}</b>`)
+      const same = card.dialog.fingerprint === dialog.fingerprint
+      // A press that is being applied is never cut short.
+      if (same && (opts.again !== true || card.state !== 'open')) return card.messageId
+      await close(card, same ? '<b>Кнопки – в новом сообщении ниже</b>' : `<b>${STALE}</b>`)
     }
     const c: Card = {
       id: generateShortId(),

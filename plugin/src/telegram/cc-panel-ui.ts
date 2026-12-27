@@ -2,7 +2,7 @@
 // Claude Code slash commands (/compact, /clear, /model, …) in the agent's
 // tmux pane from Telegram. It is the graphical front-end to the SAME
 // passthrough `/cc <command>` performs: a tap types `/<name>` into the pane
-// and submits with Enter (via sendSlashCommand, which C-u clears the input
+// and submits with Enter (via runSessionCommand, which C-u clears the input
 // line first so a leftover draft can't corrupt the command).
 //
 // Callback data uses the `ccmd:` prefix so it never collides with the other
@@ -22,15 +22,14 @@
 // a pane that dropped to a shell can't be driven to run a shell command.
 
 import {
-  capturePane,
-  classifyPane,
   sendControlCommand,
-  sendSlashCommand,
   type ControlCommandOpts,
   type KeysCaptureExec,
   type KeysExec,
   type TmuxKeysTarget,
 } from '../commands/keys.js'
+import { isFollowed, runSessionCommand, type SessionWindows } from '../commands/session-command.js'
+import type { ControlFailureReason } from './control-result.js'
 import { buildNewConfirmCard } from './newq-confirm-ui.js'
 import type { InlineKeyboardLike } from '../channel/tools.js'
 import type { Logger } from '../log.js'
@@ -43,16 +42,16 @@ export const CCMD_PREFIX = 'ccmd:'
 // — but it is non-destructive, so it stays one-tap. `clear` is DESTRUCTIVE
 // (wipes the context) so FIX-7 routes it through the SAME /new confirm card as
 // /new and hud:new — never a one-tap clear from the panel. Every other panel
-// command is safe to type into the composer via `sendSlashCommand` (e.g.
-// `model` opens a picker, `context`/`cost`/`status` are read-only).
+// command goes through `runSessionCommand`, the same way as a typed `/cc`: only
+// into a free pane (`model` and `effort` open a picker, the rest is read-only).
 const RELIABLE_CCMD: ReadonlySet<string> = new Set(['compact'])
 
 // Closed, frozen whitelist of the popular Claude Code slash commands the panel
 // exposes. name = the command typed (no leading slash, no args); label = the
 // button text; desc = one-line explanation rendered in the header. Argless on
-// purpose: a tap is a fixed command, not a macro. `model` opens Claude Code's
-// interactive model picker — drive the selection afterwards with the /keys
-// arrows + ⏎. Object.freeze (deep) so the set can't be widened at runtime.
+// purpose: a tap is a fixed command, not a macro. `model` and `effort` open
+// Claude Code's own pickers, which come to the chat as option buttons (or as
+// text with the /keys keypad). Object.freeze (deep) so the set can't be widened at runtime.
 export interface CcCommandSpec {
   readonly name: string
   readonly label: string
@@ -63,7 +62,8 @@ export const CC_PANEL_COMMANDS: readonly CcCommandSpec[] = Object.freeze([
   Object.freeze({ name: 'context', label: '📊 context', desc: 'показать расход контекста' }),
   Object.freeze({ name: 'cost', label: '💰 cost', desc: 'стоимость токенов сессии' }),
   Object.freeze({ name: 'status', label: 'ℹ️ status', desc: 'статус Claude Code' }),
-  Object.freeze({ name: 'model', label: '🧠 model', desc: 'выбрать модель (дальше стрелки /keys + ⏎)' }),
+  Object.freeze({ name: 'model', label: '🧠 model', desc: 'выбрать модель кнопками' }),
+  Object.freeze({ name: 'effort', label: '🎚 effort', desc: 'выбрать кнопками, насколько глубоко думать' }),
   Object.freeze({ name: 'resume', label: '⏯ resume', desc: 'список/возобновить сессии' }),
   Object.freeze({ name: 'export', label: '📤 export', desc: 'экспорт диалога' }),
   Object.freeze({ name: 'clear', label: '🧹 clear', desc: 'очистить диалог — НОВЫЙ контекст (необратимо)' }),
@@ -136,6 +136,21 @@ export interface CcmdCallbackDeps {
   // for the destructive `clear` button. Wired in server.ts to the safe-wrapped
   // api. When absent, `clear` refuses (fail-closed — never a one-tap clear).
   sendConfirmCard?: (chatId: string, text: string, keyboard: InlineKeyboardLike) => Promise<void>
+  // An answer longer than a toast: the picker, the window the session waits on,
+  // the result. Goes only to the private chat of the person who tapped.
+  sendReply?: (chatId: string, html: string, keyboard?: InlineKeyboardLike) => Promise<void>
+  // What session-command.ts needs besides the pane.
+  secrets?: ReadonlyArray<string>
+  windows?: SessionWindows
+}
+
+// A control command that did not run, in words a person reads.
+const CONTROL_FAILURE: Readonly<Record<ControlFailureReason, string>> = {
+  busy: 'агент занят, прервать не удалось',
+  dialog: 'сессия ждёт ответа в открытом окне, ответь через /keys',
+  unknown: 'не вижу, свободна ли сессия',
+  'not-submitted': 'команда не отправилась',
+  tmux: 'терминал не ответил',
 }
 
 // Dispatch a `ccmd:*` callback. Always answers the callback query and returns
@@ -205,26 +220,35 @@ export async function handleCcmdCallback(
     if (res.ok) {
       await ctx.answerCallbackQuery({ text: `выполнено: /${name}` })
     } else {
-      await ctx.answerCallbackQuery({ text: `не выполнено: ${res.reason}` })
+      await ctx.answerCallbackQuery({ text: `не выполнено: ${CONTROL_FAILURE[res.reason]}` })
     }
     return true
   }
-  // IT2-1: the read-only / picker commands (context/cost/status/model/resume/
-  // export) previously blind-fired via sendSlashCommand — but a trailing Enter
-  // into an OPEN dialog APPROVES it, and into a BUSY pane the command is queued.
-  // Gate on a POSITIVE idle exactly like the /cc TEXT path (FIX-6): probe the
-  // pane, refuse with a toast when it is not idle, send only when idle.
-  const state = classifyPane(await capturePane(deps.tmuxKeysTarget, deps.captureExec))
-  if (state !== 'idle') {
-    await ctx.answerCallbackQuery({ text: `сессия не готова (${state})` })
-    return true
-  }
-  // rest is always '' — the panel runs argless commands only.
-  const sent = await sendSlashCommand(deps.tmuxKeysTarget, { name, rest: '' }, deps.exec)
-  if (sent.ok) {
-    await ctx.answerCallbackQuery({ text: `выполнено: /${name}` })
-  } else {
-    await ctx.answerCallbackQuery({ text: `ошибка: ${sent.error.slice(0, 180)}` })
+  // IT2-1: a trailing Enter into an OPEN dialog approves it, and into a BUSY
+  // pane the command is queued: runSessionCommand types only into a free pane.
+  // The screen may be shown only in the private chat of the person who tapped.
+  const chatId = ctx.chatId === String(fromId) ? ctx.chatId : undefined
+  const reply = chatId !== undefined ? deps.sendReply : undefined
+  const followed = reply !== undefined && isFollowed(name)
+  // It takes seconds: the button must not hang meanwhile.
+  if (followed) await ctx.answerCallbackQuery({ text: 'открываю выбор' })
+  const res = await runSessionCommand(
+    { name, rest: '' },
+    chatId ?? '',
+    {
+      target: deps.tmuxKeysTarget,
+      ...(deps.exec !== undefined ? { exec: deps.exec } : {}),
+      ...(deps.captureExec !== undefined ? { captureExec: deps.captureExec } : {}),
+      ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+      ...(deps.secrets !== undefined ? { secrets: deps.secrets } : {}),
+      ...(deps.windows !== undefined ? { windows: deps.windows } : {}),
+    },
+    deps.log,
+  )
+  if (!followed) await ctx.answerCallbackQuery({ text: res.toast })
+  // Of the other commands only the window in the way is worth a message.
+  if (reply !== undefined && chatId !== undefined && res.html !== '' && (followed || res.keyboard !== undefined)) {
+    await reply(chatId, res.html, res.keyboard)
   }
   return true
 }

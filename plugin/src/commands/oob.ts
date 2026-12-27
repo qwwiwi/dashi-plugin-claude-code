@@ -34,17 +34,12 @@ import type { TelegramApi, InlineKeyboardLike } from '../channel/tools.js'
 import { sendChannelNotification, type ChannelEvent } from '../channel/notify.js'
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import {
-  capturePane,
-  classifyPane,
   parseCcCommand,
-  sendSlashCommand,
   sendNamedKey,
   sendControlCommand,
   type ControlCommandOpts,
-  type KeysCaptureExec,
-  type KeysExec,
-  type TmuxKeysTarget,
 } from './keys.js'
+import { runSessionCommand, type SessionPane } from './session-command.js'
 import { buildKeysKeyboard, KEYS_PANEL_HEADER } from '../telegram/keys-panel-ui.js'
 import { buildCcKeyboard, CC_PANEL_HEADER } from '../telegram/cc-panel-ui.js'
 import { buildNewConfirmCard } from '../telegram/newq-confirm-ui.js'
@@ -203,12 +198,9 @@ export interface OobContext {
   // `exec` (send-keys) / `captureExec` (capture-pane) / `sleep` are test-only
   // injection seams — production wires only `target`, so /compact drives the
   // real tmux through sendControlCommand's own defaults.
-  tmuxKeys?: {
-    target: TmuxKeysTarget
-    exec?: KeysExec
-    captureExec?: KeysCaptureExec
-    sleep?: (ms: number) => Promise<void>
-  }
+  // `secrets` and `windows` serve /cc: what to hide in a shown screen, and the
+  // cards with option buttons.
+  tmuxKeys?: SessionPane
   // /card — the model-free status card service. Undefined when
   // status_widget.enabled=false; the handler then explains.
   statusWidget?: {
@@ -273,7 +265,7 @@ function helpText(live: boolean, withMirror: boolean): string {
     + '<code>/mirror on|off|status</code> — управлять зеркалом терминала (tmux, обновляется в реальном времени)\n'
     + (live ? `<code>/live on|off</code> — ход работы: шаги одним тихим сообщением${liveNote}\n` : '')
     + '<code>/keys</code> — панель кнопок: тап = нажатие в сессии (ответить на нативный диалог Claude Code; есть ⌫ backspace и 🧹 clear)\n'
-    + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>\n'
+    + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>; без имени – <code>/cc model</code>, <code>/cc effort</code> – выбор кнопками\n'
     + '<code>/card</code> — прислать свежую карточку статуса (без участия модели)\n'
     + '<code>/lease &lt;scope&gt;</code> — выдать мандат автономии (напр. <code>/lease деплой стейджинга; ttl=48h</code>); без аргумента — список активных\n\n'
     + '<i>примечание: /stop — best-effort: посылает Escape в сессию, но не может '
@@ -1027,33 +1019,22 @@ export async function handleOobCommand(
         }
       }
 
-      // Other /cc <cmd> (argful, e.g. `model opus`, or read-only `context`):
-      // at MINIMUM probe the pane and refuse if it is not idle (dialog/busy/
-      // unknown), so a trailing Enter can never approve a dialog or get queued
-      // behind a busy tool. Only a positively-idle pane gets the blind send.
-      const state = classifyPane(await capturePane(ctx.tmuxKeys.target, ctx.tmuxKeys.captureExec))
-      if (state !== 'idle') {
-        return {
-          handled: true,
-          command: 'cc',
-          replyToTelegram: {
-            text:
-              `<b>/cc</b> — сессия не готова (<code>${state}</code>), не отправляю `
-              + `<code>${escapeHtml(shown)}</code>. Попробуй позже или через /keys.`,
-            parseMode: 'HTML',
-          },
-        }
-      }
-      const sent = await sendSlashCommand(ctx.tmuxKeys.target, cc, ctx.tmuxKeys.exec)
+      // Everything else is typed only into a free pane; /model and /effort are
+      // followed to their result (session-command.ts).
+      const res = await runSessionCommand(cc, ctx.chatId, ctx.tmuxKeys, ctx.log)
       return {
         handled: true,
         command: 'cc',
-        replyToTelegram: {
-          text: sent.ok
-            ? `<b>отправлено в сессию:</b> <code>${escapeHtml(shown)}</code>`
-            : `<b>/cc</b> — tmux ошибка: <code>${escapeHtml(sent.error)}</code>`,
-          parseMode: 'HTML',
-        },
+        // No text: the card with the buttons is the answer.
+        ...(res.html !== ''
+          ? {
+              replyToTelegram: {
+                text: res.html,
+                parseMode: 'HTML' as const,
+                ...(res.keyboard !== undefined ? { inlineKeyboard: res.keyboard } : {}),
+              },
+            }
+          : {}),
       }
     }
   }
