@@ -95,7 +95,7 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     watcher: { enabled: false, debounce_ms: 10_000, busy_threshold_ms: 30_000 },
     tmux_mirror: { enabled: false, pane_target: '', socket_name: '', poll_interval_ms: 5000, line_count: 50, hide_segments: [], mode: 'latest_inbound_only', max_lines: 14, min_edit_interval_ms: 20000, max_edits_per_min: 3 },
     multichat: { enabled: false },
-    ask_user_question: { enabled: false, timeout_ms: 300_000, max_preview_chars: 1000 },
+    ask_user_question: { enabled: false, timeout_ms: 300_000, max_preview_chars: 1000, yield_to_message: false },
     permission_gate: { enabled: false, timeout_ms: 120_000 },
     richMessages: { enabled: false, perChatOptOut: [] },
     ...overrides,

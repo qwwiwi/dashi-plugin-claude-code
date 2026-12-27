@@ -79,7 +79,7 @@ afterEach(async () => {
   rmSync(stateDir, { recursive: true, force: true })
 })
 
-function enabledConfig(opts: { askEnabled?: boolean; askTimeoutMs?: number } = {}): AppConfig {
+function enabledConfig(opts: { askEnabled?: boolean; askTimeoutMs?: number; yieldToMessage?: boolean } = {}): AppConfig {
   return {
     ...baseConfig,
     webhook: { enabled: true, host: '127.0.0.1', port: 0 },
@@ -87,6 +87,7 @@ function enabledConfig(opts: { askEnabled?: boolean; askTimeoutMs?: number } = {
       enabled: opts.askEnabled ?? true,
       timeout_ms: opts.askTimeoutMs ?? 5000,
       max_preview_chars: 1000,
+      yield_to_message: opts.yieldToMessage ?? false,
     },
   }
 }

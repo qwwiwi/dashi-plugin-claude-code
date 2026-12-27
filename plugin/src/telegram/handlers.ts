@@ -228,6 +228,9 @@ export interface HandlerDeps {
   // wiring / tests that predate TASK-2), the consumption is skipped
   // and inbound text flows through the existing paths unchanged.
   askUserQuestionUi?: AskUserQuestionUi
+  // Whether any permission card waits for a verdict. A text of the form
+  // `yes <id>` is then never taken for the answer to a question.
+  permissionCardOpen?: () => boolean
   // Guest Mode (2026-07-04): registry of pending one-shot guest queries.
   // handleGuestMessage registers allowlisted queries here; the `reply`
   // tool claims them when answering via answerGuestQuery. Optional so
@@ -449,6 +452,50 @@ function isPolicyRouterMisconfig(
   if (!isGroup) return false
   // XOR: exactly one of policy/router is set.
   return (hasPolicy && !hasRouter) || (!hasPolicy && hasRouter)
+}
+
+// Will gateAndNotify / the album path hand this message to the agent?
+function isForwardedToAgent(ctx: Context, deps: HandlerDeps): boolean {
+  const input = gateInputFromContext(ctx)
+  if (gateTelegramMessage(input, deps.config, deps.policy).kind === 'drop') return false
+  const isGroup = input.chatType !== 'private'
+  if (isPolicyRouterMisconfig(deps.policy !== undefined, deps.router !== undefined, isGroup)) return false
+  return isAddressedToBot(ctx, deps.policy?.mention_allowlist)
+}
+
+// `yes <id>` typed while a permission card waits is about that card, even when
+// the id is mistyped.
+function isPermissionVerdictText(ctx: Context, deps: HandlerDeps): boolean {
+  const msg = ctx.message
+  if (msg?.text === undefined || isTelegramForward(msg)) return false
+  return parsePermissionTextReply(msg.text) !== null && deps.permissionCardOpen?.() === true
+}
+
+// `yield_to_message`: an ordinary message closes the open question of its chat,
+// so that the agent goes on with the message. Runs before any slow work
+// (download, transcription) and takes nothing from the message: the caller
+// forwards it as always. Returns whether a question was closed.
+function yieldOpenQuestion(ctx: Context, deps: HandlerDeps): boolean {
+  if (deps.config.ask_user_question?.yield_to_message !== true) return false
+  if (deps.askUserQuestionUi === undefined) return false
+  if (ctx.from?.id === undefined || ctx.chat?.id === undefined) return false
+  if (!isForwardedToAgent(ctx, deps) || isPermissionVerdictText(ctx, deps)) return false
+  try {
+    return deps.askUserQuestionUi.closeByMessage({ chatId: String(ctx.chat.id), fromUserId: ctx.from.id })
+  } catch (err) {
+    // The message matters more than the card.
+    deps.log.error('closing a question by a message failed (message goes on)', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return false
+  }
+}
+
+// What every ordinary message does before it is forwarded. The «Агент занят»
+// auto-reply is left out when the message has just freed the agent.
+function noteInbound(ctx: Context, deps: HandlerDeps): void {
+  if (!yieldOpenQuestion(ctx, deps)) maybeTriggerWatcher(ctx, deps)
+  maybeBumpMirror(ctx, deps)
 }
 
 // Extract the four fields the gate cares about from a grammY Context. Kept
@@ -1453,10 +1500,30 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       // Both interrupt the running turn, and an interrupted turn sends no Stop hook.
       if (parsed.name === 'stop' || parsed.name === 'compact') deps.livePhrase?.finish(chatId, parsed.name)
       const result = await handleOobCommand(parsed, oobCtx)
+      // An Escape into the pane has done this already (TmuxKeysTarget.onInterrupt);
+      // without a pane the session reads /stop only once its question is closed.
+      if (parsed.name === 'stop') deps.askUserQuestionUi?.cancelOpenQuestions('/stop')
       await executeOobResult(result, oobCtx, deps.server)
       return
     }
   }
+
+  // `yield_to_message`: after «Другое» a plain text is the answer. A reply to
+  // some other message is not, it closes the question below.
+  if (
+    deps.config.ask_user_question?.yield_to_message === true
+    && deps.askUserQuestionUi !== undefined
+    && !forwarded
+    && ctx.from?.id !== undefined
+    && ctx.chat?.id !== undefined
+    && ctx.message?.reply_to_message === undefined
+    && ctx.message?.external_reply === undefined
+    && isForwardedToAgent(ctx, deps)
+    && !isPermissionVerdictText(ctx, deps)
+    && await deps.askUserQuestionUi.tryHandleBareOtherText({
+      chatId: String(ctx.chat.id), fromUserId: ctx.from.id, text,
+    })
+  ) return
 
   // PR-A3 watcher hook (after OOB resolution, before gate/notify): if Claude
   // is mid-tool for this chat, auto-reply «Агент занят». Gated on the
@@ -1464,8 +1531,7 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // Fire-and-forget — channel-notification latency must NOT depend on the
   // auto-reply round-trip. Auto-reply does NOT replace the channel notification
   // — gateAndNotify still runs below so Claude sees the message normally.
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
 
   await gateAndNotify(ctx, deps, () => text, undefined, 'text')
 }
@@ -1499,8 +1565,7 @@ function voiceTranscribeDeps(deps: HandlerDeps): VoiceTranscribeDeps {
 export async function handleInboundPhoto(ctx: Context, deps: HandlerDeps): Promise<void> {
   // PR-A3: same watcher hook as text. Media handlers must surface
   // «Агент занят» too — otherwise a busy-session photo/voice silently waits.
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   const buildPhoto = (): Promise<MediaDescriptor[]> =>
     buildPhotoDescriptor(ctx.message?.photo, photoDownloadDeps(deps))
   if (await tryRouteToAlbumBuffer(ctx, deps, buildPhoto, 'photo')) return
@@ -1513,8 +1578,7 @@ export async function handleInboundPhoto(ctx: Context, deps: HandlerDeps): Promi
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundDocument(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   const buildDoc = async (): Promise<MediaDescriptor[]> =>
     buildDocumentDescriptor(ctx.message?.document)
   if (await tryRouteToAlbumBuffer(ctx, deps, buildDoc, 'document')) return
@@ -1527,8 +1591,7 @@ export async function handleInboundDocument(ctx: Context, deps: HandlerDeps): Pr
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundVoice(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   await gateAndNotify(
     ctx,
     deps,
@@ -1543,8 +1606,7 @@ export async function handleInboundVoice(ctx: Context, deps: HandlerDeps): Promi
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundAudio(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   const buildAudio = async (): Promise<MediaDescriptor[]> =>
     buildAudioDescriptor(ctx.message?.audio)
   if (await tryRouteToAlbumBuffer(ctx, deps, buildAudio, 'audio')) return
@@ -1556,8 +1618,7 @@ export async function handleInboundAudio(ctx: Context, deps: HandlerDeps): Promi
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundVideo(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   const buildVideo = async (): Promise<MediaDescriptor[]> =>
     buildVideoDescriptor(ctx.message?.video)
   if (await tryRouteToAlbumBuffer(ctx, deps, buildVideo, 'video')) return
@@ -1574,8 +1635,7 @@ export async function handleInboundVideo(ctx: Context, deps: HandlerDeps): Promi
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundAnimation(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   const buildAnimation = async (): Promise<MediaDescriptor[]> =>
     buildAnimationDescriptor(ctx.message?.animation)
   if (await tryRouteToAlbumBuffer(ctx, deps, buildAnimation, 'animation')) return
@@ -1588,8 +1648,7 @@ export async function handleInboundAnimation(ctx: Context, deps: HandlerDeps): P
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundVideoNote(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   await gateAndNotify(
     ctx,
     deps,
@@ -1604,8 +1663,7 @@ export async function handleInboundVideoNote(ctx: Context, deps: HandlerDeps): P
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundSticker(ctx: Context, deps: HandlerDeps): Promise<void> {
-  maybeTriggerWatcher(ctx, deps)
-  maybeBumpMirror(ctx, deps)
+  noteInbound(ctx, deps)
   await gateAndNotify(
     ctx,
     deps,

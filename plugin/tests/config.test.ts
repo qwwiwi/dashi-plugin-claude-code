@@ -345,6 +345,7 @@ describe('loadConfig', () => {
     expect(cfg.ask_user_question.timeout_ms).toBe(300_000)
     expect(cfg.ask_user_question.allowed_user_ids).toBeUndefined()
     expect(cfg.ask_user_question.max_preview_chars).toBe(1000)
+    expect(cfg.ask_user_question.yield_to_message).toBe(false)
   })
 
   test('ask_user_question: TELEGRAM_ASK_USER_QUESTION_ENABLED=1 → enabled=true', () => {
@@ -441,9 +442,11 @@ describe('loadConfig', () => {
         timeout_ms: 600_000,
         allowed_user_ids: [42, 43],
         max_preview_chars: 2000,
+        yield_to_message: true,
       },
     }))
     const cfg = loadConfig(env())
+    expect(cfg.ask_user_question.yield_to_message).toBe(true)
     expect(cfg.ask_user_question.enabled).toBe(true)
     expect(cfg.ask_user_question.timeout_ms).toBe(600_000)
     expect(cfg.ask_user_question.allowed_user_ids).toEqual([42, 43])

@@ -390,6 +390,26 @@ export async function handleAskRequest(
         reason: result.reason ?? `no response in ${effectiveTimeoutMs}ms`,
       })
       return
+    case 'answered_by_message':
+      writeAskAuditEvent(statePaths, log, {
+        event: 'request_answered_by_message',
+        request_id: result.requestId ?? requestId,
+        tool_use_id: payload.tool_use_id,
+        total_latency_ms: latencyMs,
+        answers_count: Object.keys(result.partial?.answers ?? {}).length,
+      })
+      reply(res, 200, { status: 'answered_by_message', ...result.partial })
+      return
+    case 'cancelled':
+      writeAskAuditEvent(statePaths, log, {
+        event: 'request_cancelled',
+        request_id: result.requestId ?? requestId,
+        tool_use_id: payload.tool_use_id,
+        age_ms: latencyMs,
+        reason: result.reason,
+      })
+      reply(res, 200, { status: 'cancelled' })
+      return
     case 'unauthorized':
       reply(res, 200, { status: 'unauthorized' })
       return

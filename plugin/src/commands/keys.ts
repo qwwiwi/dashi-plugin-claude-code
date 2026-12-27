@@ -134,6 +134,13 @@ export interface TmuxKeysTarget {
   // `-S /path/to/socket` (absolute socket path) — used when the pane is
   // resolved from the plugin's own $TMUX env (we live inside the session).
   socketPath?: string
+  // Told after an Escape reached the pane: the turn that was running is over.
+  // On the target, because every path that interrupts shares it.
+  onInterrupt?: () => void
+}
+
+function noteKeySent(target: TmuxKeysTarget, key: string): void {
+  if (key === 'Escape') target.onInterrupt?.()
 }
 
 export type KeysExec = (args: readonly string[]) => Promise<{ exitCode: number; stderr: string }>
@@ -179,6 +186,7 @@ export async function sendKeys(
     if (res.exitCode !== 0) {
       return { ok: false, error: res.stderr.slice(0, 200) || `tmux exited ${res.exitCode}` }
     }
+    if (!step.literal) noteKeySent(target, step.key)
   }
   return { ok: true }
 }
@@ -297,6 +305,7 @@ async function sendNamedKeyInner(
   if (res.exitCode !== 0) {
     return { ok: false, error: res.stderr.slice(0, 200) || `tmux exited ${res.exitCode}` }
   }
+  noteKeySent(target, key)
   return { ok: true }
 }
 

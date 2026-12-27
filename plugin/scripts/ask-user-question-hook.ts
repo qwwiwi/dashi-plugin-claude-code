@@ -24,6 +24,8 @@
 //     { "status": "answered", "updatedInput": { questions, answers } }
 //     { "status": "pass_through" }
 //     { "status": "timeout" }
+//     { "status": "answered_by_message", answers, unconfirmed? }
+//     { "status": "cancelled" }
 //
 // Hard invariants:
 //   * Exit code 0 in every path. Claude Code reads the permission decision
@@ -33,6 +35,8 @@
 //     keep working. Same for `pass_through` and unreachable endpoint
 //     (graceful fallback to Claude's native in-terminal UI).
 //   * For `answered` → emit `permissionDecision: "allow"` + `updatedInput`.
+//   * For `answered_by_message` / `cancelled` → `deny` that says what happened
+//     and, for a message, what had been chosen before it.
 //   * For `timeout` or HTTP error from a *running* plugin → emit
 //     `permissionDecision: "deny"` with a human-readable reason so the
 //     agent's transcript shows why the call was blocked.
@@ -284,6 +288,28 @@ function parseTimeoutMs(raw: string | undefined): number | null {
 export interface PluginResponse {
   readonly status?: unknown
   readonly updatedInput?: unknown
+  readonly answers?: unknown
+  readonly unconfirmed?: unknown
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function answeredByMessageReason(response: PluginResponse): string {
+  const parts = [
+    'The person answered with a message instead of pressing a button. That message comes to this '
+      + 'session next as an ordinary channel message (a voice note or an album may take a few seconds). '
+      + 'Treat it as the answer or as a new request. Do not ask the same question again unless it is '
+      + 'still needed.',
+  ]
+  if (isRecord(response.answers) && Object.keys(response.answers).length > 0) {
+    parts.push(`Already answered with the buttons: ${JSON.stringify(response.answers)}.`)
+  }
+  if (isRecord(response.unconfirmed)) {
+    parts.push(`Ticked but not confirmed: ${JSON.stringify(response.unconfirmed)}.`)
+  }
+  return parts.join(' ')
 }
 
 export type HookDecision =
@@ -318,6 +344,15 @@ export function decisionFromPluginResponse(response: PluginResponse): HookDecisi
         'AskUserQuestion timed out waiting for Telegram response. The request is closed: ' +
         'a tap on its card will not reach this session. If the answer is still needed, ' +
         'ask again with a new AskUserQuestion call, not as a text message.',
+    }
+  }
+  if (response.status === 'answered_by_message') {
+    return { kind: 'deny', reason: answeredByMessageReason(response) }
+  }
+  if (response.status === 'cancelled') {
+    return {
+      kind: 'deny',
+      reason: 'AskUserQuestion was withdrawn: the person stopped this turn. Do not ask it again on your own.',
     }
   }
   // Unknown status — be conservative: deny with the unrecognised status
