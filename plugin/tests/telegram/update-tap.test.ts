@@ -197,6 +197,19 @@ describe('start', () => {
     expect(existsSync(join(dir, 'tap.json'))).toBe(false)
   })
 
+  test('what came while the tap was off is an unknown loss for the next start, whatever kept it off', async () => {
+    const offNote = join(root, 'update-tap.off')
+    await started(100, { offNote })
+    stopAll()
+    chmodSync(dir, 0o755)
+    expect(await startUpdateTap(settings(), log, { offNote })).toBeUndefined()
+    chmodSync(dir, 0o700)
+    await started(100, { offNote })
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true })
+    await started(100, { offNote })
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true })
+  })
+
   test('a header that gets there too late is taken away again', async () => {
     let syncs = 0
     let free = (): void => {}

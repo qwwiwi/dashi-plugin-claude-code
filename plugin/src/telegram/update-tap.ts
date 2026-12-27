@@ -30,7 +30,7 @@
 
 import { createHash } from 'crypto'
 import { constants, type Stats } from 'fs'
-import { link, lstat, open, readdir, rename, rm, type FileHandle } from 'fs/promises'
+import { link, lstat, open, readdir, rename, rm, writeFile, type FileHandle } from 'fs/promises'
 import { isAbsolute, join, resolve } from 'path'
 import { setImmediate as nextTurn, setTimeout as pause } from 'timers/promises'
 import type { Database } from 'bun:sqlite'
@@ -142,6 +142,11 @@ export interface OwnerWaiting {
 export interface UpdateTapOptions {
   /** Whom Telegram has named as the bot of this token. */
   realBotId?: number
+  /**
+   * A path outside of the folder. The file is there while the last start had the
+   * tap off: what came then is missing, and the folder could not be told.
+   */
+  offNote?: string
   limitMs?: number
   startLimitMs?: number
   lockWaitMs?: number
@@ -297,6 +302,7 @@ export async function startUpdateTap(
   if (config.update_tap === undefined) return undefined
   const { dir, max_files } = config.update_tap
   const limitMs = options.startLimitMs ?? START_LIMIT_MS
+  const until = performance.now() + limitMs
   const tap = new UpdateTap(resolve(dir), max_files, config, log, options)
   const opened = folderProblem(dir)
     .then((found) => found ?? tap.open())
@@ -306,9 +312,12 @@ export async function startUpdateTap(
   if (problem !== undefined) {
     tap.abandon()
     log.warn('update tap is off for this start', { reason: problem })
+    if (options.offNote !== undefined) {
+      await within(limitMs, writeFile(options.offNote, '', { mode: MODE }).catch(() => undefined))
+    }
     return undefined
   }
-  await within(limitMs, tap.warmUp())
+  await within(Math.max(until - performance.now(), 0), tap.warmUp())
   return tap
 }
 
@@ -316,6 +325,7 @@ export class UpdateTap implements OwnerWaiting {
   private readonly owners: ReadonlySet<number>
   private readonly botId: number
   private readonly realBotId: number
+  private readonly offNote: string | undefined
   private readonly limitMs: number
   private readonly lockWaitMs: number
   private readonly beatMs: number
@@ -366,6 +376,7 @@ export class UpdateTap implements OwnerWaiting {
     this.owners = new Set(resolveVerifiedOwnerIds(config))
     this.botId = config.bot_id
     this.realBotId = options.realBotId ?? config.bot_id
+    this.offNote = options.offNote
     this.limitMs = options.limitMs ?? BATCH_LIMIT_MS
     this.lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS
     this.beatMs = options.beatMs ?? BEAT_MS
@@ -377,8 +388,8 @@ export class UpdateTap implements OwnerWaiting {
   // ── The start ─────────────────────────────────────────────────────────
 
   /**
-   * Makes the folder ready. The result says why not. Then nothing of ours says
-   * that the folder may be trusted, and it is free for somebody else.
+   * Makes the folder ready. The result says why not. Then the folder is as it
+   * was, or without tap.json, and it is free for somebody else.
    */
   async open(): Promise<string | undefined> {
     let problem: string | undefined = 'its files cannot be made'
@@ -417,9 +428,10 @@ export class UpdateTap implements OwnerWaiting {
     if (await this.isForeign()) return foreign // it came while we waited for the lock
     const path = join(this.dir, TAP)
     const off = join(this.dir, TAP_OFF)
-    // Left by a run that could not write a loss, or by a start that failed:
-    // nobody knows what was missed then.
-    const wasOff = await isThere(off)
+    // Left by a run that could not write a loss, or by a start that failed
+    // halfway; the note is of a start that failed anywhere. Nobody knows what
+    // was missed then.
+    const wasOff = (await isThere(off)) || (this.offNote !== undefined && (await isThere(this.offNote)))
     // Whatever ends this start halfway leaves no header.
     if (await isThere(path)) await rename(path, off)
     if (this.owners.size === 0) return 'who the owner is cannot be told: owner_chat_ids is missing'
@@ -436,6 +448,7 @@ export class UpdateTap implements OwnerWaiting {
     await rename(draft, path)
     this.headerThere = true
     await rm(off, { force: true })
+    if (this.offNote !== undefined) await rm(this.offNote, { force: true })
     await this.syncFolder()
     return undefined
   }
