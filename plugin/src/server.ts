@@ -1689,7 +1689,7 @@ try {
 // ─────────────────────────────────────────────────────────────────────
 
 // Updates of chats for another program on this machine (config.update_tap).
-const updateTap = config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined
+const updateTap = config.update_tap !== undefined ? await startUpdateTap(config, log, { realBotId: bot.botInfo.id }) : undefined
 if (updateTap !== undefined) handlerDeps.ownerWaiting = updateTap
 
 poller = new TelegramPoller({
@@ -1697,7 +1697,7 @@ poller = new TelegramPoller({
   config,
   statePaths,
   log,
-  ...(updateTap !== undefined ? { tap: updateTap } : {}),
+  ...(updateTap !== undefined ? { tap: updateTap, albums: albumBuffer } : {}),
   onUpdate: async (update) => {
     await bot.handleUpdate(update)
   },

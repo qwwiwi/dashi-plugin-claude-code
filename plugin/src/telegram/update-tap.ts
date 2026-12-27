@@ -6,21 +6,34 @@
 //   <update_id>.json  one update. Of a private chat only who wrote and when,
 //                     of a private message of the owner nothing at all.
 //   tap.json          who writes here, since when; `version` is the contract.
+//                     While a loss cannot be written it is away: whoever finds
+//                     no tap.json must not trust the folder.
+//   tap.alive         its time is the last moment at which this was all true. A
+//                     disk that hangs cannot take tap.json away, but it cannot
+//                     renew this time either.
 //   gap.json          how many updates could not be left. Always 256 bytes and
 //                     overwritten in place, so it works on a full disk too.
 //   gap.seen          written by the reader: the `n` of gap.json it has seen.
-//   .<name>           a draft. It counts towards the limits while it is there.
 //   owner             there while a private message of the owner waits to be
 //                     handed to the session; its time is that of the first one.
+// Names with a dot are not for the reader:
+//   .<name>           a draft. That of an update counts towards the limits.
+//   .gap.json         the same as gap.json with a checksum, written before it: one
+//                     of the two is always whole.
+//   .tap.off          tap.json while it is away.
+//   .lock             locked by the kernel for as long as this process lives.
 //
 // Everything here gives way to the owner: no method throws, take() returns at
 // once, done() within a limit. What cannot be left becomes a number in gap.json.
 // The folder is of one user, whose other programs are trusted: what is odd in it
 // is refused, but nobody is kept from exchanging the folder itself during work.
 
+import { createHash } from 'crypto'
 import { constants, type Stats } from 'fs'
 import { link, lstat, open, readdir, rename, rm, type FileHandle } from 'fs/promises'
 import { isAbsolute, join, resolve } from 'path'
+import { setImmediate as nextTurn, setTimeout as pause } from 'timers/promises'
+import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 
 import { resolveVerifiedOwnerIds, type AppConfig } from '../config.js'
@@ -28,13 +41,17 @@ import type { Logger } from '../log.js'
 
 const VERSION = 2
 // No album waits for its next part yet, but the poller waits for the start.
-const START_LIMIT_MS = 2_000
-// The longest the poller may wait for one batch, gap.json included. Below the
-// album timer: a part that waits in Telegram must come before the timer ends.
+const START_LIMIT_MS = 4_000
+// A former process of this bot may take up to 2 s to end.
+const LOCK_WAIT_MS = 2_500
+const LOCK_RETRY_MS = 50
+// The longest the poller may wait for one batch, gap.json included. Albums do
+// not count this time, see AlbumBuffer.hold().
 const BATCH_LIMIT_MS = 1_000
-const ALBUM_SHARE = 0.5
 // Of that limit, what is kept for the note about files that took too long.
-const GAP_SHARE = 0.25
+const GAP_SHARE = 0.4
+// How often tap.alive is renewed, and what has failed is tried again.
+const BEAT_MS = 10_000
 const MAX_FILE_BYTES = 256 * 1024
 const MAX_ALL_BYTES = 32 * 1024 * 1024
 // Places of their own, beside max_files: who added the bot is not to be missed,
@@ -43,17 +60,23 @@ const MEMBER_PLACES = 200
 const GAP_BYTES = 256
 // tap.json and gap.seen are far shorter.
 const SMALL_BYTES = 1024
+const MODE = 0o600
 const HEAD_BYTES = 64
 const LOG_EVERY_MS = 60_000
 const PARALLEL = 8
 
 const TAP = 'tap.json'
+const TAP_OFF = '.tap.off'
+const ALIVE = 'tap.alive'
+const LOCK = '.lock'
 const GAP = 'gap.json'
+const GAP_COPY = '.gap.json'
 const SEEN = 'gap.seen'
 const OWNER = 'owner'
+const NO_GAP: Gap = { n: 0, update_id: 0, member: false }
 const LEFT = /^\d+\.json$/
 const DRAFT = /^\.\d+\.json$/
-// How take() begins the text of such an update: the kind of a file that waits
+// How textOf() begins the text of such an update: the kind of a file that waits
 // is known without reading all of it.
 const MEMBER_HEAD = /^\{"update_id":\d+,"my_chat_member":/
 
@@ -80,18 +103,21 @@ const PrivateSchema = z.object({
   }),
 })
 const GapSchema = z.object({ n: z.number().int(), update_id: z.number().int(), member: z.boolean() })
+const CopySchema = GapSchema.extend({ sum: z.string() })
 const SeenSchema = z.union([z.number().int(), z.object({ n: z.number().int() }).transform((seen) => seen.n)])
 const HeaderSchema = z.object({ bot_id: z.unknown() })
 
 type Gap = z.infer<typeof GapSchema>
 type Reason = 'limit' | 'size' | 'time' | 'failed'
-type Verdict = { kind: 'none' } | { kind: 'owner' } | { kind: 'lost' } | { kind: 'file'; text: string }
+type Verdict = { kind: 'none' } | { kind: 'owner' } | { kind: 'lost' } | { kind: 'file'; make: () => string }
 
 interface Item {
   readonly id: number
   readonly member: boolean
-  readonly text: string
-  readonly bytes: number
+  // Its text is made on the way to the disk, not on the way to the handlers.
+  readonly make: () => string
+  text: string
+  bytes: number
   state: 'pending' | 'left' | 'lost'
 }
 
@@ -114,14 +140,18 @@ export interface OwnerWaiting {
 }
 
 export interface UpdateTapOptions {
+  /** Whom Telegram has named as the bot of this token. */
+  realBotId?: number
   limitMs?: number
   startLimitMs?: number
+  lockWaitMs?: number
+  beatMs?: number
   now?: () => number
   // Test seam: a disk that hangs.
   writeDraft?: (path: string, text: string) => Promise<void>
 }
 
-type TapSettings = Pick<AppConfig, 'album' | 'allowed_user_ids' | 'bot_id' | 'owner_chat_ids' | 'update_tap'>
+type TapSettings = Pick<AppConfig, 'allowed_user_ids' | 'bot_id' | 'owner_chat_ids' | 'update_tap'>
 
 function errorCode(err: unknown): string | undefined {
   return err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined
@@ -150,7 +180,7 @@ async function eachOf<T>(all: readonly T[], act: (one: T) => Promise<void>): Pro
 
 async function writeDurably(path: string, text: string): Promise<void> {
   const file = await open(
-    path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600,
+    path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, MODE,
   )
   try {
     await file.writeFile(text)
@@ -167,7 +197,7 @@ function isOurs(found: Stats): boolean {
 
 /** Opens `path` when it is what `fits` asks for. O_NONBLOCK: a pipe must not hold us. */
 async function openAs(fits: (found: Stats) => boolean, path: string, flags: number): Promise<FileHandle> {
-  const file = await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+  const file = await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, MODE)
   try {
     if (!fits(await file.stat())) throw new Error('not a file to use')
     return file
@@ -236,6 +266,11 @@ function sum(a: Gap, b: Gap): Gap {
   return { n: a.n + b.n, update_id: Math.max(a.update_id, b.update_id), member: a.member || b.member }
 }
 
+/** Tells a whole copy from one that is partly of the write before. */
+function sumOf({ n, update_id, member }: Gap): string {
+  return createHash('sha256').update(JSON.stringify([n, update_id, member])).digest('hex').slice(0, 16)
+}
+
 /** The update as Telegram sent it, its number and kind first: see MEMBER_HEAD. */
 function textOf(update: Record<string, unknown>, id: number, kind: string): string {
   return JSON.stringify({ update_id: id, [kind]: update[kind], ...update })
@@ -270,7 +305,7 @@ export async function startUpdateTap(
   const { problem } = (await within(limitMs, opened)) ?? { problem: 'no answer from the disk' }
   if (problem !== undefined) {
     tap.abandon()
-    log.warn('update tap is off for this start', { folder: problem })
+    log.warn('update tap is off for this start', { reason: problem })
     return undefined
   }
   await within(limitMs, tap.warmUp())
@@ -280,12 +315,19 @@ export async function startUpdateTap(
 export class UpdateTap implements OwnerWaiting {
   private readonly owners: ReadonlySet<number>
   private readonly botId: number
+  private readonly realBotId: number
   private readonly limitMs: number
+  private readonly lockWaitMs: number
+  private readonly beatMs: number
   private readonly now: () => number
   private readonly writeDraft: (path: string, text: string) => Promise<void>
   private readonly startedAt: number
 
   private abandoned = false
+  // Must stay referenced: the lock ends when this is collected.
+  private lock: Database | undefined
+  private timer: ReturnType<typeof setInterval> | undefined
+  private beating = false
   // The one job on the disk; it may outlive its limit, `current` does not.
   private working = false
   private current: Promise<void> | undefined
@@ -293,15 +335,18 @@ export class UpdateTap implements OwnerWaiting {
   private held = new Map<string, Held>()
 
   // What gap.json says; the file itself may be torn by a write that failed.
-  private gap: Gap = { n: 0, update_id: 0, member: false }
-  private lost: Gap = { n: 0, update_id: 0, member: false }
+  private gap = NO_GAP
+  private lost = NO_GAP
   private savingGap: Promise<boolean> | undefined
+  // Whether the reader may trust the folder, and whether tap.json says so.
+  private vouched = true
+  private headerThere = false
+  private movingHeader: Promise<void> | undefined
 
   private readonly waiting = new Set<number | symbol>()
   private stretch: Stretch | undefined
-  // The stretch the mark on the disk stands for, and the last one that had a mark.
+  // The stretch the mark on the disk stands for.
   private marked: Stretch | undefined
-  private made: Stretch | undefined
   // A mark that a crash has left; undefined: not looked for yet.
   private inherited: boolean | undefined
   private marking = false
@@ -320,7 +365,10 @@ export class UpdateTap implements OwnerWaiting {
   ) {
     this.owners = new Set(resolveVerifiedOwnerIds(config))
     this.botId = config.bot_id
-    this.limitMs = options.limitMs ?? Math.min(BATCH_LIMIT_MS, config.album.flush_ms * ALBUM_SHARE)
+    this.realBotId = options.realBotId ?? config.bot_id
+    this.limitMs = options.limitMs ?? BATCH_LIMIT_MS
+    this.lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS
+    this.beatMs = options.beatMs ?? BEAT_MS
     this.now = options.now ?? Date.now
     this.writeDraft = options.writeDraft ?? writeDurably
     this.startedAt = Math.floor(this.now() / 1000)
@@ -328,15 +376,56 @@ export class UpdateTap implements OwnerWaiting {
 
   // ── The start ─────────────────────────────────────────────────────────
 
-  /** Makes gap.json and tap.json. The result says why not; it may throw too. */
+  /**
+   * Makes the folder ready. The result says why not. Then nothing of ours says
+   * that the folder may be trusted, and it is free for somebody else.
+   */
   async open(): Promise<string | undefined> {
+    let problem: string | undefined = 'its files cannot be made'
+    try {
+      problem = await this.prepare()
+    } catch {
+      // A link, a folder, a full disk: it is all the same.
+    }
+    if (problem !== undefined || this.abandoned) {
+      this.vouched = false
+      await this.syncHeader()
+      this.close()
+      return problem
+    }
+    this.timer = setInterval(() => void this.beat(), this.beatMs)
+    this.timer.unref()
+    return undefined
+  }
+
+  /** The disk was too slow: whatever still runs must not publish the header. */
+  abandon(): void {
+    this.abandoned = true
+  }
+
+  /** Frees the folder. What is under way is not waited for. */
+  close(): void {
+    clearInterval(this.timer)
+    this.lock?.close()
+    this.lock = undefined
+  }
+
+  private async prepare(): Promise<string | undefined> {
+    const foreign = 'of another bot'
+    if (this.realBotId !== this.botId || (await this.isForeign())) return foreign
+    if (!(await this.lockFolder())) return 'in use by another process'
+    if (await this.isForeign()) return foreign // it came while we waited for the lock
     const path = join(this.dir, TAP)
-    const text = await readStart(path, SMALL_BYTES + 1, isOurs)
-    if (text !== undefined && text.length > SMALL_BYTES) return 'its tap.json is not ours'
-    const said = text === undefined ? undefined : parsed(HeaderSchema, text)
-    if (said?.bot_id !== undefined && said.bot_id !== this.botId) return 'of another bot'
+    const off = join(this.dir, TAP_OFF)
+    // Left by a run that could not write a loss, or by a start that failed:
+    // nobody knows what was missed then.
+    const wasOff = await isThere(off)
+    // Whatever ends this start halfway leaves no header.
+    if (await isThere(path)) await rename(path, off)
+    if (this.owners.size === 0) return 'who the owner is cannot be told: owner_chat_ids is missing'
     // Before tap.json: whoever sees the version finds the rest of the contract.
-    await this.openGap()
+    await this.openGap(wasOff)
+    await this.renewAlive()
     const draft = join(this.dir, `.${TAP}`)
     await rm(draft, { force: true })
     await writeDurably(draft, JSON.stringify({ version: VERSION, bot_id: this.botId, started_at: this.startedAt }))
@@ -344,19 +433,48 @@ export class UpdateTap implements OwnerWaiting {
       await rm(draft, { force: true })
       return undefined
     }
-    if (text === undefined) {
-      await link(draft, path) // another bot may have come first
-      await rm(draft)
-    } else {
-      await rename(draft, path)
-    }
+    await rename(draft, path)
+    this.headerThere = true
+    await rm(off, { force: true })
     await this.syncFolder()
     return undefined
   }
 
-  /** The disk was too slow: whatever still runs must not publish the header. */
-  abandon(): void {
-    this.abandoned = true
+  /** Whether the header, there or away, names another bot. Throws at what is no header. */
+  private async isForeign(): Promise<boolean> {
+    for (const name of [TAP, TAP_OFF]) {
+      const text = await readStart(join(this.dir, name), SMALL_BYTES + 1, isOurs)
+      if (text === undefined) continue
+      if (text.length > SMALL_BYTES) throw new Error('not a header')
+      const said = parsed(HeaderSchema, text)
+      if (said?.bot_id !== undefined && said.bot_id !== this.botId) return true
+    }
+    return false
+  }
+
+  /**
+   * A lock of the kernel, by way of an empty database that nobody writes to: it
+   * ends with the process, however that dies, and a number of a process that is
+   * used again cannot hold it. SQLite is a part of Bun.
+   */
+  private async lockFolder(): Promise<boolean> {
+    const path = join(this.dir, LOCK)
+    if (!(await isThere(path))) await (await openAs(isOurs, path, constants.O_RDONLY | constants.O_CREAT)).close()
+    if (!isOurs(await lstat(path))) throw new Error('not a file to use')
+    const { Database } = await import('bun:sqlite')
+    for (const until = performance.now() + this.lockWaitMs; ;) {
+      const lock = new Database(path)
+      try {
+        lock.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE') // no second file
+        this.lock = lock
+        return true
+      } catch (err) {
+        lock.close()
+        if (errorCode(err) !== 'SQLITE_BUSY') throw err
+      }
+      if (this.abandoned || performance.now() >= until) return false
+      await pause(LOCK_RETRY_MS)
+    }
   }
 
   /** Looks at what waits in the folder already, before a batch has to. */
@@ -383,7 +501,10 @@ export class UpdateTap implements OwnerWaiting {
     await this.current
   }
 
-  /** Begins to leave a batch. Reads the updates at once, so handlers may change them later. */
+  /**
+   * Begins to leave a batch. Here it is only seen whose an update is: their text
+   * is made later, one at a time, so handlers must not change them.
+   */
   take(updates: readonly unknown[]): void {
     const items: Item[] = []
     for (const update of updates) {
@@ -399,7 +520,7 @@ export class UpdateTap implements OwnerWaiting {
       if (verdict.kind === 'owner') this.wait(id)
       if (verdict.kind === 'lost') this.lose(id, member, 'failed')
       if (verdict.kind === 'file') {
-        items.push({ id, member, text: verdict.text, bytes: Buffer.byteLength(verdict.text), state: 'pending' })
+        items.push({ id, member, make: verdict.make, text: '', bytes: 0, state: 'pending' })
       }
     }
     void this.syncOwner()
@@ -443,7 +564,7 @@ export class UpdateTap implements OwnerWaiting {
     const event = EventSchema.safeParse(update[kind]).data
     if (event === undefined) return { kind: 'lost' } // no guess about whose it is
     const direct = event.chat.is_direct_messages === true
-    if (!direct && SHARED.has(event.chat.type)) return { kind: 'file', text: textOf(update, id, kind) }
+    if (!direct && SHARED.has(event.chat.type)) return { kind: 'file', make: () => textOf(update, id, kind) }
     if (!direct && event.chat.type !== 'private') return { kind: 'lost' }
     if (kind === 'my_chat_member') return { kind: 'none' }
     if (event.from !== undefined && this.owners.has(event.from.id)) {
@@ -453,7 +574,7 @@ export class UpdateTap implements OwnerWaiting {
     if (this.owners.has(event.chat.id)) return { kind: 'none' }
     const known = PrivateSchema.safeParse(update[kind]).data
     if (known === undefined) return { kind: 'lost' }
-    return { kind: 'file', text: JSON.stringify({ update_id: id, [kind]: known }) }
+    return { kind: 'file', make: () => JSON.stringify({ update_id: id, [kind]: known }) }
   }
 
   private lose(id: number, member: boolean, reason: Reason): void {
@@ -470,15 +591,8 @@ export class UpdateTap implements OwnerWaiting {
   // ── The job on the disk ───────────────────────────────────────────────
 
   private begin(items: readonly Item[]): void {
-    let job: Promise<unknown>
-    if (this.working) {
-      // The last job hangs. A second one would hang too.
-      for (const item of items) this.loseItem(item, 'time')
-      if (this.savingGap !== undefined) return
-      job = within(this.limitMs * GAP_SHARE, this.saveGap())
-    } else {
-      job = this.limited(items)
-    }
+    // If the last job hangs, a second one would hang too.
+    const job = this.working ? this.giveUp(items, this.limitMs) : this.limited(items)
     const current = job.then(() => {
       if (this.current === current) this.current = undefined
       this.report()
@@ -492,8 +606,20 @@ export class UpdateTap implements OwnerWaiting {
       this.working = false
     })
     if (await within(this.limitMs * (1 - GAP_SHARE), work.then(() => true))) return
+    await this.giveUp(items, this.limitMs * GAP_SHARE)
+  }
+
+  /**
+   * Before the poller goes on, the loss is in gap.json, also when an earlier
+   * write of it still runs. After half of the time tap.json is taken away
+   * beside that. After all of it only tap.alive is left to grow old.
+   */
+  private async giveUp(items: readonly Item[], ms: number): Promise<void> {
     for (const item of items) this.loseItem(item, 'time')
-    await within(this.limitMs * GAP_SHARE, this.saveGap())
+    const saved = this.saveGap()
+    if ((await within(ms / 2, saved)) !== undefined) return
+    if (this.unsaved) this.vouched = false
+    await within(ms / 2, Promise.all([saved, this.syncHeader()]))
   }
 
   private async work(items: readonly Item[]): Promise<void> {
@@ -508,6 +634,22 @@ export class UpdateTap implements OwnerWaiting {
 
   private async leave(items: readonly Item[]): Promise<void> {
     await this.look()
+    const there: Item[] = []
+    const absent: Item[] = []
+    for (const item of items) {
+      await nextTurn() // the handlers of private messages come first
+      if (item.state !== 'pending') continue
+      item.text = item.make()
+      item.bytes = Buffer.byteLength(item.text)
+      const name = `${item.id}.json`
+      const found = this.held.has(name) ? await this.standing(item) : 'gone'
+      if (found === 'same') there.push(item)
+      if (found === 'other') this.loseItem(item, 'failed')
+      if (found === 'gone') {
+        this.held.delete(name)
+        absent.push(item)
+      }
+    }
     // Drafts count too, and places of the two kinds are not exchanged.
     const places = { messages: this.maxFiles, members: MEMBER_PLACES }
     let room = MAX_ALL_BYTES
@@ -516,15 +658,9 @@ export class UpdateTap implements OwnerWaiting {
       room -= bytes
     }
     for (const one of this.held.values()) occupy(one)
-    const there: Item[] = []
     const fresh: Item[] = []
-    for (const item of items) {
-      const name = `${item.id}.json`
-      if (this.held.has(name) && (await this.isLeft(name))) {
-        there.push(item)
-      } else if (this.held.has(name)) {
-        this.loseItem(item, 'failed')
-      } else if (item.bytes > MAX_FILE_BYTES) {
+    for (const item of absent) {
+      if (item.bytes > MAX_FILE_BYTES) {
         this.loseItem(item, 'size')
       } else if (places[item.member ? 'members' : 'messages'] <= 0 || item.bytes > room) {
         this.loseItem(item, 'limit')
@@ -560,21 +696,33 @@ export class UpdateTap implements OwnerWaiting {
   /** Gives the draft its name, never in place of a file that has it already. */
   private async publish(item: Item): Promise<void> {
     const name = `${item.id}.json`
-    try {
-      await link(this.draftOf(item), join(this.dir, name))
-    } catch (err) {
-      if (errorCode(err) !== 'EEXIST' || !(await this.isLeft(name))) throw err
+    for (let tries = 1; ; tries++) {
+      try {
+        await link(this.draftOf(item), join(this.dir, name))
+        break
+      } catch (err) {
+        const found = errorCode(err) === 'EEXIST' ? await this.standing(item) : 'other'
+        if (found === 'same') break
+        if (found === 'other' || tries === 3) throw err
+      }
     }
     await rm(this.draftOf(item))
     this.held.set(name, { bytes: item.bytes, member: item.member }) // not its text
   }
 
-  /** Whether the file of that name may stand for its update. */
-  private async isLeft(name: string): Promise<boolean> {
+  /**
+   * What has the name of this update. Only the very bytes we would write, in a
+   * file as we make it, stand for it: Telegram sends an update again as it was.
+   */
+  private async standing(item: Item): Promise<'same' | 'other' | 'gone'> {
+    const fits = (found: Stats): boolean =>
+      isOurs(found) && (found.mode & 0o777) === MODE && found.size === item.bytes
     try {
-      return isOurs(await lstat(join(this.dir, name)))
-    } catch (err) {
-      return errorCode(err) === 'ENOENT' // it was there: the reader has just taken it
+      const text = await readStart(join(this.dir, `${item.id}.json`), item.bytes, fits)
+      if (text === undefined) return 'gone' // the reader has just taken it
+      return text === item.text ? 'same' : 'other'
+    } catch {
+      return 'other'
     }
   }
 
@@ -612,20 +760,36 @@ export class UpdateTap implements OwnerWaiting {
   // ── gap.json ──────────────────────────────────────────────────────────
 
   /** What a former run has left there, made whole if it is missing or broken. */
-  private async openGap(): Promise<void> {
-    const text = await readStart(join(this.dir, GAP), GAP_BYTES + 1, isOurs)
-    const said = text !== undefined && Buffer.byteLength(text) === GAP_BYTES ? parsed(GapSchema, text) : undefined
-    if (said !== undefined) {
-      this.gap = said
-      return
-    }
-    // Not from 0: the reader must not take a new loss for one it has seen. If it
-    // is broken, what it said is itself a loss, and may have been about the bot.
-    const seen = (await this.readSeen()) ?? 0
-    const broken = text !== undefined
-    const next: Gap = { n: broken ? seen + 1 : seen, update_id: 0, member: broken }
+  private async openGap(lostSome: boolean): Promise<void> {
+    const copied = await this.readGap(GAP_COPY, CopySchema)
+    const copy = typeof copied !== 'string' && copied.sum !== sumOf(copied) ? 'broken' : copied
+    const main = await this.readGap(GAP, GapSchema)
+    // The copy is written first. If it is broken, a write was cut before gap.json
+    // had it, so there was a loss of which nothing is known. If it is whole, it
+    // has all of it; a gap.json that says more is believed as well.
+    const unknown = lostSome || copy === 'broken' || (copy === 'missing' && main === 'broken')
+    const [last, other] = [copy, main]
+      .flatMap((one) => (typeof one === 'string' ? [] : [one]))
+      .sort((a, b) => b.n - a.n)
+    // Not from 0: the reader must not take a new loss for one it has seen.
+    const { n, update_id } = last ?? { n: (await this.readSeen()) ?? 0, update_id: 0 }
+    const member = unknown || last?.member === true || other?.member === true
+    const next: Gap = { n: unknown ? n + 1 : n, update_id, member }
     await this.writeGap(next)
     this.gap = next
+  }
+
+  private async readGap<T>(
+    name: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  ): Promise<T | 'missing' | 'broken'> {
+    const text = await readStart(join(this.dir, name), GAP_BYTES + 1, isOurs)
+    if (text === undefined) return 'missing'
+    return (Buffer.byteLength(text) === GAP_BYTES ? parsed(schema, text) : undefined) ?? 'broken'
+  }
+
+  /** A loss that is not in gap.json yet. */
+  private get unsaved(): boolean {
+    return this.lost.n > 0 || this.savingGap !== undefined
   }
 
   /** One at a time. A failure keeps the loss in memory for the next update. */
@@ -636,21 +800,23 @@ export class UpdateTap implements OwnerWaiting {
   }
 
   private async saveAllLost(): Promise<boolean> {
+    let saved = false
     try {
       while (this.lost.n > 0) await this.saveLost() // more may be lost meanwhile
-      return true
+      saved = true
     } catch {
       this.counts.failed++
-      return false
-    } finally {
-      this.savingGap = undefined
     }
+    this.savingGap = undefined
+    this.vouched = saved
+    await this.syncHeader()
+    return saved
   }
 
   private async saveLost(): Promise<void> {
     // What is lost from here on is of the next write.
     const taken = this.lost
-    this.lost = { n: 0, update_id: 0, member: false }
+    this.lost = NO_GAP
     try {
       const { n, member } = this.gap
       const next: Gap = {
@@ -676,17 +842,76 @@ export class UpdateTap implements OwnerWaiting {
     }
   }
 
+  /** One after the other, so that a write that is cut leaves one of them whole. */
   private async writeGap(gap: Gap): Promise<void> {
-    const bytes = Buffer.from(JSON.stringify(gap).padEnd(GAP_BYTES))
-    const file = await openAs(isOurs, join(this.dir, GAP), constants.O_WRONLY | constants.O_CREAT)
+    await this.overwrite(join(this.dir, GAP_COPY), { ...gap, sum: sumOf(gap) })
+    await this.overwrite(join(this.dir, GAP), gap)
+  }
+
+  private async overwrite(path: string, said: object): Promise<void> {
+    const bytes = Buffer.from(JSON.stringify(said).padEnd(GAP_BYTES))
+    const file = await openAs(isOurs, path, constants.O_WRONLY | constants.O_CREAT)
     try {
       for (let done = 0; done < bytes.length;) {
         const { bytesWritten } = await file.write(bytes, done, bytes.length - done, done)
         if (bytesWritten <= 0) throw new Error('nothing was written')
         done += bytesWritten
       }
-      await file.truncate(GAP_BYTES)
+      await file.truncate(bytes.length)
       await file.sync()
+    } finally {
+      await file.close()
+    }
+  }
+
+  // ── Whether the folder may be trusted ─────────────────────────────────
+
+  /** Takes tap.json away or puts it back, whichever `vouched` asks for. Never rejects. */
+  private syncHeader(): Promise<void> {
+    if (this.movingHeader === undefined && this.headerThere === this.vouched) return Promise.resolve()
+    this.movingHeader ??= this.moveHeader()
+    return this.movingHeader
+  }
+
+  private async moveHeader(): Promise<void> {
+    const path = join(this.dir, TAP)
+    const off = join(this.dir, TAP_OFF)
+    try {
+      while (this.headerThere !== this.vouched) {
+        const back = this.vouched
+        await (back ? rename(off, path) : rename(path, off))
+        this.headerThere = back
+        await this.syncFolder()
+      }
+    } catch {
+      this.counts.failed++ // the next beat tries again
+    } finally {
+      this.movingHeader = undefined
+    }
+  }
+
+  /** Also when no update comes: tries again what has failed, and renews tap.alive. */
+  private async beat(): Promise<void> {
+    if (this.beating) return // the last one hangs, so tap.alive grows old
+    this.beating = true
+    try {
+      await this.saveGap()
+      await this.syncHeader()
+      await this.syncOwner()
+      if (this.headerThere && this.vouched && !this.unsaved) await this.renewAlive()
+    } catch {
+      this.counts.failed++
+    } finally {
+      this.beating = false
+    }
+    this.report()
+  }
+
+  private async renewAlive(): Promise<void> {
+    const file = await openAs(isOurs, join(this.dir, ALIVE), constants.O_WRONLY | constants.O_CREAT)
+    try {
+      const at = new Date(this.now())
+      await file.utimes(at, at)
     } finally {
       await file.close()
     }
@@ -695,46 +920,50 @@ export class UpdateTap implements OwnerWaiting {
   // ── The mark `owner` ──────────────────────────────────────────────────
 
   /**
-   * The only place that makes or removes the mark, one step after the other.
-   * Every stretch of waiting gets its mark first and loses it then, also when
-   * the handler was faster than the disk.
+   * The only place that makes or removes the mark, one step after the other. A
+   * stretch that is over before its mark is ready gets none.
    */
   private async syncOwner(): Promise<void> {
     if (this.marking) return
     this.marking = true
     const path = join(this.dir, OWNER)
+    const draft = join(this.dir, `.${OWNER}`)
     try {
       this.inherited ??= await isThere(path)
       for (;;) {
         const { marked, stretch } = this
+        const waits = this.waiting.size > 0
         if (this.inherited) {
           if (!this.settled) break
           // Whoever waits now takes it over, with the time it has.
           this.inherited = false
-          this.marked = stretch ?? { since: 0 }
-          this.made = stretch
-        } else if (marked !== undefined && (this.waiting.size === 0 || marked !== stretch)) {
+          this.marked = waits && stretch !== undefined ? stretch : { since: 0 }
+        } else if (marked !== undefined && (!waits || marked !== stretch)) {
           await rm(path, { force: true })
           this.marked = undefined
-        } else if (marked === undefined && stretch !== undefined && stretch !== this.made) {
-          await this.makeMark(path, new Date(stretch.since))
-          this.marked = stretch
-          this.made = stretch
+        } else if (marked === undefined && waits && stretch !== undefined) {
+          await this.draftMark(draft, new Date(stretch.since))
+          if (this.waiting.size > 0 && this.stretch === stretch) {
+            await rename(draft, path)
+            this.marked = stretch
+          } else {
+            await rm(draft, { force: true }) // the session has it all by now
+          }
         } else {
           break
         }
       }
     } catch {
-      this.counts.failed++ // the next update tries again
+      this.counts.failed++ // the next update or beat tries again
     } finally {
       this.marking = false
     }
   }
 
-  private async makeMark(path: string, since: Date): Promise<void> {
+  private async draftMark(path: string, since: Date): Promise<void> {
     await rm(path, { force: true }) // of an attempt that failed halfway
     const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
-    const file = await open(path, flags, 0o600)
+    const file = await open(path, flags, MODE)
     try {
       await file.utimes(since, since)
     } finally {

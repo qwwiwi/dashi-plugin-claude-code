@@ -143,8 +143,8 @@ describe('update tap at channel startup', () => {
   const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
 
   test('server.ts starts it only with the key and hands it to the poller and the albums', () => {
-    expect(source).toContain('config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined')
-    expect(source).toContain('...(updateTap !== undefined ? { tap: updateTap } : {})')
+    expect(source).toContain('config.update_tap !== undefined ? await startUpdateTap(config, log, { realBotId: bot.botInfo.id }) : undefined')
+    expect(source).toContain('...(updateTap !== undefined ? { tap: updateTap, albums: albumBuffer } : {})')
     expect(source).toContain('if (updateTap !== undefined) handlerDeps.ownerWaiting = updateTap')
     expect(source.match(/startUpdateTap\(/g)?.length).toBe(1)
   })

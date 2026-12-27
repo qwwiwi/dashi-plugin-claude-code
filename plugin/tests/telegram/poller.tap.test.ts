@@ -23,6 +23,7 @@ let root: string
 let dir: string
 let paths: StatePaths
 let printed: string
+let running: Array<UpdateTap | undefined>
 
 const log = createLogger('test', {
   stream: { write: (text: string) => { printed += text; return true } } as unknown as NodeJS.WritableStream,
@@ -38,11 +39,13 @@ beforeEach(() => {
   dir = join(root, 'updates')
   mkdirSync(dir, { mode: 0o700 })
   printed = ''
+  running = []
   paths = getStatePaths(configured(), { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_STATE_DIR: root })
   ensureStateDirs(paths)
 })
 
 afterEach(() => {
+  for (const tap of running) tap?.close()
   chmodSync(dir, 0o700)
   rmSync(root, { recursive: true, force: true })
 })
@@ -62,16 +65,17 @@ interface Rig {
 }
 
 async function rig(
-  rounds: Update[][], options: { config?: AppConfig; tap?: UpdateTapOptions; onUpdate?: (u: Update) => Promise<void> } = {},
+  rounds: Update[][], options: { config?: AppConfig; tap?: UpdateTapOptions; onUpdate?: (u: Update) => Promise<void>; albums?: { hold(): () => void } } = {},
 ): Promise<Rig> {
   const config = options.config ?? configured({ dir, max_files: 10 })
   const tap = await startUpdateTap(config, log, options.tap)
+  running.push(tap)
   const handled: number[] = []
   const asked: Rig['asked'] = []
   const poller = new TelegramPoller(
     {
       bot: { isInited: () => true, botInfo: { id: config.bot_id, username: 'b' } } as unknown as Bot,
-      config, statePaths: paths, log, ...(tap !== undefined ? { tap } : {}),
+      config, statePaths: paths, log, ...(tap !== undefined ? { tap } : {}), ...(options.albums !== undefined ? { albums: options.albums } : {}),
       onUpdate: async (u) => {
         handled.push(u.update_id)
         await options.onUpdate?.(u)
@@ -182,7 +186,7 @@ describe('with update_tap', () => {
     const albums: number[][] = []
     const buffer = new AlbumBuffer<number>({ flushMs: flush_ms })
     const { poller } = await rig([[inGroup(1), ofOwner(2)], [ofOwner(3)]], {
-      config: configured({ dir, max_files: 10 }, { album: { flush_ms } }),
+      albums: buffer,
       tap: { writeDraft: () => new Promise(() => {}) },
       onUpdate: async (u) => {
         if (u.update_id > 1) buffer.push('album', u.update_id, (album) => void albums.push(album.messages))
@@ -198,6 +202,23 @@ describe('with update_tap', () => {
     } finally {
       back()
     }
+  })
+
+  test('an album stays one however many batches are written between its parts', async () => {
+    const albums: number[][] = []
+    const buffer = new AlbumBuffer<number>({ flushMs: 200 })
+    const { poller } = await rig([[inGroup(1), ofOwner(2)], [inGroup(3)], [inGroup(4)], [ofOwner(5)]], {
+      albums: buffer,
+      tap: { writeDraft: async (path, text) => { await pause(120); writeFileSync(path, text) } },
+      onUpdate: async (u) => {
+        if (u.update_id === 2 || u.update_id === 5) buffer.push('album', u.update_id, (album) => void albums.push(album.messages))
+      },
+    })
+    const run = poller.start()
+    await until(() => albums.length > 0)
+    await poller.stop()
+    await run
+    expect(albums).toEqual([[2, 5]])
   })
 
   test('a full batch leaves no mark when the session has everything', async () => {

@@ -65,6 +65,8 @@ export interface PollerDeps {
   // Leaves updates of chats as files for another program. Absent unless
   // config.update_tap is set and its folder is safe.
   tap?: UpdateTap
+  // Whose timers stand still while the poller waits for the tap.
+  albums?: { hold(): () => void }
 }
 
 export interface PollResult {
@@ -573,7 +575,9 @@ export class TelegramPoller {
    */
   private async finishTap(tap: UpdateTap): Promise<void> {
     if (!this.stopping) tap.roundOver() // else some of them may not be handled
+    const release = tap.busy ? this.deps.albums?.hold() : undefined
     await tap.done()
+    release?.()
     if (!this.offsetWaits || this.offset === undefined) return
     this.offsetWaits = false
     writeUpdateOffset(this.deps.statePaths, this.offset)

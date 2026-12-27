@@ -1,7 +1,8 @@
 // The update tap: updates of groups and channels as files for another program.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { execFileSync } from 'child_process'
+import { execFileSync, spawn } from 'child_process'
+import { createHash } from 'crypto'
 import {
   chmodSync,
   existsSync,
@@ -15,6 +16,7 @@ import {
   statSync,
   symlinkSync,
   utimesSync,
+  watch,
   writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
@@ -34,6 +36,7 @@ let root: string
 let dir: string
 let lines: Array<{ msg: string; ctx: Record<string, unknown> | undefined }>
 let repair: Array<() => void>
+let running: UpdateTap[]
 
 const log: Logger = {
   debug: (msg, ctx) => void lines.push({ msg, ctx }),
@@ -48,23 +51,32 @@ beforeEach(() => {
   mkdirSync(dir, { mode: 0o700 })
   lines = []
   repair = []
+  running = []
 })
 
 afterEach(() => {
   for (const back of repair) back()
+  stopAll()
   chmodSync(dir, 0o700)
   rmSync(root, { recursive: true, force: true })
 })
 
-type Settings = Pick<AppConfig, 'album' | 'allowed_user_ids' | 'bot_id' | 'owner_chat_ids' | 'update_tap'>
+type Settings = Pick<AppConfig, 'allowed_user_ids' | 'bot_id' | 'owner_chat_ids' | 'update_tap'>
 
 function settings(max_files = 100, at = dir): Settings {
-  return { bot_id: 42, album: { flush_ms: 2000 }, allowed_user_ids: [OWNER], update_tap: { dir: at, max_files } }
+  return { bot_id: 42, allowed_user_ids: [OWNER], update_tap: { dir: at, max_files } }
+}
+
+/** The lock of a folder ends with its process; here it is one process for all. */
+function stopAll(): void {
+  for (const tap of running.splice(0)) tap.close()
 }
 
 async function started(max = 100, options: UpdateTapOptions = {}, more: Partial<Settings> = {}): Promise<UpdateTap> {
+  stopAll()
   const tap = await startUpdateTap({ ...settings(max), ...more }, log, options)
   if (tap === undefined) throw new Error('the tap did not start')
+  running.push(tap)
   return tap
 }
 
@@ -99,7 +111,7 @@ async function put(tap: UpdateTap, ...updates: unknown[]): Promise<void> {
 }
 
 const left = (): string[] => readdirSync(dir).filter((n) => /^\d+\.json$/.test(n)).sort()
-const drafts = (): string[] => readdirSync(dir).filter((n) => n.startsWith('.'))
+const drafts = (): string[] => readdirSync(dir).filter((n) => /^\.(\d+|tap)\.json$/.test(n))
 const read = (name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'))
 const gap = (): unknown => read('gap.json')
 const pause = (ms = 30): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -121,8 +133,8 @@ describe('start', () => {
     expect(read('tap.json')).toEqual({ version: 2, bot_id: 42, started_at: 1_766_750_000 })
     expect(gap()).toEqual({ n: 0, update_id: 0, member: false })
     expect(statSync(join(dir, 'gap.json')).size).toBe(256)
-    for (const name of ['tap.json', 'gap.json']) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600)
-    expect(readdirSync(dir).sort()).toEqual(['gap.json', 'tap.json'])
+    expect(readdirSync(dir).sort()).toEqual(['.gap.json', '.lock', 'gap.json', 'tap.alive', 'tap.json'])
+    for (const name of readdirSync(dir)) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600)
   })
 
   test.each([
@@ -183,6 +195,19 @@ describe('start', () => {
     free()
     await pause()
     expect(existsSync(join(dir, 'tap.json'))).toBe(false)
+  })
+
+  test('a header that gets there too late is taken away again', async () => {
+    let syncs = 0
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    // The fourth is that of the folder, after both gap files and the draft.
+    repair.push(await breakFiles('sync', async (sync, args) => { if (++syncs >= 4) await hangs; return sync(...args) }))
+    expect(await startUpdateTap(settings(), log, { startLimitMs: 60 })).toBeUndefined()
+    expect(existsSync(join(dir, 'tap.json'))).toBe(true)
+    free()
+    await until(() => !existsSync(join(dir, 'tap.json')))
+    await started() // the folder is free again
   })
 
   test('drafts of a crash go away, files that wait stay', async () => {
@@ -266,12 +291,16 @@ describe('what is left', () => {
     expect(existsSync(join(dir, 'owner'))).toBe(false) // the colleague is not waited for
   })
 
-  test('several allowed users and no owner_chat_ids: nobody is taken for the owner', async () => {
-    const tap = await started(100, {}, { allowed_user_ids: [OWNER, COLLEAGUE] })
-    await put(tap, dm(1, COLLEAGUE), dm(2, OWNER))
-    expect(left()).toEqual(['1.json', '2.json'])
-    for (const name of left()) expect(readFileSync(join(dir, name), 'utf8')).not.toContain('личное')
-    expect(existsSync(join(dir, 'owner'))).toBe(false)
+  test('several allowed users and no owner_chat_ids: the tap is off with one line, the folder is not to be trusted', async () => {
+    await started()
+    stopAll()
+    const many = { ...settings(), allowed_user_ids: [OWNER, COLLEAGUE] }
+    expect(await startUpdateTap(many, log)).toBeUndefined()
+    expect(lines.length).toBe(1)
+    expect(JSON.stringify(lines)).not.toContain(String(OWNER))
+    expect(existsSync(join(dir, 'tap.json'))).toBe(false)
+    await started(100, {}, { ...many, owner_chat_ids: [OWNER] })
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true }) // nobody knows what came meanwhile
   })
 
   test('nothing of the owner in private, and nothing of other kinds', async () => {
@@ -290,15 +319,31 @@ describe('what is left', () => {
     expect(gap()).toEqual({ n: 2, update_id: 20, member: false })
   })
 
-  test('a repeated update never replaces its file', async () => {
+  test('a repeated update is there already, also after a restart', async () => {
     const tap = await started()
-    await put(tap, group(21, 'первый'))
-    await put(tap, group(21, 'второй'))
+    await put(tap, group(21), dm(22, STRANGER))
+    const inode = statSync(join(dir, '21.json')).ino
+    await put(tap, group(21), dm(22, STRANGER))
     const again = await started()
-    await put(again, group(21, 'третий'))
-    expect(read('21.json')).toEqual(group(21, 'первый'))
-    expect(left()).toEqual(['21.json'])
+    await put(again, group(21), dm(22, STRANGER))
+    expect(statSync(join(dir, '21.json')).ino).toBe(inode)
+    expect(left()).toEqual(['21.json', '22.json'])
     expect(gap()).toEqual({ n: 0, update_id: 0, member: false })
+  })
+
+  test.each([
+    ['empty', '', 0o600],
+    ['of another text and the same length', JSON.stringify(group(1, 'слива')), 0o600],
+    ['of another length', JSON.stringify(group(1, 'другие слова')), 0o600],
+    ['open to others', JSON.stringify(group(1)), 0o644],
+  ])('a file of that name that is %s is a loss and stays as it is', async (_name, text, mode) => {
+    writeFileSync(join(dir, '1.json'), text)
+    chmodSync(join(dir, '1.json'), mode)
+    const tap = await started()
+    await put(tap, group(1), group(2))
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+    expect(readFileSync(join(dir, '1.json'), 'utf8')).toBe(text)
+    expect(read('2.json')).toEqual(group(2))
   })
 
   test('what has the name of an update but is no file of ours is a loss and stays as it is', async () => {
@@ -328,7 +373,7 @@ describe('what is left', () => {
     await put(tap, group(1), group(2), group(3))
     expect(readFileSync(join(dir, '1.json'), 'utf8')).toBe('раньше')
     expect(lstatSync(join(dir, '2.json')).isSymbolicLink()).toBe(true)
-    expect(gap()).toEqual({ n: 1, update_id: 2, member: false })
+    expect(gap()).toEqual({ n: 2, update_id: 2, member: false })
     expect(statSync(join(dir, '3.json')).nlink).toBe(1)
     expect(drafts()).toEqual([])
   })
@@ -540,17 +585,182 @@ describe('the gap on a disk that fails', () => {
   })
 })
 
-describe('a slow disk', () => {
-  test.each([[2000, 1000], [400, 200]])(
-    'with an album timer of %i ms the poller waits %i ms at most, gap.json included', async (flush_ms, limit) => {
-      const tap = await started(100, { writeDraft: () => new Promise(() => {}) }, { album: { flush_ms } })
-      repair.push(await breakFiles('write', () => new Promise(() => {})))
-      for (const id of [1, 2, 3]) {
-        const begun = performance.now()
-        await put(tap, group(id))
-        expect(performance.now() - begun).toBeLessThan(limit + 50)
-      }
+describe('one of the two gap files is always whole', () => {
+  const tooBig = (id: number): Record<string, unknown> => group(id, 'x'.repeat(300 * 1024))
+  const some = { n: 30, update_id: 9, member: false }
+  const lay = (name: string, text: string): void => writeFileSync(join(dir, name), text, { mode: 0o600 })
+  const whole = (one: object): string => JSON.stringify(one).padEnd(256)
+  const copied = (one: typeof some, sum = createHash('sha256').update(JSON.stringify(Object.values(one))).digest('hex').slice(0, 16)): string =>
+    whole({ ...one, sum })
+
+  test.each([1, 2])('a crash in write %i of a loss forgets nothing of what was counted', async (nth) => {
+    lay('gap.json', whole(some))
+    lay('gap.seen', '6')
+    const tap = await started(100, { limitMs: 100 })
+    let writes = 0
+    const back = await breakFiles('write', (write, args) => {
+      if (++writes < nth) return write(...args)
+      return writes === nth ? writeOnly(9, write, args).then(() => new Promise(() => {})) : new Promise(() => {})
     })
+    repair.push(back)
+    await put(tap, tooBig(10))
+    back()
+    await started()
+    // One more than in the copy: tap.json was away, so something may be missing.
+    expect(gap()).toMatchObject({ n: nth === 1 ? 31 : 32, member: true })
+    expect(read('.gap.json')).toMatchObject(gap() as object)
+  })
+
+  test.each([
+    ['gap.json is broken, the copy has it all', '{"n": 3', copied({ ...some, n: 31 }), { ...some, n: 31 }],
+    ['a write was cut before gap.json had it', whole(some), '{"n": 3', { ...some, n: 31, member: true }],
+    ['a copy partly of the write before is no copy', whole(some), copied({ ...some, n: 39 }, 'x'), { ...some, n: 31, member: true }],
+    ['the copy is newer', whole(some), copied({ ...some, n: 31 }), { ...some, n: 31 }],
+    ['gap.json says more', whole(some), copied({ ...some, n: 5 }), some],
+    ['both are broken', '{', '{', { n: 7, update_id: 0, member: true }],
+  ])('%s', async (_name, main, copy, wanted) => {
+    lay('gap.json', main)
+    lay('.gap.json', copy)
+    lay('gap.seen', '6')
+    await started()
+    expect(gap()).toEqual(wanted)
+  })
+})
+
+describe('a loss that cannot be written', () => {
+  const tooBig = (id: number): Record<string, unknown> => group(id, 'x'.repeat(300 * 1024))
+  const header = (): boolean => existsSync(join(dir, 'tap.json'))
+  const age = (): number => Date.now() - statSync(join(dir, 'tap.alive')).mtimeMs
+
+  test('takes tap.json away at once; it comes back without any update when the loss is written', async () => {
+    const tap = await started(100, { beatMs: 30 })
+    const before = read('tap.json')
+    const back = await breakFiles('write', async () => { throw new Error('EIO') })
+    repair.push(back)
+    await put(tap, tooBig(1))
+    expect(header()).toBe(false)
+    await pause(100)
+    expect(header()).toBe(false)
+    back()
+    await until(header)
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+    expect(read('tap.json')).toEqual(before)
+  })
+
+  test('a write that hangs takes it away too, within the limit of the batch', async () => {
+    const tap = await started(100, { limitMs: 100 })
+    repair.push(await breakFiles('write', () => new Promise(() => {})))
+    await put(tap, tooBig(1))
+    expect(header()).toBe(false)
+  })
+
+  test('is not forgotten by a restart', async () => {
+    const tap = await started()
+    const back = await breakFiles('write', async () => { throw new Error('EIO') })
+    repair.push(back)
+    await put(tap, tooBig(1))
+    back()
+    await started()
+    expect(header()).toBe(true)
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true })
+    await started()
+    expect(gap()).toEqual({ n: 1, update_id: 0, member: true })
+  })
+
+  test('where tap.json cannot be taken away either, tap.alive grows old; it is renewed again afterwards', async () => {
+    const tap = await started(100, { beatMs: 20 })
+    utimesSync(join(dir, 'tap.alive'), 1000, 1000)
+    await until(() => age() < 1000)
+    linkSync(join(dir, 'gap.json'), join(root, 'second')) // refused as gap.json
+    chmodSync(dir, 0o500)
+    await put(tap, tooBig(1))
+    await pause()
+    utimesSync(join(dir, 'tap.alive'), 1000, 1000)
+    await pause(100)
+    expect(header()).toBe(true)
+    expect(age()).toBeGreaterThan(1000_000)
+    chmodSync(dir, 0o700)
+    await until(() => !header())
+    rmSync(join(root, 'second'))
+    await until(() => header() && age() < 1000)
+    expect(gap()).toEqual({ n: 1, update_id: 1, member: false })
+  })
+})
+
+describe('two bots on one folder', () => {
+  test('of two that start at the same time one gets it, and the header is of the one that writes', async () => {
+    for (let round = 0; round < 10; round++) {
+      const taps = await Promise.all([101, 202].map((bot_id) =>
+        startUpdateTap({ ...settings(), bot_id }, log, { lockWaitMs: 0 })))
+      const winner = taps[0] !== undefined ? 101 : 202
+      expect(taps.filter((tap) => tap !== undefined).length).toBe(1)
+      expect(read('tap.json')).toMatchObject({ bot_id: winner })
+      for (const tap of taps) tap?.close()
+      for (const name of readdirSync(dir)) rmSync(join(dir, name))
+    }
+  })
+
+  test('the folder is taken while another process has it, and free when that is killed', async () => {
+    const program = `
+      import { startUpdateTap } from ${JSON.stringify(join(import.meta.dir, '../../src/telegram/update-tap.ts'))}
+      const quiet = () => {}
+      const tap = await startUpdateTap(${JSON.stringify(settings())}, { debug: quiet, info: quiet, warn: quiet, error: quiet })
+      console.log(tap === undefined ? 'off' : 'on')
+      setInterval(() => tap, 1000)`
+    const other = spawn(process.execPath, ['-e', program], { stdio: ['ignore', 'pipe', 'inherit'] })
+    repair.push(() => void other.kill('SIGKILL'))
+    expect(String(await new Promise((said) => { other.stdout.once('data', said) })).trim()).toBe('on')
+    const before = readFileSync(join(dir, 'tap.json'), 'utf8')
+    expect(await startUpdateTap(settings(), log, { lockWaitMs: 100 })).toBeUndefined()
+    expect(readFileSync(join(dir, 'tap.json'), 'utf8')).toBe(before)
+    expect(lines.length).toBe(1)
+    setTimeout(() => other.kill('SIGKILL'), 100)
+    await started() // waits for a process that is about to end
+  })
+
+  test('a number that is not that of the token writes no header', async () => {
+    expect(await startUpdateTap(settings(), log, { realBotId: 43 })).toBeUndefined()
+    expect(readdirSync(dir)).toEqual([])
+    expect(lines.length).toBe(1)
+  })
+})
+
+describe('a slow disk', () => {
+  test('the poller waits a second at most, gap.json included', async () => {
+    const tap = await started(100, { writeDraft: () => new Promise(() => {}) })
+    repair.push(await breakFiles('write', () => new Promise(() => {})))
+    for (const id of [1, 2, 3]) {
+      const begun = performance.now()
+      await put(tap, group(id))
+      expect(performance.now() - begun).toBeLessThan(1050)
+    }
+  })
+
+  test('a loss is not confirmed while gap.json of the batch before is still on its way', async () => {
+    const tap = await started(100, { limitMs: 400 })
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    repair.push(await breakFiles('write', async (write, args) => { await hangs; return write(...args) }))
+    await put(tap, group(1, 'x'.repeat(300 * 1024))) // its loss does not get to the disk in time
+    setTimeout(free, 150)
+    await put(tap, group(2))
+    expect(gap()).toMatchObject({ n: 2, update_id: 2 })
+    expect(existsSync(join(dir, 'tap.json'))).toBe(true)
+  })
+
+  test('no text is made before the handlers of the batch have had their turn', async () => {
+    const tap = await started()
+    const said: string[] = []
+    const slow = group(1)
+    const message = slow.message as Record<string, unknown>
+    slow.message = { ...message, toJSON: () => { said.push('text'); return message } }
+    tap.take([slow, dm(2, OWNER)])
+    said.push('handled')
+    tap.ownerHanded(2)
+    await tap.done()
+    expect(said[0]).toBe('handled')
+    expect(read('1.json')).toEqual(group(1))
+  })
 
   test('a write has its limit, then it is a gap; what hangs is not waited for again', async () => {
     let free = (): void => {}
@@ -644,6 +854,25 @@ describe('the owner waits', () => {
     await until(() => !existsSync(mark()))
     await pause()
     expect(existsSync(mark())).toBe(false)
+  })
+
+  test('no mark appears once the session has the message, however slow the disk is', async () => {
+    const tap = await started()
+    tap.roundOver()
+    let free = (): void => {}
+    const hangs = new Promise<void>((resolve) => { free = resolve })
+    repair.push(await breakFiles('utimes', async (utimes, args) => { await hangs; return utimes(...args) }))
+    const seen: string[] = []
+    const watcher = watch(dir, (_event, name) => { if (name === 'owner') seen.push(name) })
+    repair.push(() => watcher.close())
+    tap.take([dm(1, OWNER)])
+    await pause()
+    expect(existsSync(mark())).toBe(false) // not before it has its time
+    tap.ownerHanded(1)
+    free()
+    await pause(100)
+    expect(seen).toEqual([])
+    expect(readdirSync(dir)).not.toContain('.owner')
   })
 
   test('a mark that was made only in part does not stay', async () => {
