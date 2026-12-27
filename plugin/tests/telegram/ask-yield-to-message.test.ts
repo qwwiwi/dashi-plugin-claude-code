@@ -24,6 +24,7 @@ import { loadAutonomyState, activeLeases, openQuestions } from '../../src/autono
 import { ensureStateDirs } from '../../src/state/store.js'
 import { AlbumBuffer } from '../../src/telegram/album-buffer.js'
 import { createAskUserQuestionUi } from '../../src/telegram/ask-user-question.js'
+import { createNewqNonceGuard, handleNewqCallback } from '../../src/telegram/newq-confirm-ui.js'
 import {
   handleInboundDocument,
   handleInboundPhoto,
@@ -268,6 +269,30 @@ describe('a message closes the open question and goes to the agent once', () => 
     expect(h.forwarded).toHaveLength(1)
   })
 
+  for (const openAtFirst of [true, false]) {
+    test(`album: a later part leaves a question opened after the first part (one open before: ${openAtFirst})`, async () => {
+      const h = mk({ yieldTo: true, album: true })
+      const photo = (id: number, group: string): Context => ctx({
+        message_id: id, media_group_id: group,
+        photo: [{ file_id: `p${id}`, file_unique_id: `u${id}`, width: 1, height: 1 }],
+      })
+      const before = openAtFirst ? await h.ask() : undefined
+      await handleInboundPhoto(photo(50, 'g1'), h.deps)
+      if (before) expect(before.box.result?.status).toBe('answered_by_message')
+      const next = await h.ask()
+      await handleInboundPhoto(photo(51, 'g1'), h.deps)
+      await handleInboundDocument(
+        ctx({ message_id: 52, media_group_id: 'g1', document: { file_id: 'd', file_name: 'a.txt' } }), h.deps,
+      )
+      expect(h.relay.isPending(next.id)).toBe(true)
+      // Another album is another message.
+      await handleInboundPhoto(photo(53, 'g2'), h.deps)
+      expect((await next.result).status).toBe('answered_by_message')
+      await tick(80)
+      expect(h.forwarded).toHaveLength(2)
+    })
+  }
+
   test('every open question of the chat closes', async () => {
     const h = mk()
     const a = await h.ask()
@@ -374,6 +399,84 @@ describe('what does not close a question', () => {
     await tick()
     expect(h.edits.at(-1)).toMatchObject({ buttons: 0 })
     expect(h.edits.at(-1)!.text).toContain('Вопрос снят')
+  })
+})
+
+describe('/stop and the questions it may withdraw', () => {
+  const paneOf = (h: ReturnType<typeof mk>, exitCode: number): HandlerDeps => ({
+    ...h.deps,
+    tmuxKeys: {
+      target: { paneTarget: '%test', onInterrupt: () => h.ui.cancelOpenQuestions('interrupted') },
+      exec: async () => ({ exitCode, stderr: exitCode === 0 ? '' : 'no pane' }),
+    } as NonNullable<HandlerDeps['tmuxKeys']>,
+  })
+
+  test('without a pane: only those of its own chat', async () => {
+    const h = mk()
+    const own = await h.ask()
+    const other = await h.ask(ONE, String(SECOND))
+    await handleInboundText(text('/stop'), h.deps)
+    expect((await own.result).status).toBe('cancelled')
+    expect(h.relay.isPending(other.id)).toBe(true)
+  })
+
+  test('the Escape did not reach the pane: the question stays open', async () => {
+    const h = mk()
+    const q = await h.ask()
+    await handleInboundText(text('/stop'), paneOf(h, 1))
+    expect(h.sent.at(-1)!.text).toContain('tmux ошибка')
+    expect(h.relay.isPending(q.id)).toBe(true)
+  })
+
+  test('the Escape reached the pane: the questions of its session are over', async () => {
+    const h = mk()
+    const q = await h.ask()
+    await handleInboundText(text('/stop'), paneOf(h, 0))
+    expect((await q.result).status).toBe('cancelled')
+  })
+})
+
+describe('a confirmed /new', () => {
+  // The session was idle, so no Escape was sent.
+  const confirm = (h: ReturnType<typeof mk>, ok: boolean): Promise<boolean> => handleNewqCallback(
+    {
+      callbackQuery: { data: `newq:confirm:${Date.now()}:x` },
+      from: { id: OWNER },
+      chatId: CHAT,
+      answerCallbackQuery: async () => {},
+      editMessageText: async () => {},
+    },
+    {
+      allowedUserIds: [OWNER],
+      tmuxKeysTarget: { paneTarget: '%test' },
+      log,
+      sendControl: async () => (ok ? { ok: true } : { ok: false, reason: 'dialog' }),
+      nonceGuard: createNewqNonceGuard(),
+      // As server.ts wires it.
+      onCleared: (chatId) => h.ui.cancelOpenQuestions('/new', chatId),
+    },
+  )
+
+  test('that cleared the session withdraws the questions of its chat', async () => {
+    const h = mk()
+    const own = await h.ask()
+    const other = await h.ask(ONE, String(SECOND))
+    await confirm(h, true)
+    await tick()
+    expect(own.box.result?.status).toBe('cancelled')
+    expect(h.relay.isPending(other.id)).toBe(true)
+  })
+
+  test('that did not clear it leaves them open', async () => {
+    const h = mk()
+    const q = await h.ask()
+    await confirm(h, false)
+    expect(h.relay.isPending(q.id)).toBe(true)
+  })
+
+  test('server.ts wires it', () => {
+    const source = readFileSync(join(import.meta.dir, '../../src/server.ts'), 'utf8')
+    expect(source).toMatch(/onCleared: \(?chatId\)? => askUserQuestionUi\.cancelOpenQuestions\('\/new', chatId\)/)
   })
 })
 
@@ -508,6 +611,48 @@ describe('«Другое»', () => {
       await h.tap(`ask:other:${q.id}:0`)
       await handleInboundText(text('своё', replyTo(promptOf(h))), h.deps)
       expect((await q.result).updatedInput?.answers).toEqual({ Q1: 'своё' })
+      expect(h.forwarded).toEqual([])
+    })
+  }
+
+  test('/stop in the reply field stops and is not the answer', async () => {
+    const h = mk()
+    const q = await h.ask()
+    await h.tap(`ask:other:${q.id}:0`)
+    await handleInboundText(text('/stop', replyTo(promptOf(h))), h.deps)
+    expect((await q.result).status).toBe('cancelled')
+    expect(h.forwarded).toEqual(['/stop'])
+  })
+
+  test('/new in the reply field shows its card; the prompt still takes an answer', async () => {
+    const h = mk()
+    const q = await h.ask()
+    await h.tap(`ask:other:${q.id}:0`)
+    const prompt = promptOf(h)
+    await handleInboundText(text('/new', replyTo(prompt)), h.deps)
+    expect(h.sent.at(-1)!.text).toContain('Новый диалог')
+    expect(h.relay.isPending(q.id)).toBe(true)
+    // A path is no command.
+    await handleInboundText(text('/var/www', replyTo(prompt)), h.deps)
+    expect((await q.result).updatedInput?.answers).toEqual({ Q1: '/var/www' })
+  })
+
+  test('`yes <id>` in the reply field is not the answer while a permission card is open', async () => {
+    const h = mk({ yieldTo: true, gateCardOpen: true })
+    const q = await h.ask()
+    await h.tap(`ask:other:${q.id}:0`)
+    await handleInboundText(text('yes abcdf', replyTo(promptOf(h))), h.deps)
+    expect(h.relay.isPending(q.id)).toBe(true)
+    expect(h.forwarded).toHaveLength(1)
+  })
+
+  for (const value of ['/stop', 'yes abcdf']) {
+    test(`the key is off: «${value}» in the reply field is the answer, as before`, async () => {
+      const h = mk({ yieldTo: false, gateCardOpen: true })
+      const q = await h.ask()
+      await h.tap(`ask:other:${q.id}:0`)
+      await handleInboundText(text(value, replyTo(promptOf(h))), h.deps)
+      expect((await q.result).updatedInput?.answers).toEqual({ Q1: value })
       expect(h.forwarded).toEqual([])
     })
   }

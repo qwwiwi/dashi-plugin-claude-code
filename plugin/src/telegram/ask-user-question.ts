@@ -199,6 +199,8 @@ const TIMEOUT_OUTCOME_LINE = '⏰ Время истекло — спрошу з�
 // Outcome lines of a card closed without a press (yield_to_message).
 const MESSAGE_OUTCOME_LINE = 'Ответили сообщением'
 const CANCELLED_OUTCOME_LINE = 'Вопрос снят'
+// Parts of one album arrive within seconds, so a short memory is enough.
+const MAX_SEEN_ALBUMS = 50
 // One-shot completion message sent after the LAST question is answered.
 const COMPLETION_TEXT = 'Ответы принял, продолжаю ✅'
 
@@ -340,12 +342,17 @@ export interface AskUserQuestionUi {
    * person sent a message. Synchronous: when it returns, the hook's wait is
    * over; the card is edited in the background. Returns whether anything was
    * closed. The caller still forwards the message.
+   *
+   * The parts of an album (`mediaGroupId`) are one message: only the first one
+   * closes anything.
    */
-  closeByMessage(input: { chatId: string; fromUserId: number }): boolean
+  closeByMessage(input: { chatId: string; fromUserId: number; mediaGroupId?: string }): boolean
 
-  /** `yield_to_message`: the turn was interrupted, so nobody waits for the open
-   *  questions any more. Does nothing while the key is off. */
-  cancelOpenQuestions(reason: string): void
+  /** `yield_to_message`: nobody waits for the open questions any more. With
+   *  `chatId` only those of that chat; without it all of them, for an interrupt
+   *  of the pane: its session is over with its questions wherever their cards
+   *  are. Does nothing while the key is off. */
+  cancelOpenQuestions(reason: string, chatId?: string): void
 
   /**
    * React to a terminal settle the UI did NOT drive itself — chiefly the
@@ -666,6 +673,8 @@ export function createAskUserQuestionUi(
   // Pruned on every read.
   const awaitingOther = new Map<string, AwaitingOtherEntry>()
   const otherTtlMs = config.ask_user_question.timeout_ms
+  // Albums whose first part has been seen by closeByMessage, oldest first.
+  const seenAlbums = new Set<string>()
 
   // The prompt messages themselves: deletion, what shutdown waits for, and the
   // record a restart cleans up from.
@@ -1814,8 +1823,14 @@ export function createAskUserQuestionUi(
     return outcome.applied
   }
 
-  function closeByMessage(input: { chatId: string; fromUserId: number }): boolean {
+  function closeByMessage(input: { chatId: string; fromUserId: number; mediaGroupId?: string }): boolean {
     if (!isAuthorized(input.fromUserId)) return false
+    if (input.mediaGroupId !== undefined) {
+      const album = `${input.chatId}:${input.mediaGroupId}`
+      if (seenAlbums.has(album)) return false
+      seenAlbums.add(album)
+      if (seenAlbums.size > MAX_SEEN_ALBUMS) seenAlbums.delete(seenAlbums.values().next().value!)
+    }
     const closed = relay.listPendingIds().filter(
       (id) => relay.getPending(id)?.chatId === input.chatId && relay.closeByMessage(id),
     )
@@ -1825,9 +1840,11 @@ export function createAskUserQuestionUi(
     return closed.length > 0
   }
 
-  function cancelOpenQuestions(reason: string): void {
+  function cancelOpenQuestions(reason: string, chatId?: string): void {
     if (config.ask_user_question.yield_to_message !== true) return
-    for (const id of relay.listPendingIds()) relay.cancel(id, reason)
+    for (const id of relay.listPendingIds()) {
+      if (chatId === undefined || relay.getPending(id)?.chatId === chatId) relay.cancel(id, reason)
+    }
   }
 
   function awaitingOtherCount(): number {

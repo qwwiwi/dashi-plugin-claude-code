@@ -481,7 +481,12 @@ function yieldOpenQuestion(ctx: Context, deps: HandlerDeps): boolean {
   if (ctx.from?.id === undefined || ctx.chat?.id === undefined) return false
   if (!isForwardedToAgent(ctx, deps) || isPermissionVerdictText(ctx, deps)) return false
   try {
-    return deps.askUserQuestionUi.closeByMessage({ chatId: String(ctx.chat.id), fromUserId: ctx.from.id })
+    const mediaGroupId = ctx.message?.media_group_id
+    return deps.askUserQuestionUi.closeByMessage({
+      chatId: String(ctx.chat.id),
+      fromUserId: ctx.from.id,
+      ...(mediaGroupId !== undefined ? { mediaGroupId } : {}),
+    })
   } catch (err) {
     // The message matters more than the card.
     deps.log.error('closing a question by a message failed (message goes on)', {
@@ -1407,6 +1412,14 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
     }
   }
 
+  const parsed = forwarded
+    ? undefined
+    : parseOobCommand(text, deps.bot.username, { live: hasLiveCommand(deps.config) })
+  // `yield_to_message`: a command or a permission verdict typed into the reply
+  // field of the prompt keeps its own meaning.
+  const notAnAnswer = deps.config.ask_user_question?.yield_to_message === true
+    && (Boolean(parsed) || isPermissionVerdictText(ctx, deps))
+
   // PRX-1 TASK-2 (2026-05-27): AskUserQuestion «Other» text-reply
   // consumption. Runs AFTER the permission-reply gate so a live `yes <id>`
   // / `no <id>` verdict is never swallowed (FIX-T1 F3). The UI itself
@@ -1417,6 +1430,7 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   //     the awaiting slot, freeform text falls through to channel forward)
   if (
     !forwarded
+    && !notAnAnswer
     && deps.askUserQuestionUi
     && ctx.from?.id !== undefined
     && ctx.chat?.id !== undefined
@@ -1435,9 +1449,6 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
   // through to the normal channel notification. Mirrors gateway.py:3037-3133
   // (_is_oob_command + _handle_oob_command running on the producer thread
   // before the consumer ever sees the update).
-  const parsed = forwarded
-    ? undefined
-    : parseOobCommand(text, deps.bot.username, { live: hasLiveCommand(deps.config) })
   if (parsed) {
     const chatType = ctx.chat?.type
     const chatId = ctx.chat?.id !== undefined ? String(ctx.chat.id) : undefined
@@ -1500,9 +1511,12 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       // Both interrupt the running turn, and an interrupted turn sends no Stop hook.
       if (parsed.name === 'stop' || parsed.name === 'compact') deps.livePhrase?.finish(chatId, parsed.name)
       const result = await handleOobCommand(parsed, oobCtx)
-      // An Escape into the pane has done this already (TmuxKeysTarget.onInterrupt);
-      // without a pane the session reads /stop only once its question is closed.
-      if (parsed.name === 'stop') deps.askUserQuestionUi?.cancelOpenQuestions('/stop')
+      // With a pane this is up to the Escape (TmuxKeysTarget.onInterrupt): one
+      // that did not arrive stopped nothing. Without a pane the session reads
+      // /stop only once its question is closed.
+      if (parsed.name === 'stop' && deps.tmuxKeys === undefined) {
+        deps.askUserQuestionUi?.cancelOpenQuestions('/stop', chatId)
+      }
       await executeOobResult(result, oobCtx, deps.server)
       return
     }

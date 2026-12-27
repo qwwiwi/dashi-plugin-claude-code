@@ -1079,6 +1079,7 @@ bot.on('callback_query:data', async ctx => {
           ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
           // FIX-8: refuse a confirm from any chat that is not the owner DM.
           ownerChatIds: hudOwnerChatIds,
+          onCleared: chatId => askUserQuestionUi.cancelOpenQuestions('/new', chatId),
         },
       )
     } catch (err) {
@@ -1366,6 +1367,7 @@ function resolveTmuxKeysTarget():
 const resolvedKeysTarget = resolveTmuxKeysTarget()
 const tmuxKeysTarget: TmuxKeysTarget | undefined = resolvedKeysTarget && {
   ...resolvedKeysTarget,
+  // No chat here: the pane's own session was interrupted, so its questions are over.
   onInterrupt: () => askUserQuestionUi.cancelOpenQuestions('interrupted'),
 }
 if (tmuxKeysTarget === undefined) {

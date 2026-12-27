@@ -24,8 +24,9 @@ retroactively marks the state of `main` on 2026-06-14.
   from a person who may answer. The question closes on arrival, before a voice note is
   transcribed; the message is forwarded as always, exactly once. The hook tells the agent what
   had already been chosen. After «Другое» a text without a reply is the answer too.
-- With the same key a card does not outlive its turn: `/stop` and any Escape the plugin sends
-  into the pane (`/compact`, a confirmed `/new`, `/keys`) withdraw it.
+- With the same key a card does not outlive its turn: a confirmed `/new` and any Escape the
+  plugin sends into the pane (`/stop`, `/compact`, `/keys`) withdraw it. Without a pane `/stop`
+  withdraws the questions of its own chat.
 
 Without the key nothing changes. Permission cards and mandates are not affected. The guide now
 says which `settings.json` the hook belongs in.
