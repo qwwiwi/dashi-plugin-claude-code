@@ -17,6 +17,9 @@
 // touching real wall-clock or setTimeout. Use the `setTimer` / `clearTimer`
 // factories from the test harness for deterministic flushes.
 
+// The longest an album may be held in all, see hold().
+const MAX_HELD_MS = 10_000
+
 export interface Album<TMessage> {
   mediaGroupId: string
   /** In insertion order — Telegram delivers album items strictly in the
@@ -48,6 +51,9 @@ interface Entry<TMessage> {
   firstAt: number
   lastAt: number
   timer: NodeJS.Timeout | null
+  /** When the timer fires. */
+  dueAt: number
+  heldMs: number
   /** Captured at first push so flush can call back into the right handler.
    *  push() in the gateway is per-mgid; the first onFlush wins — subsequent
    *  pushes against the same mgid keep the original callback (the handler
@@ -93,6 +99,7 @@ export class AlbumBuffer<TMessage> {
         this.clearTimer(existing.timer)
       }
       existing.timer = this.armTimer(mediaGroupId)
+      existing.dueAt = ts + this.flushMs
       return
     }
     const entry: Entry<TMessage> = {
@@ -100,10 +107,39 @@ export class AlbumBuffer<TMessage> {
       firstAt: ts,
       lastAt: ts,
       timer: null,
+      dueAt: ts + this.flushMs,
+      heldMs: 0,
       onFlush,
     }
     this.entries.set(mediaGroupId, entry)
     entry.timer = this.armTimer(mediaGroupId)
+  }
+
+  /**
+   * Stops the timers until the result is called: while the poller waits for
+   * something else than Telegram, silence says nothing about the next part. An
+   * album that was held for MAX_HELD_MS in all is not held any more.
+   */
+  hold(): () => void {
+    const from = this.now()
+    const held = new Map<Entry<TMessage>, number>()
+    for (const entry of this.entries.values()) {
+      if (entry.timer === null || entry.heldMs >= MAX_HELD_MS) continue
+      this.clearTimer(entry.timer)
+      entry.timer = null
+      // Within the limits also when the clock was set meanwhile.
+      held.set(entry, Math.min(Math.max(entry.dueAt - from, 0), this.flushMs))
+    }
+    return () => {
+      const now = this.now()
+      for (const [mediaGroupId, entry] of this.entries) {
+        const rest = held.get(entry)
+        if (rest === undefined || entry.timer !== null) continue // new, or has got a part
+        entry.heldMs += Math.max(now - from, 0)
+        entry.dueAt = now + rest
+        entry.timer = this.armTimer(mediaGroupId, rest)
+      }
+    }
   }
 
   /**
@@ -149,7 +185,7 @@ export class AlbumBuffer<TMessage> {
   // is invoked with the assembled Album. If push() re-armed the timer in
   // the meantime, the old handle has already been cancelled — this callback
   // belongs to the latest arm.
-  private armTimer(mediaGroupId: string): NodeJS.Timeout {
+  private armTimer(mediaGroupId: string, ms: number = this.flushMs): NodeJS.Timeout {
     return this.setTimer(() => {
       const entry = this.entries.get(mediaGroupId)
       if (!entry) return
@@ -167,6 +203,6 @@ export class AlbumBuffer<TMessage> {
         // Swallow — buffer state is already cleared. Caller errors must
         // not leave the buffer in an inconsistent state for future mgids.
       }
-    }, this.flushMs)
+    }, ms)
   }
 }
