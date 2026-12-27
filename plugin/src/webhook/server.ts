@@ -156,7 +156,7 @@ export interface LivePhraseSink {
   handleEvent(chatId: string, event: ReturnType<typeof toActivityEvent>): void
   handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void
   answer(chatId: string, ended?: { turnId?: string | undefined }): () => void
-  finish(chatId: string, reason: string): void
+  finish(chatId: string, reason: string, turnId?: string): void
 }
 
 // Marker a live-message feeder puts on its payload (see post-hook.ts).
@@ -515,7 +515,7 @@ async function handleRequest(
       } else if (!subagent) {
         // After /compact nobody works on a question. An automatic compaction
         // happens in the middle of a turn, and the turn goes on after it.
-        if (hook.trigger !== 'auto') deps.livePhrase?.finish(hook.chatId, 'compact')
+        if (hook.trigger !== 'auto') deps.livePhrase?.finish(hook.chatId, 'compact', turnId)
         deps.liveHooks?.handleCompact(hook.chatId, turnId)
       }
     } catch (err) {

@@ -16,7 +16,8 @@
 //   * an answer takes off the questions that were open when it was STARTED
 //     (`answer()`), at its first confirmed delivery. A question that came later
 //     keeps the line, and so does a repeat of an answer delivered before;
-//   * the end of a turn takes off the questions of that turn;
+//   * the end of a turn takes off the questions of that turn, also when the
+//     prompt hook of the turn never came: its first other hook then names it;
 //   * a question that did not reach the agent takes off itself;
 //   * /stop, /compact and `ttl_ms` without an event take off all of them.
 // So work after the answer and a turn nobody asked for show nothing, and an
@@ -122,8 +123,9 @@ interface Turn {
 /** A message of the owner that has no answer yet. */
 interface Question {
   messageId: number | undefined
-  /** The turn that took it; before that, the turn that was running when it came. */
+  /** The turn that took it; null while it waits. */
   turn: Turn | null
+  /** A prompt hook said so. Otherwise it is a guess, and the next prompt takes it. */
   taken: boolean
 }
 
@@ -211,7 +213,7 @@ export class LivePhrase {
   onQuestion(chatId: string, messageId?: number): void {
     this.guard('question', () => {
       if (!this.owns(chatId) || this.stopped) return
-      this.open.push({ messageId, turn: this.turn, taken: false })
+      this.open.push({ messageId, turn: null, taken: false })
       // A line that gave up (deleted by the owner, a lost send) was for the
       // questions before this one.
       if (this.line?.dead === true) this.closeLine()
@@ -242,10 +244,14 @@ export class LivePhrase {
     return () => this.guard('delivery', () => this.takeOff((q) => covered.has(q)))
   }
 
-  /** The work was stopped or the context is being compacted: nothing is awaited any more. */
-  finish(chatId: string, reason: string): void {
+  /**
+   * The work was stopped or the context is being compacted: nothing is awaited
+   * any more. A hook names its turn; when that is not the current one the hook
+   * is late and says nothing about the line.
+   */
+  finish(chatId: string, reason: string, turnId?: string): void {
     this.guard(`finish (${reason})`, () => {
-      if (!this.owns(chatId)) return
+      if (!this.owns(chatId) || !this.isCurrent(turnId)) return
       // An interrupted turn sends no Stop hook; its late events mean nothing.
       this.endTurn()
       this.takeOff(() => true)
@@ -273,10 +279,12 @@ export class LivePhrase {
           return
         case 'tool_start':
           if (!this.isCurrent(turnId) || this.endedTools.has(event.toolUseId)) return
+          this.adoptTurn(turnId)
           this.startTool(event.toolUseId, phraseStateForTool(event.toolName))
           break
         case 'tool_end':
           if (!this.isCurrent(turnId)) return
+          this.adoptTurn(turnId)
           this.running.delete(event.toolUseId)
           remember(this.endedTools, event.toolUseId)
           this.between = 'thinking'
@@ -291,6 +299,7 @@ export class LivePhrase {
   handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void {
     this.guard('text', () => {
       if (!this.owns(chatId) || this.stopped || chunk.subagent === true || !this.isCurrent(chunk.turnId)) return
+      this.adoptTurn(chunk.turnId)
       this.between = 'writing'
       this.touch()
       this.kick()
@@ -350,14 +359,25 @@ export class LivePhrase {
     this.kick()
   }
 
+  // A hook of a turn whose prompt hook did not come (yet): the turn runs, and it
+  // most likely took what waited.
+  private adoptTurn(id: string | undefined): void {
+    if (id === undefined || this.turn !== null || this.doneTurns.has(id)) return
+    this.turn = { id }
+    for (const q of this.open) {
+      if (!q.taken) q.turn = this.turn
+    }
+  }
+
   private stopTurn(id: string | undefined): void {
+    this.adoptTurn(id)
     if (id !== undefined) remember(this.doneTurns, id)
     const turn = this.turn
     // The late Stop of an earlier turn says nothing about the running one.
     if (turn === null || (id !== undefined && turn.id !== undefined && turn.id !== id)) return
     this.endTurn()
     // A question that came during the turn and got no answer waits for its own.
-    this.takeOff((q) => q.taken && q.turn === turn)
+    this.takeOff((q) => q.turn === turn)
   }
 
   private endTurn(): void {
@@ -375,8 +395,8 @@ export class LivePhrase {
     return this.turn === null || this.turn.id === undefined || this.turn.id === id
   }
 
-  // The questions a Stop hook of this turn may answer: those the turn took and
-  // those that came while it ran.
+  // The questions a Stop hook of this turn may answer: those the turn took. One
+  // that came while it ran waits for a turn of its own.
   private questionsOf(id: string | undefined): Question[] {
     const known = [this.turn, this.lastTurn].filter((t): t is Turn => t !== null)
     if (id === undefined && known.length === 0) return this.open

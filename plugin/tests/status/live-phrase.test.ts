@@ -607,6 +607,12 @@ describe('one owner for a line', () => {
     expect(rig.api.visible()).toEqual(['Думаю'])
     rig.phrase.answer(OWNER, { turnId: 'turn-1' })()
     await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    await rig.clock.advance(5000)
+    expect(rig.api.methods()).toEqual(['sendMessage']) // the same line all along
+    rig.phrase.answer(OWNER, { turnId: 'turn-2' })()
+    await rig.clock.advance(0)
     expect(rig.api.visible()).toEqual([])
 
     rig.phrase.onQuestion(OWNER, 3)
@@ -615,6 +621,66 @@ describe('one owner for a line', () => {
     rig.phrase.answer(OWNER, { turnId: 'turn-1' })()
     await rig.clock.advance(0)
     expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('a turn whose prompt hook never came: its Stop removes the line', async () => {
+    const withSteps = makePhraseRig()
+    withSteps.phrase.onQuestion(OWNER, 1)
+    withSteps.phrase.handleEvent(OWNER, step('Bash', 'turn-1'))
+    await withSteps.clock.advance(3000)
+    expect(withSteps.api.visible()).toEqual(['Выполняю команду'])
+    withSteps.phrase.handleEvent(OWNER, stop('turn-1'))
+    await withSteps.clock.advance(0)
+    expect(withSteps.api.visible()).toEqual([])
+
+    const silent = makePhraseRig()
+    silent.phrase.onQuestion(OWNER, 1)
+    await silent.clock.advance(0)
+    silent.phrase.handleEvent(OWNER, stop('turn-1'))
+    await silent.clock.advance(0)
+    expect(silent.api.visible()).toEqual([])
+  })
+
+  test('a question that came during a turn without its prompt hook keeps the line', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.onQuestion(OWNER, 1)
+    rig.phrase.handleEvent(OWNER, step('Bash', 'turn-1'))
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toHaveLength(1)
+    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    rig.phrase.handleEvent(OWNER, stop('turn-2'))
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('late steps after /stop do not cost the next question its line', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.onQuestion(OWNER, 1)
+    rig.phrase.finish(OWNER, 'stop') // no hook of its turn has been seen
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.handleEvent(OWNER, step('Bash', 'turn-1'))
+    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('a late compaction of an earlier turn leaves the line of a newer question', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.finish(OWNER, 'compact', 'turn-1')
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    rig.phrase.finish(OWNER, 'compact', 'turn-1')
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.finish(OWNER, 'compact', 'turn-2')
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
   })
 
   test('/stop: late steps of the interrupted turn do not name the work of the next question', async () => {

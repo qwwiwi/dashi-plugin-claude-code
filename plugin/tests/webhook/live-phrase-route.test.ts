@@ -185,6 +185,28 @@ describe('the live phrase on the hook route', () => {
     expect(rig.api.visible()).toEqual([])
   })
 
+  test('the fallback of the turn before leaves the line of a waiting question', async () => {
+    await start({ sendMessage: async () => {} })
+    await hook('UserPromptSubmit', { prompt: 'вопрос' })
+    rig.phrase.onQuestion(OWNER, 2)
+    await hook('Stop', { stop_hook_active: false })
+    expect(await post('/hooks/fallback-reply', { chat_id: OWNER, text: 'Готово.', prompt_id: 'turn-1' })).toEqual({ status: 'sent' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    await hook('UserPromptSubmit', { prompt: 'второй', prompt_id: 'turn-2' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('/compact names its turn: a late one leaves the line of the next question', async () => {
+    await start()
+    await hook('UserPromptSubmit', { prompt: 'вопрос' })
+    await hook('Stop', { stop_hook_active: false })
+    rig.phrase.onQuestion(OWNER, 2)
+    await hook('PreCompact', { trigger: 'manual', hook_source: 'live' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    await hook('PreCompact', { trigger: 'manual', hook_source: 'live', prompt_id: 'turn-2' })
+    expect(rig.api.visible()).toEqual([])
+  })
+
   test('a hook is answered while Telegram hangs on the line', async () => {
     await start()
     rig.api.editGate = new Promise<void>(() => {})
