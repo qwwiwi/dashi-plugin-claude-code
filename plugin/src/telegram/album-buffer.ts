@@ -63,9 +63,6 @@ export class AlbumBuffer<TMessage> {
   private readonly setTimer: TimerFactory
   private readonly clearTimer: TimerCancel
   private readonly entries: Map<string, Entry<TMessage>> = new Map()
-  /** Parts found on the disk at the start, as `<key>/<message id>`. When the
-   *  offset was not saved Telegram sends them once more: they are not new. */
-  readonly resumed: Set<string> = new Set()
 
   constructor(options: AlbumBufferOptions) {
     this.flushMs = options.flushMs

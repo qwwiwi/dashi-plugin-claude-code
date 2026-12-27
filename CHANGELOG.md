@@ -56,9 +56,6 @@ config file, see «Fixed».
   for it.
 
 ### Fixed
-- An album that a restart caught before it was handed over (parts on the disk, younger than
-  30 s) gets its timer again. It used to stay on the disk until one more restart. Parts that
-  Telegram repeats after the restart are not doubled.
 - Clearing away an album that was handed over (or refused) no longer takes the files of
   parts that came during the hand-over.
 - Album fragments written within the same millisecond keep their order on disk.

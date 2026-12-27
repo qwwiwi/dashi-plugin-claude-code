@@ -77,7 +77,6 @@ import {
   recoverPendingAlbums,
   settlePortion,
   type PersistedAlbumMeta,
-  type RecoveredAlbum,
 } from './album-persistence.js'
 import type { InboundWatcher } from './watcher.js'
 import {
@@ -932,14 +931,6 @@ async function tryRouteToAlbumBuffer(
     return true
   }
 
-  const messageId = ctx.message?.message_id
-  if (messageId !== undefined && deps.albumBuffer.resumed.has(`${compositeAlbumKey(decision.chatId, mgid)}/${messageId}`)) {
-    deps.log.info('album part repeated by Telegram after a restart, already taken', {
-      kind, media_group_id: mgid, chat_id: decision.chatId,
-    })
-    return true
-  }
-
   // FIX-D B1 (2026-05-27) — album aggregate addressing.
   //
   // Pre-FIX-D: a group fragment that wasn't itself addressed was dropped
@@ -1099,33 +1090,16 @@ async function handOverAlbum(
 
 /**
  * The albums an earlier process left on the disk. Runs before the poller starts.
- * An old one goes out now. A fresh one goes back to the buffer with a whole
- * silence window: Telegram may still have parts of it.
+ * Those older than the grace period go out now, a fresh one waits for the next
+ * start: to send it here safely one has to know which parts were handed over.
  */
 export async function resumeAlbums(deps: HandlerDeps): ReturnType<typeof recoverPendingAlbums> {
-  const buffer = deps.albumBuffer
-  const known = ({ key, fragments }: RecoveredAlbum<AlbumEntry>): void => {
-    for (const { messageId } of fragments) if (messageId !== undefined) buffer?.resumed.add(`${key}/${messageId}`)
-  }
   return await recoverPendingAlbums<AlbumEntry>({
     stateDir: deps.statePaths.root,
     log: deps.log,
     keepWhole: (chatId) => mayKeepWhole(deps.config, chatId),
     errorText: (err) => errorForLog(deps.config, err),
-    ...(buffer !== undefined ? {
-      scheduleFlush: (found: RecoveredAlbum<AlbumEntry>): void => {
-        known(found)
-        const { key, meta, fragments, files } = found
-        fragments.forEach((fragment, i) => {
-          const file = files[i]
-          const entry = file !== undefined ? { ...fragment, file } : fragment
-          buffer.push(key, entry, (album) => void handOverAlbum(album, key, meta, deps))
-        })
-      },
-    } : {}),
-    flush: async (found) => {
-      known(found)
-      const { meta, fragments } = found
+    flush: async ({ meta, fragments }) => {
       await sendAlbumNotification(
         { mediaGroupId: meta.mediaGroupId, messages: fragments, firstAt: meta.firstAt, lastAt: meta.firstAt },
         meta, albumDispatchDeps(deps),
