@@ -15,6 +15,20 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Added
+- Live phrase (`live_phrase`, off by default): while an answer is prepared, the owner's
+  private chat shows one line «icon + phrase» («Думаю», «Читаю файл», «Ищу в интернете»,
+  «Работаю с файлом», «Выполняю команду», «Пишу ответ»). It follows real hook events,
+  never a timer, and carries no arguments, paths or commands. It is deleted when the
+  answer goes out by any path, when the turn ends, on `/stop` and `/compact`, after a TTL,
+  and after a restart. The icon is a custom emoji per state; when Telegram refuses or
+  strips it (the bot owner has no Premium), the phrase goes on alone.
+- Where the live phrase is on it wins over `status`, `live_progress`, `progress` and
+  `task_mirror`, and the terminal mirror is not started at boot.
+- `install-hooks.sh` registers the step feeders, `Read|Grep|Glob` included, when
+  `live_phrase.enabled` is set: run it again after switching the key. Without the key the
+  registered hooks are the same as before. See `plugin/docs/live-phrase.md`.
+
 ## [1.7.2] — 2026-12-26
 
 Guest mode takes orders only from the person who wrote the message.
