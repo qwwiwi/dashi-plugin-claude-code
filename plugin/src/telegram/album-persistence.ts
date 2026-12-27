@@ -249,8 +249,10 @@ async function writeFragment(
   })
   try {
     await chmod(tmpPath, STATE_FILE_MODE).catch(() => {})
+    written.add(finalPath) // before the file is there to be seen
     await rename(tmpPath, finalPath)
   } catch (err) {
+    written.delete(finalPath)
     await unlink(tmpPath).catch(() => {})
     throw err
   }
@@ -529,8 +531,8 @@ export async function moveToAlbumDeadLetter(
   }
 }
 
-/** Parts with an older stamp were written by an earlier process. */
-const BORN = Date.now()
+/** Files of parts that this process wrote and has not cleared away yet. */
+const written = new Set<string>()
 
 /**
  * After a flush: takes away the files of the portion that was handed over. A
@@ -550,7 +552,8 @@ export function settlePortion(
       throw err // what is there cannot be told: nothing may be removed
     })
     const parts = partsOf(names)
-    if (mine.size > 0) for (const name of parts) if (Number.parseInt(name, 10) < BORN) mine.add(name)
+    if (mine.size > 0) for (const name of parts) if (!written.has(join(dir, name))) mine.add(name)
+    for (const name of mine) written.delete(join(dir, name))
     if (parts.every((name) => mine.has(name))) {
       if (failure === undefined) await dropAlbumDir(stateDir, key)
       else await moveToAlbumDeadLetter(stateDir, key, failure, whole)

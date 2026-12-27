@@ -1544,7 +1544,7 @@ test('an album that Telegram repeats after a restart leaves nothing of the earli
   await part(1)
   const dir = join(statePaths.root, 'albums', compositeAlbumKey(String(chat), 'mg'))
   const [mine] = readdirSync(dir).filter((name) => name !== 'meta.json')
-  writeFileSync(join(dir, '1700000000000-aaaa.json'), readFileSync(join(dir, mine!), 'utf8'))
+  writeFileSync(join(dir, '9999999999999-aaaa.json'), readFileSync(join(dir, mine!), 'utf8'))
   await part(2)
   await clock.tick(60)
   await new Promise((resolve) => setTimeout(resolve, 40))
