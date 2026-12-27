@@ -515,12 +515,10 @@ export function createRateLimitedTelegramApi(
     },
 
     async sendChatAction(chatId: string, action: ChatAction): Promise<void> {
-      // Typing pulses are pure decoration — always background.
-      return withRetry(
-        'sendChatAction',
-        () => raw.sendChatAction(chatId, action),
-        'background',
-      )
+      // Typing pulses are pure decoration: skipped while the flood gate is
+      // closed, one attempt, and their own 429 costs a reply nothing (no wait,
+      // the full number of attempts).
+      return runProgress(chatId, 'sendChatAction', () => raw.sendChatAction(chatId, action), true)
     },
 
     async sendDocument(

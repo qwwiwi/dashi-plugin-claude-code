@@ -742,7 +742,7 @@ describe('live_phrase config', () => {
 
   test('absent section stays absent; an empty one is off', () => {
     expect(loadConfig(env()).live_phrase).toBeUndefined()
-    expect(load({}).live_phrase).toEqual({ enabled: false, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {} })
+    expect(load({}).live_phrase).toEqual({ enabled: false, typing: true, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {} })
   })
 
   test('phrases and icons per state', () => {

@@ -523,8 +523,10 @@ export const AppConfigSchema = z.object({
   //   min_edit_interval_ms: the shortest gap between two edits; it grows with
   //     the number of edits in the last hour (flood control).
   //   ttl_ms: a line with no event for this long is removed.
+  //   typing: also show «печатает…» under the bot's name while the turn works.
   live_phrase: z.object({
     enabled: z.boolean().default(false),
+    typing: z.boolean().default(true),
     min_edit_interval_ms: z.number().int().min(2000).default(2000),
     ttl_ms: z.number().int().min(10_000).default(600_000),
     states: z.object({
