@@ -44,6 +44,7 @@ import {
   ensureAlbumsDir,
   persistFragment,
   readFragments,
+  readMeta,
   recoverPendingAlbums,
   type PersistedAlbumMeta,
   type RecoveredAlbum,
@@ -529,6 +530,64 @@ describe('Album fragment persistence (Bug #2)', () => {
     const dl = readdirSync(join(statePaths.root, 'albums', 'dead-letter'))
     expect(dl.some((n) => n.startsWith(`${key}-`))).toBe(true)
 
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
+  test.each([['handed over', false], ['refused by the session', true]])(
+    'a portion that is %s takes away its own files only, not a part that came meanwhile', async (_name, fails) => {
+      const clock = makeClock()
+      const ends: Array<() => void> = []
+      const { deps, statePaths } = makeDeps({
+        albumBuffer: makeBuffer(50, clock),
+        server: {
+          notification: () => new Promise<void>((resolve, reject) => {
+            ends.push(fails ? () => reject(new Error('refused')) : resolve)
+          }),
+        },
+      })
+      const part = (messageId: number): Promise<void> => handleInboundDocument(makeAlbumCtx({
+        chatId: 164795011, fromId: 164795011, messageId, mediaGroupId: 'mg', fileId: `d${messageId}`,
+      }), deps)
+      const key = compositeAlbumKey('164795011', 'mg')
+      const settled = (): Promise<unknown> => new Promise((r) => setTimeout(r, 30))
+      const kept = async (at = key): Promise<unknown[]> =>
+        (await readFragments<AlbumEntry>(statePaths.root, at)).map((m) => m.messageId)
+      await part(1)
+      await part(2)
+      await clock.tick(60)
+      await part(3) // while the session still takes the first two
+      ends[0]!()
+      await settled()
+      expect(await kept()).toEqual([3])
+      expect(await readMeta(statePaths.root, key)).toMatchObject({ chatId: '164795011', mediaGroupId: 'mg' })
+      const dead = (): string[] => (fails ? readdirSync(join(statePaths.root, 'albums', 'dead-letter')) : [])
+        .filter((name) => !name.endsWith('.reason'))
+      expect(await Promise.all(dead().map((name) => kept(join('dead-letter', name))))).toEqual(fails ? [[1, 2]] : [])
+      await clock.tick(60)
+      ends[1]!()
+      await settled()
+      expect(existsSync(join(statePaths.root, 'albums', key))).toBe(false)
+      expect(dead().length).toBe(fails ? 2 : 0)
+      rmSync(statePaths.root, { recursive: true, force: true })
+    },
+  )
+
+  test('fragments written within one millisecond keep their order', async () => {
+    const statePaths = makeStatePaths()
+    const meta: PersistedAlbumMeta = {
+      chatId: '1', senderId: '1', user: 'u', mediaGroupId: 'mg', kind: 'document', firstAt: 0,
+    }
+    const now = Date.now
+    const frozen = now() + 60_000
+    Date.now = () => frozen
+    try {
+      for (let n = 0; n < 12; n++) await persistFragment(statePaths.root, 'k', meta, n)
+      // Asked for at once and never waited for: still one after another.
+      await Promise.all([12, 13, 14].map((n) => persistFragment(statePaths.root, 'k', meta, n)))
+    } finally {
+      Date.now = now
+    }
+    expect(await readFragments<number>(statePaths.root, 'k')).toEqual(Array.from({ length: 15 }, (_, n) => n))
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 

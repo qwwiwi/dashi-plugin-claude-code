@@ -72,9 +72,8 @@ import type { AskUserQuestionUi } from './ask-user-question.js'
 import { AlbumBuffer, type Album } from './album-buffer.js'
 import {
   compositeAlbumKey,
-  dropAlbumDir,
-  moveToAlbumDeadLetter,
   persistFragment,
+  settlePortion,
   type PersistedAlbumMeta,
 } from './album-persistence.js'
 import type { InboundWatcher } from './watcher.js'
@@ -115,6 +114,8 @@ export interface AlbumEntry {
    *  (those builds dropped unaddressed fragments at the gate, so anything
    *  on disk was addressed at the time). */
   addressedAtPush?: boolean
+  /** Where this fragment is kept until the album is handed over. Never on disk. */
+  file?: string
 }
 
 // Album-level dispatch deps. Subset of HandlerDeps used by sendAlbumNotification.
@@ -1014,7 +1015,7 @@ async function tryRouteToAlbumBuffer(
   }
   if (deps.statePaths?.root) {
     try {
-      await persistFragment(deps.statePaths.root, bufferKey, meta, entry)
+      entry.file = await persistFragment(deps.statePaths.root, bufferKey, meta, entry)
     } catch (err) {
       deps.log.warn('album persist failed (continuing in-memory only)', {
         kind,
@@ -1060,17 +1061,19 @@ async function tryRouteToAlbumBuffer(
         })
       }
       if (!deps.statePaths?.root) return
+      const files = album.messages.flatMap((m) => m.file ?? [])
       if (flushOk) {
-        await dropAlbumDir(deps.statePaths.root, bufferKey).catch((rmErr: unknown) => {
+        await settlePortion(deps.statePaths.root, bufferKey, files).catch((rmErr: unknown) => {
           deps.log.warn('album cleanup failed (dir lingers; harmless)', {
             key: bufferKey,
             error: rmErr instanceof Error ? rmErr.message : String(rmErr),
           })
         })
       } else {
-        await moveToAlbumDeadLetter(
+        await settlePortion(
           deps.statePaths.root,
           bufferKey,
+          files,
           'sendAlbumNotification threw during flush',
         ).catch((dlErr: unknown) => {
           deps.log.warn('album dead-letter move failed', {

@@ -170,6 +170,21 @@ export async function readMeta(
   }
 }
 
+let lastStamp = 0
+
+// What is done to the directory of one album, one after another: a portion that
+// is cleared away must not take the directory from under a fragment that comes.
+const turns = new Map<string, Promise<unknown>>()
+
+function inTurn<T>(dir: string, work: () => Promise<T>): Promise<T> {
+  const result = (turns.get(dir) ?? Promise.resolve()).then(work)
+  const turn: Promise<unknown> = result.catch(() => undefined).then(() => {
+    if (turns.get(dir) === turn) turns.delete(dir)
+  })
+  turns.set(dir, turn)
+  return result
+}
+
 /**
  * Persist one album fragment to disk atomically.
  *
@@ -189,7 +204,16 @@ export async function readMeta(
  *   `JSON.stringify`-able works; the recovery path returns the parsed
  *   object back to the caller without re-shaping.
  */
-export async function persistFragment(
+export function persistFragment(
+  stateDir: string,
+  key: string,
+  meta: PersistedAlbumMeta,
+  fragment: unknown,
+): Promise<string> {
+  return inTurn(albumDir(stateDir, key), () => writeFragment(stateDir, key, meta, fragment))
+}
+
+async function writeFragment(
   stateDir: string,
   key: string,
   meta: PersistedAlbumMeta,
@@ -207,11 +231,11 @@ export async function persistFragment(
     await writeMeta(stateDir, key, meta)
   }
 
-  // Filename layout: monotonic-counter via Date.now() prefix + rand
-  // suffix. The Telegram side delivers fragments in milliseconds-spread
-  // order (typical album is <100ms total), so the Date.now() prefix is
-  // sufficient for insertion-order recovery; rand breaks ties.
-  const stamp = String(Date.now()).padStart(13, '0')
+  // Filename layout: Date.now() prefix + rand suffix. Two fragments within the
+  // same millisecond get consecutive stamps, so the order of the names is the
+  // order of insertion.
+  lastStamp = Math.max(Date.now(), lastStamp + 1)
+  const stamp = String(lastStamp).padStart(13, '0')
   const rand = randomBytes(2).toString('hex')
   const filename = `${stamp}-${rand}.json`
   const finalPath = join(dir, filename)
@@ -470,6 +494,38 @@ export async function moveToAlbumDeadLetter(
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
   }
+}
+
+/**
+ * After a flush: takes away the files of the portion that was handed over, and
+ * of nothing else. A part that came during the hand-over belongs to the next
+ * portion and stays. With `failure` the files go to dead-letter.
+ */
+export function settlePortion(
+  stateDir: string, key: string, files: readonly string[], failure?: string,
+): Promise<void> {
+  const dir = albumDir(stateDir, key)
+  return inTurn(dir, async () => {
+    const mine = new Set(files.map((file) => basename(file)))
+    const names = await readdir(dir).catch((err: NodeJS.ErrnoException): string[] => {
+      if (err.code === 'ENOENT') return []
+      throw err // what is there cannot be told: nothing may be removed
+    })
+    if (!names.some((name) => name.endsWith('.json') && name !== META_FILENAME && !mine.has(name))) {
+      if (failure === undefined) await dropAlbumDir(stateDir, key)
+      else await moveToAlbumDeadLetter(stateDir, key, failure)
+      return
+    }
+    if (failure === undefined) {
+      for (const name of mine) await rm(join(dir, name), { force: true })
+      return
+    }
+    const dest = join(deadLetterDir(stateDir), `${key}-${Date.now()}`)
+    await mkdir(dest, { recursive: true, mode: STATE_DIR_MODE })
+    await copyFile(join(dir, META_FILENAME), join(dest, META_FILENAME))
+    for (const name of mine) await rename(join(dir, name), join(dest, name))
+    await writeFile(`${dest}.reason`, failure, { encoding: 'utf8', mode: STATE_FILE_MODE })
+  })
 }
 
 /** Structured payload written alongside the dead-lettered album dir as
