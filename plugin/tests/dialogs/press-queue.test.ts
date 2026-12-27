@@ -11,7 +11,7 @@ import { dialogBlock, quietLog, screen, switchBlock } from './helpers.js'
 const OWNER = 164795011
 let panes = 0
 
-async function pressedWhileQueued(before: string, option: number, after: string) {
+async function pressedWhileQueued(before: string, option: number, after: string, slowSend = false) {
   const target = { paneTarget: `%queue${++panes}` }
   const keys: string[] = []
   const sent: { text: string; data: string[] }[] = []
@@ -27,6 +27,8 @@ async function pressedWhileQueued(before: string, option: number, after: string)
     telegramApi: {
       sendMessage: async (_chat, html, o) => {
         sent.push({ text: html, data: (o.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.callback_data ?? '') })
+        // The card of the new window never gets its answer from Telegram.
+        if (slowSend && sent.length > 1) await new Promise(() => {})
         return { message_id: sent.length }
       },
       editMessageText: async () => {},
@@ -76,6 +78,13 @@ describe('the window changes while a press waits for the queue', () => {
     expect(r.sent[1]!.text).toContain('Do you want to proceed?')
     expect(r.sent[1]!.data).toContain('kkey:enter')
   })
+
+  test('a send that hangs does not hold the press, and with it the next message', async () => {
+    const r = await pressedWhileQueued(model(0), 0, ['● work', ...dialogBlock('permission')].join('\n'), true)
+    expect(r.keys).toEqual([])
+    expect(r.toasts).toEqual(['Уже неактуально'])
+    expect(r.sent).toHaveLength(2)
+  }, 2000)
 
   test('another known window: no key, and it comes with its own buttons', async () => {
     const r = await pressedWhileQueued(model(0), 0, question)

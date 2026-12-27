@@ -246,7 +246,11 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
       await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
     }
     await toast(said)
-    if (found !== undefined && found.kind !== 'none') await deps.showNow?.(found)
+    if (found !== undefined && found.kind !== 'none') {
+      // Not awaited: a slow send must not hold back the next message, /stop first of all.
+      void deps.showNow?.(found).catch(err =>
+        log.warn('dialog card after a stale press failed', { error: err instanceof Error ? err.message : String(err) }))
+    }
   }
 
   async function handleCallback(ctx: DialogCallbackContext): Promise<boolean> {
