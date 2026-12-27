@@ -129,7 +129,7 @@ For an agent that works on its own, start from the [autonomous-claude-md](https:
 | Photos and files | A photo is downloaded at once; the agent fetches a document, video or audio file when it needs it (up to 20 MB). It can send files back | on |
 | Pinned card | How full the conversation's memory is, the task list and a «Сжать» (shorten) button | on |
 | Commands | `/stop`, `/compact`, `/new`, `/status` and others, [see below](#commands) | on |
-| Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([widgets](plugin/docs/widgets.md)) | on, private chat only |
+| Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([components](plugin/docs/widgets.md#components-widget-picture-text)). They come as pictures drawn by the Chrome or Chromium on your machine; without one, as text | on |
 | Voice messages | Turned into text by a recognition service | needs a key, [see below](#voice-messages) |
 | Live progress | One silent message lists the steps in plain words and folds into a line when the answer arrives | on, private chat only |
 | Terminal mirror | The last lines of the terminal in one message that updates itself ([guide](docs/GUIDE.md#6-terminal-mirror)) | on, private chat only |

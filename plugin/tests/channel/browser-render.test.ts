@@ -181,8 +181,8 @@ const real = findBrowser(process.env.TELEGRAM_COMPONENT_BROWSER)
 describe.skipIf(!real.ok)('BrowserRenderer — a real browser', () => {
   const size = (png: Buffer): { width: number; height: number } => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) })
 
-  async function draw(html: string): Promise<Buffer> {
-    const out = await renderer(real.ok ? real.path : '').render(html)
+  async function draw(html: string, browser = real.ok ? real.path : ''): Promise<Buffer> {
+    const out = await renderer(browser).render(html)
     if (!out.ok) throw new Error(out.reason)
     return out.png
   }
@@ -205,7 +205,10 @@ describe.skipIf(!real.ok)('BrowserRenderer — a real browser', () => {
     expect(profiles()).toEqual(before)
   }, 30_000)
 
+  // Chrome itself keeps such a page away from local addresses. That check is
+  // switched off here, so what is tested is our own rule.
   test('no request leaves the page, even from html without a CSP', async () => {
+    const open = fakeBrowser('open', `exec '${real.ok ? real.path : ''}' "$@" --disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests`)
     const hits: string[] = []
     const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: req => (hits.push(req.url), new Response('x')) })
     try {
@@ -213,6 +216,7 @@ describe.skipIf(!real.ok)('BrowserRenderer — a real browser', () => {
       await draw(
         `<!doctype html><link rel=stylesheet href="http://${at}/css"><img src="http://${at}/img"><iframe src="http://${at}/frame"></iframe>` +
           `<script>fetch('http://${at}/fetch',{mode:'no-cors'});new WebSocket('ws://${at}/ws');fetch('http://localhost:${server.port}/name',{mode:'no-cors'})</script>text`,
+        open,
       )
       await Bun.sleep(100)
       expect(hits).toEqual([])

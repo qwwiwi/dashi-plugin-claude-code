@@ -15,6 +15,32 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-27
+
+Telegram has refused widgets from ordinary bots since 2026-11-13
+(`INPUT_MEDIA_WIDGET_NOT_ALLOWED`), and components arrived as plain text. Now the same
+component arrives as a picture.
+
+### Added
+- Components as pictures: when the widget is refused, or the chat is a group,
+  `send_component` draws the component with the Chrome or Chromium installed on the machine
+  and sends it with `sendPhoto`, the caption under it. Without a browser, after a hang or when
+  Telegram refuses the photo, the data goes out as text, as before. All 16 components; what a
+  tap opens in a widget is shown in the picture.
+- `TELEGRAM_COMPONENT_BROWSER`: path to the browser, or `off` for no pictures. Not needed when
+  the browser is in a usual place.
+- `update_component` replaces a picture in the same message and takes a `caption`.
+
+### Changed
+- After such a refusal widgets are not tried for 6 hours, then once more: they come back by
+  themselves when Telegram allows them again.
+- The result of `send_component` says what was shown (widget, picture or text) and why.
+- The agent's guide: under a picture the caption is the explanation, it is not repeated in a
+  second message.
+
+Nothing is installed or bundled. Chromium runs with its sandbox on: as root, or in a container
+without user namespaces, components stay text (`plugin/docs/widgets.md`, «Root and containers»).
+
 ## [1.7.4] — 2026-12-27
 
 ### Added

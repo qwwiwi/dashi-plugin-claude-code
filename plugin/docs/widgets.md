@@ -1,5 +1,8 @@
 # Widgets: `send_widget` and `edit_widget_data`
 
+Ready components (`send_component`) and how they become pictures:
+[Components: widget, picture, text](#components-widget-picture-text).
+
 Slice 1 of issue #151: the agent can send a Telegram widget (Bot API
 `sendWidget`, released 2026-11-09) and later change its state
 (`editMessageWidgetData`). Send and state update only: `allow_queries` is not
@@ -77,6 +80,115 @@ call fails with `looks like a secret at offset N` (the matched value is not
 echoed) and nothing is sent. The redactor flags any run of 24 or more letters,
 digits or underscores, so keep identifiers in widget code shorter than that (the
 bundled template does, and a test pins it).
+
+## Components: widget, picture, text
+
+`send_component` turns data into one of 16 ready components (`component_schema`
+lists the fields). Since 2026-11-13 Telegram answers `sendWidget` from ordinary
+bots with `400 Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED`
+([tdlib/telegram-bot-api#947](https://github.com/tdlib/telegram-bot-api/issues/947),
+no date for its return). So a component is shown in the best form that works:
+
+| Form | When | What the agent does next |
+|---|---|---|
+| widget | private chat, and Telegram accepts widgets from this bot | sends 1-2 lines with `reply` |
+| picture (`sendPhoto`) | a group, or the widget was refused | does not repeat the caption: it stands under the picture |
+| plain text | no picture either: no browser, a hang, too little memory, Telegram refused the photo, or the data itself is wrong | does not resend the data: it is in the text |
+
+The tool result names the form and, for a picture or text, the reason. If a send
+may have reached Telegram (a timeout, a 5xx), the chain stops with «delivery
+status unknown»: the next form could show the component twice.
+
+After `INPUT_MEDIA_WIDGET_NOT_ALLOWED` the plugin does not try widgets for 6
+hours (in memory only; a restart forgets it), then tries once more. When Telegram
+allows widgets again, they come back without an update. `send_widget` is not
+affected: it sends the agent's own html and has no picture form.
+
+`update_component` replaces a picture in the same message (`editMessageMedia`),
+the id stays; without a new `caption` the old one is removed, because it
+described the old data. A widget or a text version is replaced by a new message,
+as before.
+
+### The browser
+
+The picture is drawn by a Chrome or Chromium that is already on the machine. The
+plugin does not install or bundle one. The first that exists is used:
+
+1. `TELEGRAM_COMPONENT_BROWSER`: a full path. A path that does not work is
+   reported in the tool result; no other browser is tried in its place. The value
+   `off` turns pictures off: what cannot be a widget goes out as text.
+2. macOS: Google Chrome, then Chromium, in `/Applications`.
+3. Linux: `/usr/bin/chromium`, `google-chrome-stable`, `google-chrome`,
+   `chromium-browser` (all in `/usr/bin`), `/snap/bin/chromium`.
+
+The variable belongs to the environment of the plugin process; a change needs a
+restart.
+
+One picture is one run of the browser:
+
+- headless, with a private temp profile that is deleted afterwards. The person's
+  own browser, profile and windows are not touched;
+- one at a time, two more may wait, the next one goes out as text at once;
+- 15 seconds at most, then the whole process group is killed. After a hang
+  pictures pause for 10 minutes, so that not every answer waits 15 seconds;
+- on Linux it does not start with less than 500 MB of available memory;
+- it does not get the bot token: its environment is a short list (`PATH`, `LANG`,
+  `LC_ALL`, `TMPDIR` and a temporary `HOME`);
+- the page has no network: every host name and address resolves to nothing, and a
+  Content-Security-Policy forbids loading anything. Data is escaped, as in a
+  widget.
+
+Measured on a Mac mini with Chrome: 0.4-0.5 s for a picture (about 1 s for the
+first), about 190 MB of physical memory for all its processes. A small Linux
+server was not measured.
+
+A Linux server needs fonts for the languages you write in and for emoji;
+otherwise the text comes out as empty boxes.
+
+### Root and containers
+
+Chromium does not start its sandbox as root or in a container without user
+namespaces. The plugin does not switch the sandbox off by itself: the component
+then goes out as text, and the result says why. From safest to least safe:
+
+1. Run the plugin as an ordinary user, or allow user namespaces in the container.
+2. Point `TELEGRAM_COMPONENT_BROWSER` at an executable script of your own that
+   starts the browser as another, unprivileged user. It must keep descriptors 3
+   and 4 open (the plugin talks to the browser through them), and that user needs
+   access to the temp profile named in `--user-data-dir`.
+3. A script with `--no-sandbox`. The page is the plugin's own, its data is
+   escaped and it has no network, but a hole in the browser would then give access
+   to everything the plugin's user can read, the bot token included. Only for a
+   container that holds nothing else of value.
+
+```sh
+#!/bin/sh
+exec /usr/bin/chromium --no-sandbox "$@"
+```
+
+### The picture
+
+- 360 css pixels wide at triple density: a PNG 1080 px wide, as high as its
+  content. A very long one is drawn at double density; one that is still over
+  Telegram's limit (width plus height 10000 px) goes out as text.
+- Always dark. The packs colour their legends with the dark palette in both
+  themes, so only in the dark one do the legend and the chart match. A dark card
+  reads well in a light chat too.
+- Animations are off, the final state is drawn.
+- Nothing can be tapped, so what a tap would open is shown: `status` with the
+  details of every job, `flowchart`, `architecture` and `network3d` with the list
+  of links, `line-area` and `radar` with the table of values, `bars3d` with the
+  values in its legend. `bars3d` and `network3d` are one still view.
+- A picture has no 4096-byte budget: it is never shortened with «…ещё N».
+- Extreme data (dozens of nodes, long names) can overlap inside the drawing; the
+  list or table under it is complete.
+
+### Secrets
+
+Redaction cannot look inside a picture, so it runs before the drawing: if it
+would change any string of the data or the page, no picture is drawn and the text
+version goes out with the secret masked. The caption is redacted like any other.
+The file that is sent is the one just drawn; no tool argument can name another.
 
 ## Ready template: `templates/status.html`
 
