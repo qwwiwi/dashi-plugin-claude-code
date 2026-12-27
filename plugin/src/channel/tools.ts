@@ -139,7 +139,25 @@ export interface InlineKeyboardLike {
   inline_keyboard: { text: string; callback_data?: string; style?: 'danger' | 'success' | 'primary' }[][]
 }
 
-export interface SendMessageOpts {
+// An icon inside a message text. Sent as an entity, not as <tg-emoji> markup:
+// the HTML validator of the safe wrapper does not know that tag.
+export interface CustomEmojiEntity {
+  type: 'custom_emoji'
+  offset: number
+  length: number
+  custom_emoji_id: string
+}
+
+// Used by the live phrase only. `entities` goes to the Bot API as is (never
+// together with parse_mode). `onDelivered` tells whether the message Telegram
+// returned still carries a custom emoji: Telegram may accept the call and drop
+// the entity silently.
+export interface CustomEmojiOpts {
+  entities?: CustomEmojiEntity[]
+  onDelivered?: (sent: { customEmoji: boolean }) => void
+}
+
+export interface SendMessageOpts extends CustomEmojiOpts {
   reply_to_message_id?: number
   parse_mode?: 'MarkdownV2' | 'HTML'
   reply_markup?: InlineKeyboardLike
@@ -166,7 +184,7 @@ export interface SendMessageOpts {
   progress?: boolean
 }
 
-export interface EditOpts {
+export interface EditOpts extends CustomEmojiOpts {
   parse_mode?: 'MarkdownV2' | 'HTML'
   // PRX-1 TASK-2 (2026-05-27): inline keyboard mutation on edit. Needed by
   // the AskUserQuestion relay to re-render the multi-select question card
@@ -188,6 +206,10 @@ export interface BackgroundCallOpts {
   background?: boolean
   // The live message. See SendMessageOpts.progress.
   progress?: boolean
+  // With `progress`: do not wait until the send budget of the chat is full. For
+  // a delete, which spends none of it: the live phrase goes right after the
+  // answer, and that answer has just taken a token.
+  ignoreBudget?: boolean
 }
 
 export interface SendDocumentOpts {
@@ -336,6 +358,13 @@ function rawBotMethod(bot: Bot, method: string): RawBotMethod {
   return fn as RawBotMethod
 }
 
+function hasCustomEmoji(message: unknown): boolean {
+  if (typeof message !== 'object' || message === null) return false
+  const entities = (message as { entities?: unknown }).entities
+  return Array.isArray(entities)
+    && entities.some((e: unknown) => (e as { type?: unknown } | null)?.type === 'custom_emoji')
+}
+
 // Thin wrapper around grammY bot.api. Keeps the rest of the system free of
 // grammy-specific quirks (reply_parameters vs reply_to_message_id, etc).
 export function createTelegramApi(bot: Bot, token: string): TelegramApi {
@@ -354,7 +383,9 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       if (opts.disable_notification === true) {
         other.disable_notification = true
       }
+      if (opts.entities !== undefined) other.entities = opts.entities
       const sent = await bot.api.sendMessage(chatId, text, other)
+      opts.onDelivered?.({ customEmoji: hasCustomEmoji(sent) })
       return { message_id: sent.message_id }
     },
     async sendRichMessage(chatId, rawMarkdown, opts) {
@@ -402,7 +433,9 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       const other: Record<string, unknown> = {}
       if (opts.parse_mode !== undefined) other.parse_mode = opts.parse_mode
       if (opts.reply_markup !== undefined) other.reply_markup = opts.reply_markup
-      await bot.api.editMessageText(chatId, messageId, text, other)
+      if (opts.entities !== undefined) other.entities = opts.entities
+      const edited = await bot.api.editMessageText(chatId, messageId, text, other)
+      opts.onDelivered?.({ customEmoji: hasCustomEmoji(edited) })
     },
     async sendWidget(chatId, params) {
       // Last layer before HTTP: re-check every size rule on the payload that
@@ -777,6 +810,9 @@ export interface ToolDeps {
   telegramApi: TelegramApi
   log: Logger
   statusManager: StatusManager
+  // Live phrase: removed when an answer went out. Synchronous, never throws,
+  // never waits for Telegram. Absent = the feature is not wired.
+  livePhrase?: { finish(chatId: string, reason: string): void }
   // H4 fix (2026-05-23): when multichat is enabled, the policy is the
   // authoritative outbound allowlist. Omitted in legacy DM-only mode.
   policy?: MultichatPolicy
@@ -1377,6 +1413,8 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           sentIds.push(out.message_id)
         }
 
+        deps.livePhrase?.finish(args.chat_id, 'reply')
+
         // Real answer shipped — clear the transient status. complete() is
         // idempotent (no-op when no status is active), so this is safe even
         // when the agent never opened a status.
@@ -1575,6 +1613,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         // status before /start has fired (e.g. webhook-driven flow) — we
         // don't want to error out the tool call. Same logic as gateway.py
         // which just no-ops when status_msg_id is None.
+        if (args.state === 'stopped' || args.state === 'error') deps.livePhrase?.finish(args.chat_id, args.state)
         const active = statusManager.isActive(args.chat_id)
         if (!active) {
           return { content: [{ type: 'text', text: 'status no-op (no active session)' }] }
@@ -1759,6 +1798,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         // back to the agent as-is minus secrets; the agent decides what next.
         try {
           const sent = await telegramApi.sendWidget(args.chat_id, params)
+          deps.livePhrase?.finish(args.chat_id, 'widget')
           return { content: [{ type: 'text', text: `widget sent (id: ${sent.message_id})` }] }
         } catch (err) {
           return toolError(name, redactSecrets(err instanceof Error ? err.message : String(err)))
@@ -1802,6 +1842,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         if (args.caption !== undefined) delivery.caption = args.caption
         if (args.reply_to !== undefined) delivery.replyTo = Number(args.reply_to)
         const out = await deliverComponent(telegramApi, delivery)
+        if (out.kind !== 'failed') deps.livePhrase?.finish(args.chat_id, 'component')
         switch (out.kind) {
           case 'widget':
             deps.componentMessages?.record(args.chat_id, out.messageId)
@@ -1841,6 +1882,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           data: args.data,
           redact,
         })
+        if (out.kind !== 'failed') deps.livePhrase?.finish(args.chat_id, 'component')
         switch (out.kind) {
           case 'widget': {
             deps.componentMessages?.record(args.chat_id, out.messageId)

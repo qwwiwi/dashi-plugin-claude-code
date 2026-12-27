@@ -143,6 +143,7 @@ export async function handleFallbackReply(
   // A request that names no turn cannot be told from a new answer: it is sent.
   const status =
     payload.turn !== undefined ? await oneAtATime(`${payload.chat_id}\u0000${payload.turn}`, send) : await send()
+  if (status === 'sent') deps.livePhrase?.finish(payload.chat_id, 'fallback reply')
   reply(res, 200, { status })
 }
 

@@ -60,6 +60,9 @@ export interface ProgressReporterDeps {
   config: AppConfig
   log: Logger
   live?: LiveProgressSink
+  // True for a chat that has the live phrase (status/live-phrase.ts): this
+  // surface shows nothing new there. Absent = never.
+  muted?: (chatId: string) => boolean
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -135,8 +138,11 @@ export class ProgressReporter {
   private readonly chats: Map<string, ChatProgressEntry>
   private readonly live: LiveProgressSink | undefined
 
+  private readonly muted: (chatId: string) => boolean
+
   constructor(deps: ProgressReporterDeps) {
     this.live = deps.live
+    this.muted = deps.muted ?? (() => false)
     this.telegramApi = deps.telegramApi
     this.config = deps.config
     this.log = deps.log
@@ -152,6 +158,7 @@ export class ProgressReporter {
    * any failure so the webhook 200 path is never blocked.
    */
   async recordEvent(chatId: string, event: ActivityStatusEvent): Promise<void> {
+    if (this.muted(chatId)) return
     // Live mode for this chat: the live message takes the event (synchronous,
     // never throws, never waits for Telegram) and the classic card stays out.
     if (this.live !== undefined) {

@@ -126,11 +126,19 @@ export interface AlbumDispatchDeps {
   telegramApi: TelegramApi
   botToken?: string
   statusManager?: StatusManager
+  livePhrase?: LivePhraseControl
   // Multichat router + policy. When both present, album flushes are
   // dispatched as a single InboundMessage (captions merged, media_paths
   // concatenated). Otherwise the legacy MCP notify path runs.
   router?: MultichatRouter
   policy?: MultichatPolicy
+}
+
+// What the inbound handlers need of the live phrase (status/live-phrase.ts).
+export interface LivePhraseControl {
+  onQuestion(chatId: string, album?: string): void
+  onQuestionLost(chatId: string): void
+  finish(chatId: string, reason: string): void
 }
 
 export interface HandlerDeps {
@@ -177,6 +185,9 @@ export interface HandlerDeps {
   // Live message: told about every owner message (it closes the current
   // segment and arms the next one) and driven by the /live OOB command.
   liveProgress?: LiveProgressControl
+  // Live phrase: opened by an owner question; removed on /stop, /compact and
+  // when the question could not be delivered. Synchronous, never throws.
+  livePhrase?: LivePhraseControl
   // /card — the model-free status card service (undefined when the feature is
   // off). Structural, so handlers stay decoupled from the service module.
   statusWidget?: OobContext['statusWidget']
@@ -369,11 +380,12 @@ function noteOwnerMessageForLive(deps: HandlerDeps, chatId: string): void {
 function maybeBumpMirror(ctx: Context, deps: HandlerDeps): void {
   const hasMirror = deps.tmuxMirror?.bump !== undefined
   const hasHud = deps.contextHud !== undefined
-  if (!hasMirror && !hasHud && deps.liveProgress === undefined) return
+  if (!hasMirror && !hasHud && deps.liveProgress === undefined && deps.livePhrase === undefined) return
   if (!isSideEffectAllowed(ctx, deps.config, deps.policy)) return
   const chatNum = ctx.chat?.id
   if (chatNum === undefined) return
   const chatId = String(chatNum)
+  deps.livePhrase?.onQuestion(chatId, ctx.message?.media_group_id)
   noteOwnerMessageForLive(deps, chatId)
   if (!hasMirror && !hasHud) return
   // Sequence matters (status-pin wave, 2026-07-04): the pinned status card
@@ -670,6 +682,7 @@ async function gateAndNotify(
   deps.log.info('inbound delivered', { kind, chat_id: decision.chatId })
   const delivered = await sendChannelNotification(deps.server, event, deps.log)
   if (!delivered) {
+    deps.livePhrase?.onQuestionLost(decision.chatId)
     // Throw so the poller dead-letters this update AND advances offset (it
     // does that on every handler throw). We never want infinite redelivery
     // for a notify-transport failure — the channel may be torn down.
@@ -979,6 +992,7 @@ async function tryRouteToAlbumBuffer(
     telegramApi: deps.telegramApi,
     botToken: deps.botToken,
     ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
+    ...(deps.livePhrase !== undefined ? { livePhrase: deps.livePhrase } : {}),
     ...(deps.router !== undefined ? { router: deps.router } : {}),
     ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
   }
@@ -1263,6 +1277,7 @@ export async function sendAlbumNotification(
   })
   const delivered = await sendChannelNotification(deps.server, event, deps.log)
   if (!delivered) {
+    deps.livePhrase?.onQuestionLost(ids.chatId)
     // Bug #2 (TASK-4): throw so the caller dead-letters the on-disk
     // album dir. Pre-fix this logged "content lost"; now persistence
     // gives us a recovery path.
@@ -1427,6 +1442,8 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       if (!displayControl || deps.config.live_progress?.with_mirror !== true) {
         noteOwnerMessageForLive(deps, chatId)
       }
+      // Both interrupt the running turn, and an interrupted turn sends no Stop hook.
+      if (parsed.name === 'stop' || parsed.name === 'compact') deps.livePhrase?.finish(chatId, parsed.name)
       const result = await handleOobCommand(parsed, oobCtx)
       await executeOobResult(result, oobCtx, deps.server)
       return

@@ -730,3 +730,32 @@ describe('resolveAskGuardMode', () => {
     expect(resolveAskGuardMode(cfg)).toBe('advisory')
   })
 })
+
+describe('live_phrase config', () => {
+  const load = (section: unknown): ReturnType<typeof loadConfig> => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_phrase: section }))
+    return loadConfig(env())
+  }
+
+  test('absent section stays absent; an empty one is off', () => {
+    expect(loadConfig(env()).live_phrase).toBeUndefined()
+    expect(load({}).live_phrase).toEqual({ enabled: false, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {} })
+  })
+
+  test('phrases and icons per state', () => {
+    const states = { thinking: { phrase: 'Соображаю', custom_emoji_id: '5368324170671202286', fallback: '🤔' }, command: {} }
+    expect(load({ enabled: true, states }).live_phrase?.states).toEqual(states)
+  })
+
+  test('what cannot work is refused', () => {
+    for (const bad of [
+      { min_edit_interval_ms: 1000 },
+      { states: { thinking: { phrase: '' } } },
+      { states: { thinking: { phrase: 'две\nстроки' } } },
+      { states: { thinking: { custom_emoji_id: 5368324170671202286 } } },
+      { states: { thinking: { custom_emoji_id: 'abc' } } },
+    ]) {
+      expect(() => load(bad)).toThrow()
+    }
+  })
+})

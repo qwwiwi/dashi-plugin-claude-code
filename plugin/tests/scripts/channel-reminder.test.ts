@@ -275,6 +275,14 @@ describe('autonomyReminder (registry injection)', () => {
     rmSyncNode(dir, { recursive: true, force: true })
   })
 
+  test('live phrase on: nobody sees the steps, so no line about them', () => {
+    const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
+    const config = { live_progress: { enabled: true }, live_phrase: { enabled: true } }
+    writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify(config), 'utf8')
+    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    rmSyncNode(dir, { recursive: true, force: true })
+  })
+
   test('live message off, a group chat, no state dir or a broken config → no line, no throw', () => {
     const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
     expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()

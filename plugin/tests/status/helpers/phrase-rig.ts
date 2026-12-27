@@ -1,0 +1,105 @@
+// Rig for the live phrase tests: the virtual clock and the recording API of the
+// live message rig, plus what Telegram says about the icon of a sent message.
+
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { AppConfigSchema, type AppConfig } from '../../../src/config.js'
+import type { ActivityStatusEvent } from '../../../src/hooks/claude-events.js'
+import { LivePhrase, type LivePhraseDeps } from '../../../src/status/live-phrase.js'
+import { FakeApi, FakeClock, OWNER, silentLog } from './live-rig.js'
+
+export const ICONS = {
+  thinking: { custom_emoji_id: '5368324170671202286', fallback: '🤔' },
+  reading: { custom_emoji_id: '5368324170671202287' },
+  command: { custom_emoji_id: '5368324170671202288' },
+}
+
+export function phraseConfig(
+  // null = a config without the section.
+  phrase: Record<string, unknown> | null = { enabled: true },
+  rest: Record<string, unknown> = {},
+): AppConfig {
+  return AppConfigSchema.parse({
+    bot_id: 1,
+    allowed_user_ids: [Number(OWNER)],
+    allowed_chat_ids: [Number(OWNER)],
+    ...rest,
+    ...(phrase !== null ? { live_phrase: phrase } : {}),
+  })
+}
+
+/** 'premium' keeps the icon, 'stripped' accepts the call and drops it. */
+export type IconMode = 'premium' | 'stripped'
+
+export class PhraseApi extends FakeApi {
+  icons: IconMode = 'premium'
+  /** While set, editMessageText waits for it (an edit in flight). */
+  editGate: Promise<void> | null = null
+  /** Message ids on screen, with their text. */
+  screen = new Map<number, string>()
+
+  private report(opts: Record<string, unknown>): void {
+    const onDelivered = opts.onDelivered as ((sent: { customEmoji: boolean }) => void) | undefined
+    onDelivered?.({ customEmoji: opts.entities !== undefined && this.icons === 'premium' })
+  }
+
+  override async sendMessage(chatId: string, text: string, opts: Record<string, unknown>): Promise<{ message_id: number }> {
+    const sent = await super.sendMessage(chatId, text, opts)
+    this.screen.set(sent.message_id, text)
+    this.report(opts)
+    return sent
+  }
+
+  override async editMessageText(chatId: string, messageId: number, text: string, opts: Record<string, unknown>): Promise<void> {
+    await super.editMessageText(chatId, messageId, text, opts)
+    if (this.editGate !== null) await this.editGate
+    if (this.screen.has(messageId)) this.screen.set(messageId, text)
+    this.report(opts)
+  }
+
+  override async deleteMessage(chatId: string, messageId: number, opts: Record<string, unknown> = {}): Promise<void> {
+    await super.deleteMessage(chatId, messageId, opts)
+    this.screen.delete(messageId)
+  }
+
+  visible(): string[] {
+    return [...this.screen.values()]
+  }
+}
+
+export interface PhraseRig {
+  clock: FakeClock
+  api: PhraseApi
+  phrase: LivePhrase
+  stateFile: string
+}
+
+export function makePhraseRig(
+  overrides: Partial<LivePhraseDeps> & { settings?: Record<string, unknown> } = {},
+): PhraseRig {
+  const { settings, ...deps } = overrides
+  const clock = new FakeClock()
+  const api = new PhraseApi(clock)
+  const stateFile = deps.stateFile ?? join(mkdtempSync(join(tmpdir(), 'live-phrase-')), 'live-phrase.json')
+  const phrase = new LivePhrase({
+    telegramApi: api,
+    config: phraseConfig({ enabled: true, ...settings }),
+    log: silentLog,
+    policy: null,
+    stateFile,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    ...deps,
+  })
+  return { clock, api, phrase, stateFile }
+}
+
+export function refusal(code: number, description: string): Error {
+  return Object.assign(new Error(description), { error_code: code, description })
+}
+
+export const prompt = (turnId: string): ActivityStatusEvent => ({ kind: 'reasoning', chatId: OWNER, turnId })
+export const stop = (turnId: string): ActivityStatusEvent => ({ kind: 'session_stop', chatId: OWNER, turnId })

@@ -122,6 +122,10 @@ const LIVE_POST_MATCHER = LIVE_STEP_TOOLS.filter(
   (t) => !(TASK_TOOLS as ReadonlyArray<string>).includes(t),
 ).join('|')
 
+// The live phrase says «reading a file» as well, so it needs the lookups that
+// the live message leaves out. Registered only with live_phrase.enabled.
+const PHRASE_EXTRA_TOOLS = ['Read', 'Grep', 'Glob'] as const
+
 // NARROW canonical notification-feeder set (2026-07-09). The feeder spawns a
 // `bun` process + HTTP POST for every event it fires on; a `.*` PreToolUse /
 // PostToolUse feeder therefore paid that cost on EVERY tool call — far too much
@@ -177,6 +181,9 @@ export interface PatchOptions {
   /** Register the live-message step feeders: scoped async PreToolUse and
    *  PostToolUse entries plus PreCompact. Off unless asked for. */
   readonly liveProgress?: boolean
+  /** Register the feeders of the live phrase: the same scoped async PreToolUse
+   *  and PostToolUse entries, with Read / Grep / Glob on top. */
+  readonly livePhrase?: boolean
   /** EXPERIMENTAL. The MessageDisplay feeder (sentences between the steps):
    *  `true` registers it, `false` removes it, absent keeps an earlier explicit
    *  opt-in (our own MessageDisplay entry already in the settings) and never
@@ -392,6 +399,8 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   const hooks: NonNullable<SettingsShape['hooks']> = { ...(settings.hooks ?? {}) }
   const withGate = opts.permissionGateHelperPath !== undefined
   const withLive = opts.liveProgress === true
+  const withPhrase = opts.livePhrase === true
+  const stepMatcher = (tools: string): string => (withPhrase ? [...PHRASE_EXTRA_TOOLS, tools].join('|') : tools)
   // Sentences are an explicit, separate opt-in. A run that says nothing about
   // them keeps what an earlier run was told: the hook stays when our own
   // MessageDisplay entry is already there, and is never added otherwise.
@@ -425,9 +434,11 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
       rebuilt.push(buildEntryFor(event, opts))
     }
     // Live-message feeders, after the notification feeder.
+    if (withLive || withPhrase) {
+      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_PRE_MATCHER)))
+      if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_POST_MATCHER)))
+    }
     if (withLive) {
-      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_PRE_MATCHER))
-      if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, LIVE_POST_MATCHER))
       if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
       if (event === 'MessageDisplay' && withSentences) {
         rebuilt.push(buildLiveEntry(opts))
@@ -564,7 +575,8 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     ...(removePermissionRequest ? { removePermissionRequest } : {}),
     // Without a flag the plugin config decides, so re-running the installer on
     // an agent that has the live message on does not silently drop its feeders.
-    ...((liveFlag ?? pluginLiveProgressEnabled(process.env)) ? { liveProgress: true } : {}),
+    ...((liveFlag ?? pluginSectionEnabled(process.env, 'live_progress')) ? { liveProgress: true } : {}),
+    ...(pluginSectionEnabled(process.env, 'live_phrase') ? { livePhrase: true } : {}),
     // Absent = keep an earlier explicit opt-in (see PatchOptions.liveSentences).
     ...(liveSentences !== undefined ? { liveSentences } : {}),
   }
@@ -655,8 +667,9 @@ function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-// Same best-effort read for the live message switch (default false).
-function pluginLiveProgressEnabled(env: NodeJS.ProcessEnv): boolean {
+// Same best-effort read for the switch of the live message or the live phrase
+// (both default to false).
+function pluginSectionEnabled(env: NodeJS.ProcessEnv, section: 'live_progress' | 'live_phrase'): boolean {
   try {
     const stateRoot =
       env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
@@ -664,8 +677,9 @@ function pluginLiveProgressEnabled(env: NodeJS.ProcessEnv): boolean {
     if (!existsSync(configPath)) return false
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
       live_progress?: { enabled?: unknown }
+      live_phrase?: { enabled?: unknown }
     }
-    return parsed.live_progress?.enabled === true
+    return parsed[section]?.enabled === true
   } catch {
     return false
   }

@@ -387,7 +387,13 @@ export function createRateLimitedTelegramApi(
   //     bucket is at least half full.
   // Otherwise it is refused locally. One attempt, never retried; its own 429
   // closes the gate for progress and background traffic.
-  async function runProgress<T>(chatId: string, method: string, op: () => Promise<T>): Promise<T> {
+  // `ignoreBudget` drops the bucket condition (a delete spends no send budget).
+  async function runProgress<T>(
+    chatId: string,
+    method: string,
+    op: () => Promise<T>,
+    ignoreBudget = false,
+  ): Promise<T> {
     const gated = gateRemainingMs()
     if (gated > 0) throw makeFloodGateError(method, gated)
     const state = getChatState(chatId)
@@ -395,7 +401,7 @@ export function createRateLimitedTelegramApi(
     const t = now()
     refill(state.bucket, t)
     refill(globalBucket, t)
-    if (state.bucket.tokens < state.bucket.capacity) {
+    if (!ignoreBudget && state.bucket.tokens < state.bucket.capacity) {
       throw makeProgressBusyError(
         method,
         (state.bucket.capacity - state.bucket.tokens) / state.bucket.refillPerMs,
@@ -540,7 +546,12 @@ export function createRateLimitedTelegramApi(
       deleteOpts?: BackgroundCallOpts,
     ): Promise<void> {
       if (isProgress(deleteOpts)) {
-        return runProgress(chatId, 'deleteMessage', () => raw.deleteMessage(chatId, messageId))
+        return runProgress(
+          chatId,
+          'deleteMessage',
+          () => raw.deleteMessage(chatId, messageId),
+          deleteOpts?.ignoreBudget === true,
+        )
       }
       return withRetry(
         'deleteMessage',

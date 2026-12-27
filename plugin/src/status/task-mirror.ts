@@ -35,7 +35,7 @@ import { join } from 'node:path'
 
 import type { AppConfig } from '../config.js'
 import type { Logger } from '../log.js'
-import type { TaskMirrorEvent } from '../hooks/claude-events.js'
+import { isTaskMutationEvent, type TaskMirrorEvent } from '../hooks/claude-events.js'
 import { TodoItemSchema, type TodoItem } from '../schemas.js'
 import type { TelegramApiForProgress } from './telegram-api.js'
 import { escapeHtml } from '../format/html.js'
@@ -69,6 +69,9 @@ export interface TaskMirrorDeps {
   // todos}` per chat so a plugin restart restores the rolling message instead
   // of losing the snapshot. Omitted in unit tests that don't exercise restart.
   stateDir?: string
+  // True for a chat that has the live phrase (status/live-phrase.ts): this
+  // surface shows nothing new there. Absent = never.
+  muted?: (chatId: string) => boolean
 }
 
 // Session-epoch state persisted alongside the snapshot (review 2026-07-10 #2:
@@ -248,6 +251,8 @@ export class TaskMirror {
   // (restoreEpochs is once-per-chat; runtime state is never clobbered).
   private readonly epochsRestored = new Set<string>()
 
+  private readonly muted: (chatId: string) => boolean
+
   constructor(deps: TaskMirrorDeps) {
     this.telegramApi = deps.telegramApi
     this.config = deps.config
@@ -256,6 +261,7 @@ export class TaskMirror {
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
     this.stateDir = deps.stateDir
+    this.muted = deps.muted ?? (() => false)
     this.chats = new Map()
     this.chatLocks = new Map()
   }
@@ -270,6 +276,8 @@ export class TaskMirror {
    */
   async recordEvent(chatId: string, event: TaskMirrorEvent): Promise<void> {
     if (!this.config.task_mirror.enabled) return
+    // Session events still pass: they close a card shown before the mute.
+    if (this.muted(chatId) && isTaskMutationEvent(event)) return
     await this.runSerialized(chatId, () => this.recordEventInner(chatId, event))
   }
 
@@ -359,7 +367,7 @@ export class TaskMirror {
     chatId: string,
     view: { sessionId: string; todos: ReadonlyArray<TodoItem>; freshness: TaskFreshness },
   ): Promise<void> {
-    if (!this.config.task_mirror.enabled) return
+    if (!this.config.task_mirror.enabled || this.muted(chatId)) return
     await this.runSerialized(chatId, () => this.applyReconciledViewInner(chatId, view))
   }
 

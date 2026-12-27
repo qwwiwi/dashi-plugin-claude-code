@@ -653,6 +653,30 @@ describe('install-hooks.sh — live message flags', () => {
     expect(hooks.MessageDisplay![0]!.marker).toBe(LIVE_MARKER)
   })
 
+  test('live_phrase.enabled in the plugin config registers the step feeders with the lookups on top', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    const install = (config: unknown): ReturnType<typeof patchedHooks> => {
+      writeFileSync(join(stateDir, 'config.json'), JSON.stringify(config))
+      expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+      return patchedHooks(readJson())
+    }
+    const live = install({ live_progress: { enabled: true } })
+    expect(live.PreToolUse![0]!.matcher).not.toContain('Read')
+
+    const both = install({ live_progress: { enabled: true }, live_phrase: { enabled: true } })
+    expect(both.PreToolUse).toHaveLength(1)
+    expect(both.PreToolUse![0]!.matcher).toBe(`Read|Grep|Glob|${live.PreToolUse![0]!.matcher}`)
+    expect(both.PreToolUse![0]!.hooks[0]!.async).toBe(true)
+
+    const phrase = install({ live_phrase: { enabled: true } })
+    expect(phrase.PreToolUse).toEqual(both.PreToolUse!)
+    expect(phrase.PostToolUse!.map((e) => e.matcher)).toEqual(both.PostToolUse!.map((e) => e.matcher))
+    expect(phrase.PreCompact).toBeUndefined()
+
+    expect(install({ live_phrase: { enabled: false } }).PreToolUse).toBeUndefined()
+  })
+
   test('without a flag the plugin config decides: live_progress.enabled keeps the step feeders', () => {
     const stateDir = join(tmp, 'state')
     mkdirSync(stateDir)

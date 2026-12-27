@@ -150,6 +150,12 @@ export interface LiveHookSink {
   handleEvent?(chatId: string, event: ReturnType<typeof toActivityEvent>): void
 }
 
+export interface LivePhraseSink {
+  handleEvent(chatId: string, event: ReturnType<typeof toActivityEvent>): void
+  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void
+  finish(chatId: string, reason: string): void
+}
+
 // Marker a live-message feeder puts on its payload (see post-hook.ts).
 export const LIVE_HOOK_SOURCE = 'live'
 
@@ -158,6 +164,10 @@ export interface WebhookDeps {
   config: AppConfig
   // Optional: without it MessageDisplay / PreCompact are accepted and dropped.
   liveHooks?: LiveHookSink
+  // Live phrase (status/live-phrase.ts): takes the same events next to the
+  // other surfaces and is removed by a fallback reply. Every call is
+  // synchronous and never throws.
+  livePhrase?: LivePhraseSink
   statePaths: StatePaths
   log: Logger
   // Optional — if absent, hook-event payloads are accepted but no Telegram
@@ -488,6 +498,10 @@ async function handleRequest(
       if (hook.hook_event_name === 'MessageDisplay') {
         const delta = hook.delta ?? hook.text ?? ''
         if (delta.length > 0) {
+          deps.livePhrase?.handleDisplayText(hook.chatId, {
+            ...(subagent ? { subagent: true } : {}),
+            ...(turnId !== undefined ? { turnId } : {}),
+          })
           deps.liveHooks?.handleDisplayText(hook.chatId, {
             messageId: hook.message_id ?? hook.session_id,
             delta,
@@ -551,6 +565,7 @@ async function handleRequest(
       log.warn('onHookEvent failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
     }
     try {
+      deps.livePhrase?.handleEvent(payload.chatId, toActivityEvent(payload))
       deps.liveHooks?.handleEvent?.(payload.chatId, toActivityEvent(payload))
     } catch (err) {
       log.warn('live feeder dispatch failed (ignored)', {
@@ -679,6 +694,8 @@ async function handleRequest(
     // The two MUST be dispatched independently so an operator can turn
     // one off without disabling the other (review C3 fix).
     const activityEvent = toActivityEvent(payload)
+    // Before the awaited surfaces: a finished turn must not wait for them.
+    deps.livePhrase?.handleEvent(payload.chatId, activityEvent)
     const statusDispatched = config.status.enabled === true && statusManager !== undefined
     if (statusDispatched) {
       try {

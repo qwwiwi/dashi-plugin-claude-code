@@ -35,6 +35,16 @@ export const MultichatConfigSchema = z.object({
 })
 export type MultichatConfig = z.infer<typeof MultichatConfigSchema>
 
+// One state of the live phrase line. Everything is optional: a missing phrase
+// is the Russian default, a missing id means the phrase stands without an icon.
+// The id has 19 digits, more than a JSON number holds, hence a string.
+const LivePhraseStateSchema = z.object({
+  phrase: z.string().trim().min(1).max(64).regex(/^[^\r\n]*$/, 'live_phrase: a phrase is one line').optional(),
+  custom_emoji_id: z.string().regex(/^\d{1,32}$/, 'live_phrase: custom_emoji_id is a string of digits, in quotes').optional(),
+  // The ordinary emoji the icon is attached to (the Bot API wants one).
+  fallback: z.string().trim().min(1).max(16).optional(),
+}).optional()
+
 export const AppConfigSchema = z.object({
   // The bot this installation belongs to; the poller refuses to start when
   // getMe() reports another one. loadConfig takes it from
@@ -492,9 +502,31 @@ export const AppConfigSchema = z.object({
     fold_min_sec: z.number().int().nonnegative().default(30),
     with_mirror: z.boolean().default(false),
   }).optional(),
+  // Live phrase: while an answer is prepared the owner's private chat shows one
+  // short line, «icon + phrase», that follows the real step and disappears with
+  // the answer (status/live-phrase.ts). Default OFF. OPTIONAL block (no
+  // `.default({})`), like `live_progress`. Where it is on, the status bubble,
+  // the live message, the progress card and the task mirror stay silent.
+  //   min_edit_interval_ms: the shortest gap between two edits; it grows with
+  //     the number of edits in the last hour (flood control).
+  //   ttl_ms: a line with no event for this long is removed.
+  live_phrase: z.object({
+    enabled: z.boolean().default(false),
+    min_edit_interval_ms: z.number().int().min(2000).default(2000),
+    ttl_ms: z.number().int().min(10_000).default(600_000),
+    states: z.object({
+      thinking: LivePhraseStateSchema,
+      reading: LivePhraseStateSchema,
+      searching: LivePhraseStateSchema,
+      editing: LivePhraseStateSchema,
+      command: LivePhraseStateSchema,
+      writing: LivePhraseStateSchema,
+    }).default({}),
+  }).optional(),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
 export type LiveProgressConfig = NonNullable<AppConfig['live_progress']>
+export type LivePhraseConfig = NonNullable<AppConfig['live_phrase']>
 
 // The live message settings with defaults applied (the block is optional).
 export function resolveLiveProgressConfig(config: AppConfig): LiveProgressConfig {

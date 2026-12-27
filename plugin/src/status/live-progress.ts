@@ -104,6 +104,9 @@ export interface LiveProgressDeps {
   // The masking of ordinary replies: secret patterns plus the exact values of
   // our own secrets. Default: the patterns only.
   redact?: Redact
+  // True for a chat that has the live phrase (status/live-phrase.ts): this
+  // surface shows nothing new there. Absent = never.
+  muted?: (chatId: string) => boolean
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -118,6 +121,8 @@ export interface LiveStatus {
   active: boolean
   // live_progress.with_mirror: the terminal mirror is switched separately.
   withMirror: boolean
+  // The live phrase is on for this chat and stands instead of the live message.
+  replacedByPhrase?: true
 }
 
 // Tools that never become a step: bookkeeping reads and lookups (see also
@@ -308,6 +313,10 @@ export function startMirrorUnlessLive(
   // live message on, the mirror is built (so `/live off` can start it) but
   // stays stopped.
   const status = live.status(chatId)
+  if (status.replacedByPhrase === true) {
+    log.info('tmux mirror not started: the live phrase is on for this chat', { chat_id: chatId })
+    return Promise.resolve()
+  }
   if (status.active && !status.withMirror) {
     log.info('tmux mirror not started: the live message is on for this chat', { chat_id: chatId })
     return Promise.resolve()
@@ -329,6 +338,7 @@ export class LiveProgress {
   private readonly recipientChat: string
   private readonly stateFile: string | undefined
   private readonly redact: Redact
+  private readonly muted: (chatId: string) => boolean
   private readonly now: () => number
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout
   private readonly clearTimer: (handle: NodeJS.Timeout) => void
@@ -346,6 +356,7 @@ export class LiveProgress {
     this.recipientChat = selectMirrorChat(deps.config)
     this.stateFile = deps.stateFile
     this.redact = deps.redact ?? ((text) => redactSecrets(text))
+    this.muted = deps.muted ?? (() => false)
     this.now = deps.now ?? (() => Date.now())
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
@@ -358,7 +369,7 @@ export class LiveProgress {
 
   /** True when the live message may be shown in this chat right now. */
   enabledFor(chatId: string): boolean {
-    if (!this.settings.enabled || this.switchedOff) return false
+    if (!this.settings.enabled || this.switchedOff || this.muted(chatId)) return false
     return this.eligibleChat(chatId)
   }
 
@@ -375,6 +386,7 @@ export class LiveProgress {
       switchedOn: !this.switchedOff,
       active: this.enabledFor(chatId),
       withMirror: this.settings.with_mirror,
+      ...(this.muted(chatId) ? { replacedByPhrase: true } : {}),
     }
   }
 

@@ -173,7 +173,7 @@ export interface LiveProgressControl {
   // True when the chat is the owner's private chat (and the policy allows it).
   eligibleChat(chatId: string): boolean
   // `withMirror`: /live and /mirror switch separately (live_progress.with_mirror).
-  status(chatId: string): { configured: boolean; switchedOn: boolean; active: boolean; withMirror?: boolean }
+  status(chatId: string): { configured: boolean; switchedOn: boolean; active: boolean; withMirror?: boolean; replacedByPhrase?: true }
   // The runtime /live switch; off closes every open segment.
   setRuntimeEnabled(on: boolean): void
 }
@@ -858,6 +858,11 @@ export async function handleOobCommand(
         command: 'live',
         replyToTelegram: { text, parseMode: 'HTML' },
       })
+      if (live?.status(ctx.chatId).replacedByPhrase === true) {
+        return reply(
+          '<b>Ход работы</b> — не показывается: в этом чате вместо него живая строка (<code>live_phrase</code>).',
+        )
+      }
       if (!live || !live.status(ctx.chatId).configured) {
         return reply(
           '<b>Ход работы</b> — выключен в настройках.\n\n'

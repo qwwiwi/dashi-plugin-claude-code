@@ -215,8 +215,12 @@ export function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): string 
     if (stateDir === '') return undefined
     const configPath = env.TELEGRAM_CONFIG_FILE?.trim() || resolve(stateDir, 'config.json')
     const config: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
-    const live = (config as { live_progress?: { enabled?: unknown } } | null)?.live_progress
-    if (live?.enabled !== true) return undefined
+    const { live_progress: live, live_phrase: phrase } = (config ?? {}) as {
+      live_progress?: { enabled?: unknown }
+      live_phrase?: { enabled?: unknown }
+    }
+    // The live phrase stands instead of the live message: nobody sees the steps.
+    if (live?.enabled !== true || phrase?.enabled === true) return undefined
     try {
       const state: unknown = JSON.parse(readFileSync(resolve(stateDir, 'live-progress.json'), 'utf8'))
       if ((state as { switched_off?: unknown } | null)?.switched_off === true) return undefined

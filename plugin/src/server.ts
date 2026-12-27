@@ -63,6 +63,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
+import { LivePhrase } from './status/live-phrase.js'
 import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
@@ -485,6 +486,21 @@ const mcp = new Server(
   },
 )
 
+// Live phrase: one line «icon + phrase» in the owner's private chat while an
+// answer is prepared. Off by default (`live_phrase` in the config).
+const livePhrase = new LivePhrase({
+  telegramApi,
+  config,
+  log,
+  policy: multichatPolicy ?? null,
+  stateFile: join(statePaths.root, 'live-phrase.json'),
+})
+// Also with the feature off: a line left by an earlier process must go. No
+// state file (the feature was never on) means no call.
+livePhrase.recover()
+// Where the live phrase is on, no other surface shows the same work.
+const muted = (chatId: string): boolean => livePhrase.owns(chatId)
+
 // T11: StatusManager owns the transient "Печатает.../Думает.../🔧 tool"
 // message we edit while Claude is composing a reply. The handler opens it
 // on inbound delivery; the reply tool closes it on successful send.
@@ -504,6 +520,7 @@ const statusManager = new StatusManager({
   config,
   log,
   policy: multichatPolicy ?? null,
+  muted,
 })
 
 // SessionInfoStore — records the latest transcript_path + model observed from
@@ -588,6 +605,7 @@ const liveProgress = new LiveProgress({
   stateFile: join(statePaths.root, 'live-progress.json'),
   // The masking of ordinary replies: patterns plus the exact values of our secrets.
   redact: (text) => redactSecrets(text, apiSecrets),
+  muted,
 })
 // With the feature off the plugin starts exactly as it did without it: no
 // recovery run (recoverOrphans also refuses on its own).
@@ -598,13 +616,13 @@ if (resolveLiveProgressConfig(config).enabled) {
     })
   })
 }
-const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress })
+const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress, muted })
 
 // TaskMirror (PR-A2, 2026-05-20) — third rolling Telegram message per chat
 // showing Claude's TodoWrite milestones. Independent of the two surfaces
 // above; uses the same safe-wrapped telegramApi so every text/edit goes
 // through redact + HTML validation before leaving the process.
-const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePaths.root })
+const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePaths.root, muted })
 
 // TmuxMirror (2026-05-20) — read-only mirror of the agent's terminal pane
 // into ONE rolling Telegram message. Default-OFF in config; the owner
@@ -802,6 +820,7 @@ const toolDeps: ToolDeps = {
   telegramApi,
   log,
   statusManager,
+  livePhrase,
   // M1 Rich Messages: the reply tool reads richLatch.sendDisabled to skip
   // rich attempts once a capability error has latched it off.
   richLatch,
@@ -1431,6 +1450,7 @@ const handlerDeps: HandlerDeps = {
   ...(tmuxMirror !== null ? { tmuxMirror } : {}),
   // Live message: owner-message signal and the /live switch.
   liveProgress,
+  livePhrase,
   ...(statusWidget !== undefined ? { statusWidget } : {}),
   // Status pin (2026-07-04): re-anchor the pinned card on every inbound owner
   // message, sequenced before the tmux-mirror bump inside handlers.ts.
@@ -1519,6 +1539,8 @@ function shutdown(): void {
   for (const chatId of statusManager.activeChatIds()) {
     void statusManager.cancel(chatId, 'shutdown')
   }
+  // Removes the line on screen; awaited below, at most 1.5 s.
+  const stopPhrase = livePhrase.stop()
 
   // Multichat: stop the router's outbox loops and pool watchdog. tmux
   // sessions are deliberately left alive across plugin restarts — they
@@ -1568,7 +1590,7 @@ function shutdown(): void {
   // Pending questions die with the process; take their reply prompts along.
   const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
+    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts],
     stopBot: () => bot.stop(),
     exit: () => process.exit(0),
   })
@@ -1638,6 +1660,7 @@ try {
     contextHud,
     progressReporter,
     liveHooks: liveProgress,
+    livePhrase,
     taskMirror,
     ...(taskRealityMirror !== undefined ? { taskRealityMirror } : {}),
     ...(dialogWatch !== undefined
