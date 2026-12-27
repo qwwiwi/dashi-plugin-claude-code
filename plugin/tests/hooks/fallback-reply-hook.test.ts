@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createServer, type Server } from 'http'
 import { spawn } from 'child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -580,6 +580,45 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
     try {
       await runHook(route.port, join(dir, 'state.json'), transcriptPath, 'tok', { prompt_id: 'turn-1' })
       expect(route.received[0]).toEqual({ chat_id: '164795011', text: 'ok', turn: 'u1', prompt_id: 'turn-1' })
+    } finally {
+      await route.close()
+    }
+  })
+
+
+  test('a long prompt_id never costs the owner the answer: it stays out of the request', async () => {
+    const LIMIT = 32 * 1024 // of the route
+    const sizes: number[] = []
+    const route = await startStubRoute((body) => {
+      sizes.push(Buffer.byteLength(JSON.stringify(body)))
+      return sizes.at(-1)! > LIMIT ? { status: 413, json: {} } : { status: 200, json: { status: 'sent' } }
+    })
+    dir = mkdtempSync(join(tmpdir(), 'fbr-long-id-'))
+    try {
+      // A quote takes two bytes in JSON, a control character six.
+      const send = async (name: string, text: string, prompt_id: string): Promise<Record<string, unknown>> => {
+        const transcriptPath = join(dir, `${name}.jsonl`)
+        writeFileSync(transcriptPath, [
+          line('user', TG_PROMPT('164795011', 10)),
+          line('assistant', [{ type: 'text', text }], `uuid-${name}`),
+        ].join('\n'))
+        await runHook(route.port, join(dir, `${name}.json`), transcriptPath, 'tok', { prompt_id })
+        return route.received.at(-1)!
+      }
+      for (const [name, length] of [['huge', 40_000], ['long', 257]] as const) {
+        const got = await send(name, 'Готово.', 'x'.repeat(length))
+        expect(got.text).toBe('Готово.')
+        expect('prompt_id' in got).toBe(false)
+      }
+      expect((await send('usual', 'Готово.', 'x'.repeat(256))).prompt_id).toBe('x'.repeat(256))
+
+      // An answer that fits only without the id.
+      const text = '\u0001'.repeat(5260) + 'a'.repeat(4000)
+      const full = await send('full', text, 'x'.repeat(256))
+      expect(sizes.at(-1)).toBeGreaterThan(LIMIT - 256)
+      expect(sizes.at(-1)).toBeLessThanOrEqual(LIMIT)
+      expect('prompt_id' in full).toBe(false)
+      expect(existsSync(join(dir, 'full.json'))).toBe(true) // sent and noted
     } finally {
       await route.close()
     }
