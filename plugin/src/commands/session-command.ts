@@ -1,84 +1,106 @@
 // `/cc <command>` and the buttons of the /cc panel: type a Claude Code command
 // into the session and tell the owner what came of it.
 //
-//   1. The pane must be free. When the session waits on a window, nothing is
-//      typed: the answer says so and brings that window, as option buttons or
-//      as its text with the /keys keypad.
+//   1. Keys go out only when Claude Code is the program that reads them, its
+//      input box is on the screen and it is free. All of it is read again right
+//      before Enter, inside the queue every write to the pane goes through. On
+//      any doubt nothing is entered and the answer says so.
 //   2. `/model` and `/effort` are followed to their result: the line Claude
 //      Code prints under the command is read back from the screen. Without it
 //      the answer says that the result is not visible, never that it worked.
-//   3. `/model <name>` may open «Switch model?». The owner has already named
-//      the model, so exactly this window, opened by exactly this command, for
-//      exactly this model, with the cursor on «Yes», gets one Enter, once per
-//      command and only after a second look at the screen. Every other window
-//      is shown and never answered.
+//   3. A window is never answered here. It is brought to the owner as option
+//      buttons or as its text with the /keys keypad.
+//   4. What the screen says goes only to `recipient`; anybody else who may run
+//      commands gets a general status.
+//
+// It takes seconds, so no caller awaits it on the path of incoming updates; one
+// deadline covers the whole run, every tmux call included.
 //
 // Who may run it is checked by the callers (allowed_user_ids, private chat).
 
 import type { InlineKeyboardLike } from '../channel/tools.js'
-import { detectDialog, type Detection, type MenuDialog } from '../dialogs/detector.js'
+import { detectDialog, inputBox, type Detection, type MenuDialog } from '../dialogs/detector.js'
 import { buildScreenAlert, escapeHtml } from '../dialogs/ui.js'
 import type { Logger } from '../log.js'
 import { redactSecrets } from '../safety/redact.js'
 import {
   capturePane,
   classifyPane,
-  parseKeyTokens,
-  sendKeys,
-  sendSlashCommand,
+  defaultKeysExec,
+  runOnPaneChain,
+  tmuxSocketArgs,
   type KeysCaptureExec,
   type KeysExec,
   type ParsedCc,
   type TmuxKeysTarget,
 } from './keys.js'
+import { claudeHasPane, type TtyProcesses } from './pane-program.js'
 
-/** What the dialog watch (dialogs/index.ts) gives to a command. */
+// What the dialog watch (dialogs/index.ts) gives to a command.
 export interface SessionWindows {
   showCard(chatId: string, menu: MenuDialog): Promise<boolean>
   noteShown(chatId: string, fingerprint: string): void
   hold<T>(work: () => Promise<T>): Promise<T>
 }
 
-/** The pane and what a command needs around it. */
+// The pane and what a command needs around it.
 export interface SessionPane {
   target: TmuxKeysTarget
-  /** Exact values to hide in what is shown of the screen. */
+  // The one chat that may see the screen (resolveDisplayRecipient). Absent or null: nobody.
+  recipient?: string | null
+  // Exact values to hide in what is shown of the screen.
   secrets?: ReadonlyArray<string>
-  /** Absent while the dialog watchdog is off: windows are shown as text. */
+  // Absent while the dialog watchdog is off: windows are shown as text.
   windows?: SessionWindows
-  /** Test seams; the real tmux and the real clock by default. */
+  // Test seams; the real tmux, `ps` and clock by default.
   exec?: KeysExec
   captureExec?: KeysCaptureExec
+  processes?: TtyProcesses
   sleep?: (ms: number) => Promise<void>
   now?: () => number
 }
 
+// done         followed to its result, or the picker the owner asked for is open;
+// sent         entered; this command is not followed;
+// waiting      entered, and the session opened a window that waits for an answer;
+// unconfirmed  entered, but no result was seen;
+// blocked      not entered;
+// failed       tmux refused or did not answer in the middle of it.
+export type SessionCommandStatus = 'done' | 'sent' | 'waiting' | 'unconfirmed' | 'blocked' | 'failed'
+
 export interface SessionCommandResult {
-  /** `done`: typed (and, for /model and /effort, followed). `blocked`: nothing was typed. */
-  status: 'done' | 'blocked' | 'failed'
-  /** The answer, HTML. Empty when the card that was sent says it all. */
+  status: SessionCommandStatus
+  // The answer, HTML. Empty when the card that was sent says it all.
   html: string
   keyboard?: InlineKeyboardLike
-  /** One plain line for a button's toast. */
+  // One plain line for a button's toast.
   toast: string
+  // Call once Telegram took the answer: the window in it needs no second message.
+  onDelivered?: () => void
 }
 
+// One deadline for the whole run, tmux calls and pauses included.
+const DEADLINE_MS = 10_000
+// While a command is typed the pane's queue waits, /stop with it: a hung tmux
+// must not hold it for the whole deadline.
+const CALL_MS = 2000
 const POLL_MS = 300
-const MAX_POLLS = 25
-/** The owner's word for a model covers a window that opens within this time. */
-const CONFIRM_WITHIN_MS = 10_000
-/** A window that is not ours is shown once it stood still for this many looks. */
+// A window that is not ours is shown once it stood still for this many looks.
 const STABLE_POLLS = 3
+// The terminal needs time to draw what was typed.
+const DRAFT_POLLS_MS = [120, 250, 250] as const
+// How far above the visible screen the result is looked for.
+const HISTORY_LINES = 200
 
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** Commands whose result is read back from the screen. */
+// Commands whose result is read back from the screen.
 export function isFollowed(name: string): boolean {
   return name === 'model' || name === 'effort'
 }
 
-// One command at a time per pane: the free pane one command saw must not be
-// the window another one has just opened.
+// One command at a time per pane, up to its result: the window or the answer
+// one command waits for must not be taken for another's.
 const chains = new Map<string, Promise<void>>()
 
 export function runSessionCommand(
@@ -87,8 +109,7 @@ export function runSessionCommand(
   pane: SessionPane,
   log: Logger,
 ): Promise<SessionCommandResult> {
-  const t = pane.target
-  const key = `${t.socketPath ?? ''} ${t.socketName ?? ''} ${t.paneTarget}`
+  const key = paneIdOf(pane.target)
   const work = (): Promise<SessionCommandResult> => run(cc, chatId, pane, log)
   const result = (chains.get(key) ?? Promise.resolve()).then(() =>
     pane.windows !== undefined ? pane.windows.hold(work) : work(),
@@ -104,187 +125,271 @@ export function runSessionCommand(
   return result
 }
 
-async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger): Promise<SessionCommandResult> {
+function paneIdOf(t: TmuxKeysTarget): string {
+  return `${t.socketPath ?? ''} ${t.socketName ?? ''} ${t.paneTarget}`
+}
+
+// ── Typing ───────────────────────────────────────────────────────────────
+
+type Window = Exclude<Detection, { kind: 'none' }>
+
+// What a look at the pane says about typing into it.
+type Look =
+  | { kind: 'window'; window: Window }
+  | { kind: 'free' | 'busy' | 'unsure'; draft: string }
+  | { kind: 'no-box' | 'not-claude' }
+
+type Typed =
+  | { ok: true; before: string }
+  | { ok: false; look: Look; draftLeft: boolean }
+  | { ok: false; error: string }
+
+interface Tools {
+  look(): Promise<Look>
+  capture(historyLines?: number): Promise<string>
+  // Null when the key went out, otherwise what tmux said.
+  key(...args: string[]): Promise<string | null>
+  sleep(ms: number): Promise<void>
+  left(): number
+}
+
+function toolsOf(pane: SessionPane): Tools {
   const { target } = pane
-  const sleep = pane.sleep ?? realSleep
   const now = pane.now ?? (() => Date.now())
-  const paneId = `${target.socketPath ?? ''} ${target.socketName ?? ''} ${target.paneTarget}`
-  const capture = (): Promise<string> => capturePane(target, pane.captureExec)
+  const sleep = pane.sleep ?? realSleep
+  const exec = pane.exec ?? defaultKeysExec
+  const deadline = now() + DEADLINE_MS
+  const left = (): number => deadline - now()
+  const callMs = (): number => Math.max(1, Math.min(CALL_MS, left()))
+  const capture = async (historyLines?: number): Promise<string> =>
+    left() <= 0
+      ? ''
+      : capturePane(target, pane.captureExec, {
+          timeoutMs: callMs(),
+          ...(historyLines !== undefined ? { historyLines } : {}),
+        })
+  return {
+    left,
+    capture,
+    sleep: (ms) => sleep(Math.max(0, Math.min(ms, left()))),
+    key: async (...args) => {
+      if (left() <= 0) return 'терминал не ответил вовремя'
+      const res = await exec([...tmuxSocketArgs(target), 'send-keys', '-t', target.paneTarget, ...args], {
+        timeoutMs: callMs(),
+      })
+      return res.exitCode === 0 ? null : res.stderr.slice(0, 200) || `tmux exited ${res.exitCode}`
+    },
+    look: async () => {
+      if (left() <= 0 || !(await claudeHasPane(target, callMs, pane.captureExec, pane.processes))) {
+        return { kind: 'not-claude' }
+      }
+      const text = await capture()
+      const open = detectDialog(text, paneIdOf(target))
+      if (open.kind !== 'none') return { kind: 'window', window: open }
+      const state = classifyPane(text)
+      if (state === 'dialog') return { kind: 'window', window: { kind: 'screen', text, fingerprint: '' } }
+      const box = inputBox(text)
+      if (box === null) return { kind: 'no-box' }
+      return {
+        kind: state === 'busy' ? 'busy' : state === 'idle' ? 'free' : 'unsure',
+        draft: squeeze(box.draft.join('')),
+      }
+    },
+  }
+}
+
+// A narrow pane breaks the draft anywhere, so blanks do not count.
+function squeeze(s: string): string {
+  return s.replace(/[\s\u00a0]+/g, '')
+}
+
+// Runs inside the queue of the pane: no other write of the plugin comes between
+// the last look and Enter.
+async function typeCommand(command: string, t: Tools): Promise<Typed> {
+  const start = await t.look()
+  if (start.kind !== 'free') return { ok: false, look: start, draftLeft: false }
+  const before = await t.capture(HISTORY_LINES)
+  if (before === '') return { ok: false, look: { kind: 'no-box' }, draftLeft: false }
+
+  // `command` starts with a slash, so tmux cannot take it for a flag.
+  const error = (await t.key('C-u')) ?? (await t.key('-l', command))
+  if (error !== null) return { ok: false, error }
+
+  let last: Look = start
+  for (const ms of DRAFT_POLLS_MS) {
+    await t.sleep(ms)
+    last = await t.look()
+    // The list of commands under the box may hide the footer: «unsure» is fine
+    // here as long as the box holds what was typed.
+    if (last.kind !== 'free' && last.kind !== 'unsure') break
+    // The first character is the prompt sign.
+    if (last.draft.slice(1).startsWith(squeeze(command))) {
+      const refused = await t.key('Enter')
+      return refused === null ? { ok: true, before } : { ok: false, error: refused }
+    }
+  }
+  // Wiped only while the input box is there: a window or a shell gets no more keys.
+  const wiped = 'draft' in last && (await t.key('C-u')) === null
+  return { ok: false, look: last, draftLeft: !wiped }
+}
+
+// ── The command and its answer ───────────────────────────────────────────
+
+interface Shown {
+  html: string
+  keyboard?: InlineKeyboardLike
+  onDelivered?: () => void
+  card: boolean
+}
+
+async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger): Promise<SessionCommandResult> {
+  const t = toolsOf(pane)
   const command = cc.rest !== '' ? `/${cc.name} ${cc.rest}` : `/${cc.name}`
   const shown = `<code>${escapeHtml(command)}</code>`
+  const mayShow = typeof pane.recipient === 'string' && chatId === pane.recipient
 
   // The window with its buttons, or as text with the keypad.
-  async function show(det: Exclude<Detection, { kind: 'none' }>): Promise<{ html: string; keyboard?: InlineKeyboardLike; card: boolean }> {
-    if (det.kind === 'menu' && (await pane.windows?.showCard(chatId, det)) === true) {
+  async function show(window: Window): Promise<Shown> {
+    if (!mayShow) return { html: 'Само окно показываю только в личном чате владельца.', card: false }
+    if (window.kind === 'menu' && (await pane.windows?.showCard(chatId, window)) === true) {
       return { html: 'Кнопки – в сообщении выше.', card: true }
     }
-    const alert = buildScreenAlert(det.text, pane.secrets ?? [])
-    if (det.fingerprint !== '') pane.windows?.noteShown(chatId, det.fingerprint)
-    return { ...alert, card: false }
+    const { fingerprint } = window
+    return {
+      ...buildScreenAlert(window.text, pane.secrets ?? []),
+      card: false,
+      ...(fingerprint !== '' ? { onDelivered: () => pane.windows?.noteShown(chatId, fingerprint) } : {}),
+    }
   }
+  const withWindow = (status: SessionCommandStatus, toast: string, html: string, w: Shown): SessionCommandResult => ({
+    status,
+    toast,
+    html,
+    ...(w.keyboard !== undefined ? { keyboard: w.keyboard } : {}),
+    ...(w.onDelivered !== undefined ? { onDelivered: w.onDelivered } : {}),
+  })
 
-  const before = await capture()
-  const open = detectDialog(before, paneId)
-  const state = classifyPane(before)
-  if (open.kind !== 'none' || state !== 'idle') {
-    const notReady = '<b>/cc</b> – сессия не готова:'
-    if (open.kind !== 'none' || state === 'dialog') {
-      const window = await show(open.kind !== 'none' ? open : { kind: 'screen', text: before, fingerprint: '' })
+  const typed = await runOnPaneChain(pane.target, () => typeCommand(command, t))
+  if (!typed.ok) {
+    if ('error' in typed) {
       return {
-        status: 'blocked',
-        html: `${notReady} она ждёт ответа в открытом окне. ${shown} не отправлено, сначала ответь.\n\n${window.html}`,
-        ...(window.keyboard !== undefined ? { keyboard: window.keyboard } : {}),
-        toast: 'сессия не готова: ждёт ответа в открытом окне',
+        status: 'failed',
+        html: `<b>/cc</b> – tmux ошибка: <code>${escapeHtml(typed.error)}</code>\nНе знаю, дошла ли команда ${shown}.`,
+        toast: `ошибка: ${typed.error.slice(0, 180)}`,
       }
     }
-    return state === 'busy'
-      ? {
-          status: 'blocked',
-          html: `${notReady} она работает. ${shown} не отправлено. Повтори, когда закончит, или прерви через /stop.`,
-          toast: 'сессия не готова: она работает',
-        }
-      : {
-          status: 'blocked',
-          html: `${notReady} не вижу, свободна ли она. ${shown} не отправлено. Попробуй ещё раз или открой /keys.`,
-          toast: 'сессия не готова: не вижу, свободна ли она',
-        }
-  }
-
-  const sentAt = now()
-  const sent = await sendSlashCommand(target, cc, pane.exec)
-  if (!sent.ok) {
+    const { look } = typed
+    log.info('cc: not entered', { name: cc.name, look: look.kind })
+    const notReady = '<b>/cc</b> – сессия не готова:'
+    const rest = typed.draftLeft ? ' Текст команды мог остаться в терминале.' : ''
+    if (look.kind === 'window') {
+      const w = await show(look.window)
+      return withWindow(
+        'blocked',
+        'сессия не готова: ждёт ответа в открытом окне',
+        `${notReady} она ждёт ответа в открытом окне. ${shown} не отправлено, сначала ответь.${rest}\n\n${w.html}`,
+        w,
+      )
+    }
+    const [why, hint] =
+      look.kind === 'busy'
+        ? ['она работает', 'Повтори, когда закончит, или прерви через /stop.']
+        : look.kind === 'not-claude'
+          ? ['не вижу, что в терминале сейчас работает Claude Code', 'Проверь терминал сессии.']
+          : ['не вижу, свободна ли она', 'Попробуй ещё раз или открой /keys.']
     return {
-      status: 'failed',
-      html: `<b>/cc</b> – tmux ошибка: <code>${escapeHtml(sent.error)}</code>`,
-      toast: `ошибка: ${sent.error.slice(0, 180)}`,
+      status: 'blocked',
+      html: `${notReady} ${why}. ${shown} не отправлено.${rest} ${hint}`,
+      toast: `сессия не готова: ${why}`,
     }
   }
-  const sentLine = `<b>отправлено в сессию:</b> ${shown}`
-  const toast = `выполнено: ${command}`
-  if (!isFollowed(cc.name)) return { status: 'done', html: sentLine, toast }
 
-  let confirmed: string | undefined
+  const sentLine = `<b>отправлено в сессию:</b> ${shown}`
+  if (!isFollowed(cc.name)) return { status: 'sent', html: sentLine, toast: `отправлено: ${command}` }
+
   let last: Detection = { kind: 'none' }
   let stable = 0
-  for (let poll = 0; poll < MAX_POLLS; poll++) {
-    await sleep(POLL_MS)
-    const text = await capture()
+  while (t.left() > 0) {
+    await t.sleep(POLL_MS)
+    const text = await t.capture()
     if (text === '') continue
-    const det = detectDialog(text, paneId)
+    const det = detectDialog(text, paneIdOf(pane.target))
     stable = det.kind !== 'none' && last.kind !== 'none' && det.fingerprint === last.fingerprint ? stable + 1 : 1
     last = det
     if (det.kind === 'none') {
-      const answer = readAnswer(text, before, command)
-      if (answer !== null) return { status: 'done', html: answerHtml(cc.name, answer, pane.secrets ?? []), toast }
-      continue
+      const answer = readAnswer(await t.capture(HISTORY_LINES), typed.before, command)
+      if (answer === null) continue
+      return {
+        status: 'done',
+        html: mayShow
+          ? answerHtml(cc.name, answer, pane.secrets ?? [])
+          : `${sentLine}\nСессия ответила. Сам ответ показываю только в личном чате владельца.`,
+        toast: `сессия ответила: ${command}`,
+      }
     }
-    // Answered already: the screen has not caught up yet.
-    if (det.fingerprint === confirmed) continue
-    if (confirmed === undefined && isOwnSwitch(det, cc) && now() - sentAt <= CONFIRM_WITHIN_MS) {
-      const again = detectDialog(await capture(), paneId)
-      if (again.kind !== 'menu' || again.fingerprint !== det.fingerprint || !isOwnSwitch(again, cc)) continue
-      confirmed = det.fingerprint
-      const enter = parseKeyTokens('enter')
-      const pressed = 'error' in enter ? { ok: false } : await sendKeys(target, enter, pane.exec)
-      log.info('model switch confirmed for the owner', { asked: cc.rest, ok: pressed.ok })
-      continue
-    }
-    if (det.kind === 'menu' && det.signature === `${cc.name}-picker`) break
+    if (det.kind === 'menu' && (det.signature === `${cc.name}-picker` || det.signature === 'model-switch')) break
     if (stable >= STABLE_POLLS) break
   }
 
   if (last.kind !== 'none') {
-    const window = await show(last)
+    const w = await show(last)
     const asked = last.kind === 'menu' && last.signature === `${cc.name}-picker`
+    if (!asked) {
+      const said = 'Сессия открыла окно и ждёт ответа.'
+      return withWindow('waiting', 'сессия открыла окно и ждёт ответа', `${sentLine}\n${said}\n\n${w.html}`, w)
+    }
     // The card of the picker the owner asked for needs no words around it.
-    const html = asked && window.card
-      ? ''
-      : `${sentLine}\n${asked ? 'Выбор открыт в сессии.' : 'Сессия открыла окно и ждёт ответа.'}\n\n${window.html}`
-    return { status: 'done', html, ...(window.keyboard !== undefined ? { keyboard: window.keyboard } : {}), toast }
+    return withWindow('done', 'выбор открыт', w.card ? '' : `${sentLine}\nВыбор открыт в сессии.\n\n${w.html}`, w)
   }
   return {
-    status: 'done',
+    status: 'unconfirmed',
     html: cc.rest !== ''
       ? `${sentLine}\nРезультата пока не видно: не могу подтвердить, что сработало. Повтори команду или посмотри на экран сессии.`
       : `${sentLine}\nОкна с выбором пока не видно. Попробуй ещё раз или открой /keys.`,
-    toast,
+    toast: `отправлено, результата не видно: ${command}`,
   }
-}
-
-// ── «Switch model?»: is it the window the owner has already answered ─────
-
-const ASKED_MODEL_RE = /^(?:claude-)?(sonnet|opus|haiku|fable)(?:-(\d{1,2})(?:[-.](\d{1,2}))?)?(?:-\d{8})?$/
-const SHOWN_MODEL_RE = /^(sonnet|opus|haiku|fable)(?: (\d{1,2})(?:\.(\d{1,2}))?)?$/
-
-/**
- * Does the name on the screen («Sonnet 5.6») stand for what the owner typed
- * («sonnet», «claude-sonnet-5-6»)? Whatever is not certain is «no»: another
- * version, a longer context («(1M context)»), a name we do not know.
- */
-export function sameModel(asked: string, shown: string): boolean {
-  const a = ASKED_MODEL_RE.exec(asked.trim().toLowerCase())
-  const s = SHOWN_MODEL_RE.exec(shown.trim().toLowerCase())
-  if (!a || !s || a[1] !== s[1]) return false
-  return a[2] === undefined || (a[2] === s[2] && a[3] === s[3])
-}
-
-function isOwnSwitch(det: MenuDialog | Exclude<Detection, { kind: 'none' }>, cc: ParsedCc): boolean {
-  return (
-    det.kind === 'menu' &&
-    det.modelSwitch !== undefined &&
-    cc.name === 'model' &&
-    cc.rest !== '' &&
-    det.modelSwitch.asked === cc.rest &&
-    // «Yes» is the first option; a cursor elsewhere was moved by a person.
-    det.cursor === 0 &&
-    sameModel(cc.rest, det.modelSwitch.model)
-  )
 }
 
 // ── The result under the command ─────────────────────────────────────────
 
-const RULE_RE = /^─{40,}$/
-const PROMPT_LINE_RE = /^❯[ \u00a0]/
+const isText = (line: string): boolean => line !== ''
+const isPrompt = (line: string): boolean => line.startsWith('❯ ')
 
-// The conversation above the input box; null when the box is not on screen.
-function transcript(text: string): string[] | null {
-  const lines = text.split('\n').map((l) => l.replace(/\s+$/, ''))
-  const rules = lines.flatMap((l, i) => (RULE_RE.test(l) ? [i] : []))
-  return rules.length < 2 ? null : lines.slice(0, rules[rules.length - 2])
+// The index in `after` where the lines begin that `before` did not have: what
+// scrolled out at the top is skipped, the rest of `before` must stand at the top
+// of `after`. Null when the two do not fit together by at least `overlap` lines.
+function newFrom(
+  before: readonly string[],
+  after: readonly string[],
+  counts: (line: string) => boolean,
+  overlap: number,
+): number | null {
+  const old = before.filter(counts)
+  const at = after.flatMap((l, i) => (counts(l) ? [i] : []))
+  for (let gone = 0; gone === 0 || old.length - gone >= overlap; gone++) {
+    const kept = old.length - gone
+    if (kept <= at.length && old.slice(gone).every((l, i) => l === after[at[i]!])) return at[kept] ?? after.length
+  }
+  return null
 }
 
-interface Echo {
-  /** How often the command stands on the screen, and where it stood last. */
-  count: number
-  at: number
-  /** No other prompt came after it. */
-  latest: boolean
-}
-
-function findEcho(lines: readonly string[], command: string): Echo {
-  const prompts = lines.flatMap((l, i) => (PROMPT_LINE_RE.test(l) ? [i] : []))
-  const own = prompts.filter((i) => lines[i]!.replace(/\u00a0/g, ' ') === `❯ ${command}`)
-  const at = own[own.length - 1] ?? -1
-  return { count: own.length, at, latest: at !== -1 && at === prompts[prompts.length - 1] }
-}
-
-/**
- * What Claude Code printed under `command`, or null while there is nothing. An
- * answer to an earlier run of the same command does not count: the command must
- * stand on the screen once more than before, or be the latest one only now.
- */
+// What Claude Code printed under `command`, or null while there is nothing. Only
+// an echo of the command that came after `before` was captured counts, so the
+// answer to an earlier run of the same command never does.
 export function readAnswer(text: string, before: string, command: string): string | null {
-  const lines = transcript(text)
-  if (lines === null) return null
-  const echo = findEcho(lines, command)
-  if (echo.at === -1) return null
-  const old = findEcho(transcript(before) ?? [], command)
-  if (echo.count <= old.count && (old.latest || !echo.latest)) return null
-  const first = /^\s+⎿\s+(\S.*)$/.exec(lines[echo.at + 1] ?? '')
+  const above = (screen: string): string[] | undefined => inputBox(screen)?.above.map((l) => l.replace(/\u00a0/g, ' '))
+  const lines = above(text)
+  const old = above(before)
+  if (lines === undefined || old === undefined) return null
+  // A line of the old screen may have been redrawn: then by the prompts alone.
+  const from = newFrom(old, lines, isText, 3) ?? newFrom(old, lines, isPrompt, 1)
+  const at = lines.lastIndexOf(`❯ ${command}`)
+  if (from === null || at < from) return null
+  const first = /^\s+⎿\s+(\S.*)$/.exec(lines[at + 1] ?? '')
   if (!first) return null
   const parts = [first[1]!]
   // A long answer goes on in indented lines.
-  for (let i = echo.at + 2; i < lines.length && /^\s{3,}\S/.test(lines[i]!); i++) parts.push(lines[i]!.trim())
+  for (let i = at + 2; i < lines.length && /^\s{3,}\S/.test(lines[i]!); i++) parts.push(lines[i]!.trim())
   return parts.join(' ')
 }
 

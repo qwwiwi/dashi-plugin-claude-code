@@ -4,7 +4,8 @@ import {
   capturePane,
   classifyPane,
   sendControlCommand,
-  sendSlashCommand,
+  parseKeyTokens,
+  sendKeys,
   type KeysCaptureExec,
   type KeysExec,
 } from '../../src/commands/keys.js'
@@ -617,13 +618,8 @@ describe('sendControlCommand', () => {
     expect(send.calls.some((c) => c.includes('Enter'))).toBe(false)
   })
 
-  // ─── IT2-7: sendSlashCommand also serializes through the pane chain ─────────
-
-  // A typed argful /cc (sendSlashCommand) racing a control /compact must NOT
-  // interleave keystrokes. When serialized, each op emits a clean [C-u, literal,
-  // Enter] triple, so the two literal sends are exactly 3 positions apart
-  // (literal, Enter, C-u, literal). Interleaving would place them closer.
-  test('IT2-7: sendSlashCommand + sendControlCommand on one pane serialize (no interleave)', async () => {
+  // A /keys tap or a press on a dialog card uses the same chain as a command.
+  test('sendKeys waits for a control command on the same pane (no interleave)', async () => {
     const calls: string[][] = []
     const exec: KeysExec = async (args) => {
       await Promise.resolve() // yield so a non-serialized impl WOULD interleave
@@ -632,18 +628,13 @@ describe('sendControlCommand', () => {
     }
     const cap = scriptedCapture([IDLE, typed('compact'), COMPACTING])
     const mixTarget = { paneTarget: '%mix', socketPath: '/tmp/s' } as const
+    const tap = parseKeyTokens('2')
+    if ('error' in tap) throw new Error(tap.error)
     await Promise.all([
       sendControlCommand(mixTarget, 'compact', { sleep: noSleep, exec, captureExec: cap.exec }),
-      sendSlashCommand(mixTarget, { name: 'context', rest: '' }, exec),
+      sendKeys(mixTarget, tap, exec),
     ])
-    const ctxIdx = calls.findIndex((c) => c.includes('/context'))
-    const compactIdx = calls.findIndex((c) => c.includes('/compact'))
-    expect(ctxIdx).toBeGreaterThanOrEqual(0)
-    expect(compactIdx).toBeGreaterThanOrEqual(0)
-    // Serialized ⇒ the two literal sends are separated by exactly Enter + C-u.
-    expect(Math.abs(ctxIdx - compactIdx)).toBe(3)
-    // And exactly two Enters (one per op), never fewer (a lost/merged submit).
-    expect(calls.filter((c) => c.includes('Enter')).length).toBe(2)
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['C-u', '/compact', 'Enter', '2'])
   })
 
   // FIX-4 (both reviews): two concurrent control sends into the SAME pane must

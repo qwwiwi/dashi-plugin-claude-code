@@ -18,10 +18,9 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [1.7.5] — 2026-12-27
 
 ### Added
-- «Switch model?» is a known window: it arrives as buttons like the model picker.
-- `/cc model <name>` confirms «Switch model?» itself, once, and only when the window is exactly
-  this one, opened by this command, for this model. Any other window is shown, never answered.
-  Works with the screen watchdog off as well.
+- «Switch model?» is a known window: it arrives as buttons like the model picker, also in a
+  narrow pane and when a PreModelSwitch hook raised it. The plugin never answers it by itself;
+  with the buttons off it comes as text with the `/keys` keypad.
 - `/cc model` and `/cc effort` without an argument, and the buttons of `/cc` (new: effort),
   lead to a choice by buttons.
 - «печатает…» under the bot's name in the owner's private chat while the agent works, together
@@ -29,10 +28,17 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ### Changed
 - `/cc model <name>` and `/cc effort <level>` answer with the result read back from the session
-  («Модель: Sonnet 5.6», «Усилие: high»), or say that it is not visible yet.
+  («Модель: Sonnet 5.6», «Усилие: high»), or say that it is not visible yet. The wait takes up to
+  10 seconds and holds nothing: `/stop`, `/keys` and buttons work meanwhile.
+- `/cc` types only when Claude Code is the program in front of the pane and its input box is
+  on the screen, and looks again right before Enter. On any doubt nothing is entered and the
+  answer says so. A `/keys` tap waits its turn in the same queue.
+- What the screen says is shown by `/cc` only in the private chat of the verified owner (the one
+  that gets the terminal mirror); another allowed user gets a general status.
 - When the session waits on a window, `/cc` says so in plain words and brings that window with
   its buttons or the `/keys` keypad at once, instead of «сессия не готова (dialog)».
-- A 429 answered to a typing action no longer costs a reply its retries.
+- A 429 answered to a typing action no longer costs a reply its retries, and a typing action is
+  skipped while a reply is on its way or the budget of the chat is spent.
 
 ## [1.7.4] — 2026-12-27
 

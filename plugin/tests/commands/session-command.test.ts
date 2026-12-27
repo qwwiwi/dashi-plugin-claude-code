@@ -1,16 +1,17 @@
-// `/cc model`, `/cc effort`: the result is read back from the session, «Switch
-// model?» is answered once for the owner who named the model, and every other
-// window is shown, never answered. A played terminal, no tmux, no real time.
+// `/cc model`, `/cc effort`: typed only into a free Claude Code, the result is
+// read back from the session, and every window is shown, never answered. A
+// played terminal, no tmux, no real time.
 
 import { describe, expect, test } from 'bun:test'
 
-import { runSessionCommand, sameModel, type SessionCommandResult } from '../../src/commands/session-command.js'
-import { parseCcCommand } from '../../src/commands/keys.js'
-import { handleOobCommand, parseOobCommand, type OobContext } from '../../src/commands/oob.js'
+import { runSessionCommand, type SessionCommandResult, type SessionPane } from '../../src/commands/session-command.js'
+import { parseCcCommand, sendNamedKey } from '../../src/commands/keys.js'
+import { claudeInForeground } from '../../src/commands/pane-program.js'
+import { executeOobResult, handleOobCommand, parseOobCommand, type OobContext } from '../../src/commands/oob.js'
 import { AppConfigSchema } from '../../src/config.js'
 import { createDialogWatch, type DialogWatch } from '../../src/dialogs/index.js'
-import { handleCcmdCallback } from '../../src/telegram/cc-panel-ui.js'
-import { COMPOSER, RULE, dialogBlock, quietLog, screen, switchBlock } from '../dialogs/helpers.js'
+import { handleCcmdCallback, startCcmdCallback } from '../../src/telegram/cc-panel-ui.js'
+import { RULE, dialogBlock, quietLog, screen, switchBlock } from '../dialogs/helpers.js'
 
 const OWNER = 164795011
 const CHAT = String(OWNER)
@@ -32,20 +33,21 @@ class Terminal {
   /** Enters that landed in a window, with its first line. */
   answered: string[] = []
   reactions = new Map<string, Reaction>()
-  /** What follows the answer to a window. */
-  afterWindow: Reaction = 'silent'
-  onCapture: () => void = () => {}
+  /** Runs before a key takes effect. */
+  onKey: (key: string) => void = () => {}
+  /** What `ps` says about the terminal, and whether tmux is in copy mode. */
+  processes = 'Ss+  claude\nS+   node\n'
+  copyMode = false
+  /** Rows of the pane; what is above them is history. */
+  rows = 1000
+  /** A full-screen program leaves nothing in the history of tmux. */
+  keepsHistory = true
+  rule = RULE
 
   text(): string {
     return this.window !== null
       ? [...this.above, ...this.window].join('\n')
-      : [...this.above, '', RULE, `❯\u00a0${this.draft}`, ...COMPOSER.slice(2)].join('\n')
-  }
-
-  private react(r: Reaction): void {
-    if (r === 'silent') return
-    if ('window' in r) this.window = r.window
-    else this.above.push(`  ⎿  ${r.answer}`)
+      : [...this.above, '', this.rule, `❯\u00a0${this.draft}`, this.rule, '  ? for shortcuts'].join('\n')
   }
 
   exec = async (args: readonly string[]): Promise<{ exitCode: number; stderr: string }> => {
@@ -56,19 +58,26 @@ class Terminal {
     else if (key === 'Enter' && this.window !== null) {
       this.answered.push(this.window[1]!.trim())
       this.window = null
-      this.react(this.afterWindow)
     } else if (key === 'Enter') {
       const command = this.draft
       this.draft = ''
       this.above.push(`❯ ${command}`)
-      this.react(this.reactions.get(command) ?? 'silent')
+      const r = this.reactions.get(command) ?? 'silent'
+      if (r !== 'silent') {
+        if ('window' in r) this.window = r.window
+        else this.above.push(`  ⎿  ${r.answer}`)
+      }
     }
+    this.onKey(key)
     return { exitCode: 0, stderr: '' }
   }
 
-  captureExec = async (): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
-    this.onCapture()
-    return { exitCode: 0, stdout: this.text(), stderr: '' }
+  captureExec = async (args: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+    if (args.includes('display-message')) {
+      return { exitCode: 0, stdout: `${this.copyMode ? 1 : 0} /dev/ttys9\n`, stderr: '' }
+    }
+    const history = args.includes('-S') && this.keepsHistory ? 200 : 0
+    return { exitCode: 0, stdout: this.text().split('\n').slice(-(this.rows + history)).join('\n'), stderr: '' }
   }
 }
 
@@ -77,12 +86,15 @@ interface Sent {
   buttons: string[]
 }
 
+let panes = 0
+
 function rig(opts: { dialogs?: unknown } = {}) {
   const term = new Terminal()
   const sent: Sent[] = []
   const edits: string[] = []
   const clock = { now: 1_000_000 }
-  const target = { paneTarget: '%1' }
+  // A pane of its own: a command that hangs in one test must not hold the next.
+  const target = { paneTarget: `%${++panes}` }
   const watch: DialogWatch | undefined = createDialogWatch({
     config: AppConfigSchema.parse({
       bot_id: 1,
@@ -108,10 +120,12 @@ function rig(opts: { dialogs?: unknown } = {}) {
   })
   const pane = {
     target,
+    recipient: CHAT as string | null,
     secrets: ['hunter2-very-secret'],
     ...(watch !== undefined ? { windows: watch } : {}),
-    exec: term.exec,
-    captureExec: term.captureExec,
+    exec: term.exec as NonNullable<SessionPane['exec']>,
+    captureExec: term.captureExec as NonNullable<SessionPane['captureExec']>,
+    processes: async (): Promise<string> => term.processes,
     sleep: async (ms: number): Promise<void> => {
       clock.now += ms
     },
@@ -125,121 +139,298 @@ function rig(opts: { dialogs?: unknown } = {}) {
   return { term, sent, edits, clock, watch, pane, run }
 }
 
-describe('the owner named the model: «Switch model?» is confirmed once', () => {
-  // Without the `dialogs` block: the watchdog is off.
-  test('exactly this window for exactly this model gets one Enter and the result is reported', async () => {
+type Rig = ReturnType<typeof rig>
+
+function ctxFor(r: Rig, send: (text: string) => void = () => {}): OobContext {
+  return {
+    chatId: CHAT,
+    senderId: CHAT,
+    log: quietLog(),
+    tmuxKeys: r.pane,
+    telegramApi: {
+      sendMessage: async (_chat: string, text: string) => {
+        send(text)
+        return { message_id: 1 }
+      },
+    },
+  } as unknown as OobContext
+}
+
+const keypad = (res: SessionCommandResult): unknown[] => (res.keyboard?.inline_keyboard ?? []).flat().map((b) => b.callback_data)
+
+describe('«Switch model?» is never answered by the plugin', () => {
+  // Without the `dialogs` block: the watchdog and the buttons are off.
+  test('buttons off: the text of the window with the keypad, one Enter for the command itself', async () => {
     const r = rig()
     r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
-    r.term.afterWindow = { answer: `Set model to Sonnet 5.6 ${SAVED}` }
     const res = await r.run('model sonnet')
-    expect(r.term.answered).toEqual(['Switch model?'])
-    expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter', 'Enter'])
-    expect(res.html).toContain('Модель: Sonnet 5.6')
+    expect(r.term.answered).toEqual([])
+    expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter'])
+    expect(res.status).toBe('waiting')
+    expect(res.html).toContain('Switch model?')
+    expect(keypad(res)).toContain('kkey:enter')
+  })
+
+  test('buttons on: a card with the choice', async () => {
+    const r = rig({ dialogs: PICKERS })
+    r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
+    const res = await r.run('model sonnet')
+    expect(r.term.answered).toEqual([])
+    expect(r.sent.map((m) => m.buttons)).toEqual([['Да, включить Sonnet 5.6', 'Нет, оставить как есть', 'Закрыть без изменений']])
+    expect(res.status).toBe('waiting')
     expect(res.keyboard).toBeUndefined()
   })
 
-  test('no window at all: the result alone', async () => {
+  test('any other window is shown the same way', async () => {
     const r = rig()
-    r.term.reactions.set('/model sonnet', { answer: 'Set model to Sonnet 5.6 for this session only' })
+    r.term.reactions.set('/model sonnet', { window: dialogBlock('permission') })
     const res = await r.run('model sonnet')
-    expect(res.html).toContain('Модель: Sonnet 5.6')
-    expect(res.html).toContain('Только для этой сессии')
     expect(r.term.answered).toEqual([])
-  })
-
-  const lookalikes: ReadonlyArray<[string, string[]]> = [
-    ['another model', switchBlock('Opus 5.6')],
-    ['a longer context', switchBlock('Sonnet 5.6 (1M context)')],
-    ['a question of a hook', switchBlock('Sonnet 5.6', { subtitle: 'A PreModelSwitch hook asked you to confirm' })],
-    ['a line more', switchBlock('Sonnet 5.6', { extra: 'Usage credits will be charged.' })],
-    ['a third option', switchBlock('Sonnet 5.6', { options: ['Yes, switch to Sonnet 5.6', "Yes, and don't ask again", 'No, go back'] })],
-    ['two models in one window', switchBlock('Sonnet 5.6', { options: ['Yes, switch to Opus 5.6', 'No, go back'] })],
-    ['the cursor on «No»', switchBlock('Sonnet 5.6', { cursor: 1 })],
-    ['another title', switchBlock('Sonnet 5.6', { title: 'Change effort level?' })],
-    ['a permission prompt', dialogBlock('permission')],
-  ]
-  for (const [what, window] of lookalikes) {
-    test(`a look-alike is shown, not confirmed: ${what}`, async () => {
-      const r = rig()
-      r.term.reactions.set('/model sonnet', { window })
-      const res = await r.run('model sonnet')
-      expect(r.term.answered).toEqual([])
-      expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter'])
-      expect(res.html).toContain('ждёт ответа')
-      expect(res.html).not.toContain('Модель:')
-      const data = res.keyboard!.inline_keyboard.flat().map((b) => b.callback_data)
-      expect(data).toContain('kkey:enter')
-    })
-  }
-
-  test('a window that changes between the two looks gets no Enter', async () => {
-    const r = rig()
-    r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
-    let looks = 0
-    r.term.onCapture = () => {
-      if (r.term.window !== null && ++looks === 2) r.term.window = dialogBlock('permission')
-    }
-    await r.run('model sonnet')
-    expect(r.term.answered).toEqual([])
-  })
-
-  test('the same window a second time is shown, not confirmed again', async () => {
-    const r = rig()
-    const window = switchBlock('Sonnet 5.6')
-    r.term.reactions.set('/model sonnet', { window })
-    r.term.afterWindow = { window }
-    const res = await r.run('model sonnet')
-    expect(r.term.answered).toEqual(['Switch model?'])
     expect(res.html).toContain('ждёт ответа')
-  })
-
-  test('/cc effort never confirms it', async () => {
-    const r = rig()
-    r.term.reactions.set('/effort high', { window: switchBlock('Sonnet 5.6') })
-    await r.run('effort high')
-    expect(r.term.answered).toEqual([])
-  })
-
-  test('which names stand for which model', () => {
-    for (const [asked, shown] of [
-      ['sonnet', 'Sonnet 5.6'],
-      ['Opus', 'Opus 5.6'],
-      ['claude-sonnet-5-6', 'Sonnet 5.6'],
-      ['claude-opus-5', 'Opus 5'],
-      ['claude-haiku-5-5-20260901', 'Haiku 5.5'],
-    ] as const) expect([asked, sameModel(asked, shown)]).toEqual([asked, true])
-    for (const [asked, shown] of [
-      ['sonnet', 'Opus 5.6'],
-      ['claude-sonnet-5-5', 'Sonnet 5.6'],
-      ['claude-opus-5', 'Opus 5.6'],
-      ['default', 'Opus 5.6 (default)'],
-      ['opusplan', 'Opus Plan'],
-      ['sonnet', 'Sonnet 5.6 (1M context)'],
-    ] as const) expect([asked, sameModel(asked, shown)]).toEqual([asked, false])
+    expect(res.html).not.toContain('Модель:')
   })
 })
 
-describe('the answer states the result read back from the session', () => {
-  test('/cc effort high right after /cc model sonnet', async () => {
+describe('typed only into a free Claude Code', () => {
+  test('Claude Code is gone and left its box and footer above the shell: no key', async () => {
     const r = rig()
-    r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
-    r.term.afterWindow = { answer: `Set model to Sonnet 5.6 ${SAVED}` }
+    r.term.processes = 'Ss+  -zsh\n'
+    const res = await r.run('effort high')
+    expect(r.term.keys).toEqual([])
+    expect(res.status).toBe('blocked')
+    expect(res.html).toContain('не вижу, что в терминале сейчас работает Claude Code')
+  })
+
+  test('copy mode of tmux, an unreadable process list, a footer without the box: no key', async () => {
+    const copy = rig()
+    copy.term.copyMode = true
+    const blind = rig()
+    blind.term.processes = ''
+    const boxless = rig()
+    boxless.term.text = () => 'some text\n  ? for shortcuts'
+    for (const r of [copy, blind, boxless]) {
+      expect((await r.run('effort high')).status).toBe('blocked')
+      expect(r.term.keys).toEqual([])
+    }
+  })
+
+  test('a window opens between the text and Enter: no Enter, the window is shown', async () => {
+    const r = rig()
+    r.term.onKey = (key) => {
+      if (key === '/effort high') r.term.window = dialogBlock('permission')
+    }
+    const res = await r.run('effort high')
+    expect(r.term.keys).toEqual(['C-u', '/effort high'])
+    expect(res.status).toBe('blocked')
+    expect(res.html).toContain('ждёт ответа в открытом окне')
+  })
+
+  test('Claude Code exits between the text and Enter: no Enter and no other key', async () => {
+    const r = rig()
+    r.term.onKey = (key) => {
+      if (key === '/effort high') r.term.processes = 'Ss+  -zsh\n'
+    }
+    const res = await r.run('effort high')
+    expect(r.term.keys).toEqual(['C-u', '/effort high'])
+    expect(res.html).toContain('мог остаться')
+  })
+
+  test('the session starts to work, or the box holds other text: the draft is wiped, no Enter', async () => {
+    const busy = rig()
+    busy.term.onKey = (key) => {
+      if (key === '/effort high') busy.term.above.push('✳ Working… (esc to interrupt)')
+    }
+    expect((await busy.run('effort high')).html).toContain('она работает')
+    const foreign = rig()
+    foreign.term.onKey = (key) => {
+      if (key === '/effort high') foreign.term.draft = 'words of a person /effort high'
+    }
+    expect((await foreign.run('effort high')).status).toBe('blocked')
+    for (const r of [busy, foreign]) expect(r.term.keys).toEqual(['C-u', '/effort high', 'C-u'])
+  })
+
+  test('a key from elsewhere waits until Enter is in', async () => {
+    const r = rig()
     r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
-    // Both sent at once: the second waits for the first.
+    let esc: Promise<unknown> | undefined
+    r.term.onKey = (key) => {
+      if (key === '/effort high') esc = sendNamedKey(r.pane.target, 'Escape', r.term.exec)
+    }
+    await r.run('effort high')
+    await esc
+    expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter', 'Escape'])
+  })
+
+  test('which process lists show Claude Code in front', () => {
+    for (const list of ['Ss+  claude', 'S+   bash\nS+   claude', 'R+   /Users/a b/.local/share/claude/versions/2.1.354']) {
+      expect([list, claudeInForeground(list)]).toEqual([list, true])
+    }
+    // Stopped with Ctrl-Z, in the background, only its helpers left, a file of that name.
+    for (const list of ['Ss+  -zsh\nT    claude', 'Ss+  zsh\nS    claude', 'S+   node\nS+   bun', 'S+   less claude', '']) {
+      expect([list, claudeInForeground(list)]).toEqual([list, false])
+    }
+  })
+})
+
+describe('the wait for the result holds nobody', () => {
+  test('/cc and its button give the update back at once; /stop gets through meanwhile', async () => {
+    const r = rig()
+    let release = (): void => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // The pauses while typing are shorter; the first pause of the wait hangs.
+    r.pane.sleep = async (ms) => {
+      if (ms === 300) await gate
+    }
+    r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
+    const sent: string[] = []
+    const ctx = ctxFor(r, (text) => sent.push(text))
+    await executeOobResult(await handleOobCommand(parseOobCommand('/cc effort high')!, ctx), ctx, undefined as never)
+    const { target, ...seams } = r.pane
+    startCcmdCallback(
+      { callbackQuery: { data: 'ccmd:model' }, from: { id: OWNER }, chatId: CHAT, answerCallbackQuery: async () => {} },
+      { allowedUserIds: [OWNER], tmuxKeysTarget: target, log: quietLog(), ...seams },
+    )
+    await Bun.sleep(20)
+    // The second command waits for the first one's result.
+    expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter'])
+    await sendNamedKey(target, 'Escape', r.term.exec)
+    expect(r.term.keys.at(-1)).toBe('Escape')
+    expect(sent).toEqual([])
+    r.term.reactions.set('/model', { window: dialogBlock('model') })
+    release()
+    await Bun.sleep(20)
+    expect(sent.join()).toContain('Усилие: high')
+    expect(r.term.keys).toContain('/model')
+  })
+
+  test('a button whose handler throws still gets an answer', async () => {
+    const toasts: string[] = []
+    startCcmdCallback(
+      {
+        callbackQuery: { data: 'ccmd:context' },
+        from: { id: OWNER },
+        answerCallbackQuery: async ({ text }) => {
+          toasts.push(text)
+        },
+      },
+      {
+        allowedUserIds: [OWNER],
+        tmuxKeysTarget: { paneTarget: '%throws' },
+        log: quietLog(),
+        captureExec: async () => {
+          throw new Error('boom')
+        },
+      },
+    )
+    await Bun.sleep(5)
+    expect(toasts).toEqual(['ошибка'])
+  })
+
+  // A hung call lasts as long as it is allowed to.
+  const hang = (r: Rig): NonNullable<SessionPane['captureExec']> => async (_args, o) => {
+    r.clock.now += o?.timeoutMs ?? 5000
+    return { exitCode: 1, stdout: '', stderr: 'timed out' }
+  }
+
+  test('tmux stops answering after Enter: one deadline of 10 s for everything', async () => {
+    const r = rig()
+    const start = r.clock.now
+    const hung = hang(r)
+    r.pane.captureExec = (args, o) => (r.term.keys.includes('Enter') ? hung(args, o) : r.term.captureExec(args))
+    expect((await r.run('effort high')).status).toBe('unconfirmed')
+    expect(r.clock.now - start).toBeLessThanOrEqual(10_000)
+  })
+
+  test('tmux does not answer at all: given up after one short call, nothing typed', async () => {
+    const r = rig()
+    const start = r.clock.now
+    r.pane.captureExec = hang(r)
+    expect((await r.run('effort high')).status).toBe('blocked')
+    expect(r.term.keys).toEqual([])
+    expect(r.clock.now - start).toBeLessThanOrEqual(2000)
+  })
+})
+
+describe('the screen is shown only to its recipient', () => {
+  test('a window in the way, a window that opens, an answer: others get a general status', async () => {
+    const blocked = rig()
+    blocked.term.window = dialogBlock('permissions')
+    const opened = rig({ dialogs: PICKERS })
+    opened.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
+    const answered = rig()
+    answered.term.reactions.set('/model sonnet', { answer: 'Model is locked by the policy of Acme' })
+    const all = [
+      await blocked.run('effort high', '555'),
+      await opened.run('model sonnet', '555'),
+      await answered.run('model sonnet', '555'),
+    ]
+    expect(all.map((x) => x.status)).toEqual(['blocked', 'waiting', 'done'])
+    for (const res of all) {
+      expect(res.html).toContain('только в личном чате владельца')
+      expect(res.html).not.toMatch(/Add a new rule|Sonnet 5\.6|Switch model|Acme/)
+      expect(res.keyboard).toBeUndefined()
+      expect(res.onDelivered).toBeUndefined()
+    }
+    expect(opened.sent).toEqual([])
+  })
+
+  test('no verified owner: nobody sees it', async () => {
+    const r = rig()
+    r.pane.recipient = null
+    r.term.window = dialogBlock('permissions')
+    expect((await r.run('effort high')).html).not.toContain('Add a new rule')
+  })
+})
+
+describe('a window shown as text counts as shown only once Telegram took the message', () => {
+  for (const delivered of [true, false]) {
+    test(delivered ? 'delivered: the watchdog adds nothing' : 'not delivered: the watchdog sends its usual message', async () => {
+      const r = rig({ dialogs: { watchdog: { enabled: true }, relay: { enabled: false } } })
+      r.term.window = dialogBlock('permissions')
+      const ctx = ctxFor(r, () => {
+        if (!delivered) throw new Error('telegram is away')
+      })
+      await executeOobResult(await handleOobCommand(parseOobCommand('/cc effort high')!, ctx), ctx, undefined as never)
+      await Bun.sleep(10)
+      for (let i = 0; i < 20; i++) {
+        await r.watch!.watchdog.tick()
+        r.clock.now += 5000
+      }
+      expect(r.sent).toHaveLength(delivered ? 0 : 1)
+    })
+  }
+})
+
+describe('the answer states the result read back from the session', () => {
+  test('no window: the result alone', async () => {
+    const r = rig()
+    r.term.reactions.set('/model sonnet', { answer: 'Set model to Sonnet 5.6 for this session only' })
+    const res = await r.run('model sonnet')
+    expect(res.status).toBe('done')
+    expect(res.html).toContain('Модель: Sonnet 5.6')
+    expect(res.html).toContain('Только для этой сессии')
+  })
+
+  test('two commands at once: the second waits for the first, each has its own result', async () => {
+    const r = rig()
+    r.term.reactions.set('/model sonnet', { answer: `Set model to Sonnet 5.6 ${SAVED}` })
+    r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
     const [model, effort] = await Promise.all([r.run('model sonnet'), r.run('effort high')])
     expect(model.html).toContain('Модель: Sonnet 5.6')
     expect(effort.html).toContain('Усилие: high')
-    expect(r.term.answered).toEqual(['Switch model?'])
+    expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter', 'C-u', '/effort high', 'Enter'])
   })
 
-  test('nothing on the screen: sent, the result is not visible, no claim of success', async () => {
+  test('nothing on the screen: a status of its own, no claim of success', async () => {
     for (const line of ['model sonnet', 'effort high']) {
-      const r = rig()
-      const res = await r.run(line)
+      const res = await rig().run(line)
+      expect(res.status).toBe('unconfirmed')
+      expect(res.toast).toContain('результата не видно')
       expect(res.html).toContain('отправлено в сессию')
       expect(res.html).toContain('не видно')
-      expect(res.html).not.toContain('Модель:')
-      expect(res.html).not.toContain('Усилие:')
+      expect(res.html).not.toMatch(/Модель:|Усилие:/)
     }
   })
 
@@ -247,9 +438,37 @@ describe('the answer states the result read back from the session', () => {
     const r = rig()
     r.term.above.push('❯ /effort high', `  ⎿  ${EFFORT_HIGH}`)
     // The new command never got through: the screen stays as it was.
-    r.term.exec = async () => ({ exitCode: 0, stderr: '' })
-    r.pane.exec = r.term.exec
-    expect((await r.run('effort high')).html).toContain('не видно')
+    r.pane.exec = async (args) => (args.at(-1) === 'Enter' ? { exitCode: 0, stderr: '' } : r.term.exec(args))
+    expect((await r.run('effort high')).status).toBe('unconfirmed')
+  })
+
+  for (const keepsHistory of [true, false]) {
+    test(`the new echo pushes the old one off the screen, ${keepsHistory ? 'into' : 'without'} the history of tmux`, async () => {
+      const r = rig()
+      r.term.above = ['● one', '● two', '❯ /effort high', `  ⎿  ${EFFORT_HIGH}`, '● three', '● four', '● five']
+      // Exactly one echo is on the screen before and after.
+      r.term.rows = 10
+      r.term.keepsHistory = keepsHistory
+      r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
+      expect((await r.run('effort high')).html).toContain('Усилие: high')
+    })
+  }
+
+  test('a line of the old screen was redrawn meanwhile: the result is still found', async () => {
+    const r = rig()
+    r.term.above.push('❯ hello', '● hi', '✻ Worked for 5s')
+    r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
+    r.term.onKey = (key) => {
+      if (key === 'Enter') r.term.above = r.term.above.filter((l) => !l.startsWith('✻'))
+    }
+    expect((await r.run('effort high')).html).toContain('Усилие: high')
+  })
+
+  test('a pane narrower than 40 columns', async () => {
+    const r = rig()
+    r.term.rule = '─'.repeat(34)
+    r.term.reactions.set('/effort high', { answer: 'Set effort level to high (this\n     session only)' })
+    expect((await r.run('effort high')).html).toContain('Усилие: high')
   })
 
   test('a refusal comes in the words of the session, secrets hidden', async () => {
@@ -278,7 +497,7 @@ describe('the session waits on another window', () => {
     expect(res.html).toContain('ждёт ответа в открытом окне')
     expect(res.html).toContain('Add a new rule')
     expect(`${res.html} ${res.toast}`).not.toMatch(/dialog/i)
-    expect(res.keyboard!.inline_keyboard.flat().map((b) => b.callback_data)).toContain('kkey:enter')
+    expect(keypad(res)).toContain('kkey:enter')
   })
 
   test('a known window comes with its own buttons, and only one message has them', async () => {
@@ -301,21 +520,11 @@ describe('the session waits on another window', () => {
     expect(r.edits.at(-1)).toContain('в новом сообщении ниже')
   })
 
-  test('the buttons go to the owner chat only: another allowed chat gets the text', async () => {
-    const r = rig({ dialogs: PICKERS })
-    r.term.above.push('❯ /model')
-    r.term.window = switchBlock('Sonnet 5.6')
-    const res = await r.run('effort high', '555')
-    expect(r.sent).toEqual([])
-    expect(res.keyboard).toBeDefined()
-  })
-
   test('the watchdog does not touch the pane while a command drives it', async () => {
     const r = rig({ dialogs: PICKERS })
-    r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
-    r.term.afterWindow = { answer: `Set model to Sonnet 5.6 ${SAVED}` }
+    r.term.reactions.set('/model sonnet', { window: dialogBlock('permission') })
     r.pane.sleep = async () => {
-      r.clock.now += 5000
+      r.clock.now += 1000
       await r.watch!.watchdog.tick()
     }
     await r.run('model sonnet')
@@ -324,15 +533,12 @@ describe('the session waits on another window', () => {
 })
 
 describe('a choice by buttons', () => {
-  const ctxFor = (r: ReturnType<typeof rig>): OobContext =>
-    ({ chatId: CHAT, senderId: CHAT, log: quietLog(), tmuxKeys: r.pane } as unknown as OobContext)
-
   for (const name of ['model', 'effort'] as const) {
     test(`/cc ${name} without a name: the picker as buttons, no words around it`, async () => {
       const r = rig({ dialogs: PICKERS })
       r.term.reactions.set(`/${name}`, { window: dialogBlock(name) })
       const res = await handleOobCommand(parseOobCommand(`/cc ${name}`)!, ctxFor(r))
-      expect(res.replyToTelegram).toBeUndefined()
+      expect(await res.later).toMatchObject({ status: 'done', html: '' })
       expect(r.sent).toHaveLength(1)
       expect(r.sent[0]!.buttons.join(' ')).toContain(name === 'model' ? 'Sonnet 5.6' : 'high')
       expect(r.term.answered).toEqual([])
@@ -341,30 +547,7 @@ describe('a choice by buttons', () => {
     test(`the ${name} button of the panel does the same`, async () => {
       const r = rig({ dialogs: PICKERS })
       r.term.reactions.set(`/${name}`, { window: dialogBlock(name) })
-      const toasts: string[] = []
-      const replies: string[] = []
-      await handleCcmdCallback(
-        {
-          callbackQuery: { data: `ccmd:${name}` },
-          from: { id: OWNER },
-          chatId: CHAT,
-          answerCallbackQuery: async ({ text }) => {
-            toasts.push(text)
-          },
-        },
-        {
-          allowedUserIds: [OWNER],
-          tmuxKeysTarget: r.pane.target,
-          log: quietLog(),
-          exec: r.pane.exec,
-          captureExec: r.pane.captureExec,
-          sleep: r.pane.sleep,
-          windows: r.watch!,
-          sendReply: async (_chat, html) => {
-            replies.push(html)
-          },
-        },
-      )
+      const { toasts, replies } = await tap(r, name, CHAT)
       expect(toasts).toEqual(['открываю выбор'])
       expect(r.sent).toHaveLength(1)
       expect(replies).toEqual([])
@@ -374,44 +557,49 @@ describe('a choice by buttons', () => {
   test('without the option buttons the picker comes as text with the keypad', async () => {
     const r = rig()
     r.term.reactions.set('/model', { window: dialogBlock('model') })
-    const res = await handleOobCommand(parseOobCommand('/cc model')!, ctxFor(r))
-    expect(res.replyToTelegram!.text).toContain('Sonnet 5.6')
-    expect(res.replyToTelegram!.inlineKeyboard).toBeDefined()
+    const res = await r.run('model')
+    expect(res.html).toContain('Sonnet 5.6')
+    expect(res.keyboard).toBeDefined()
   })
 
   test('the screen is never shown outside the private chat of the person who tapped', async () => {
     const r = rig()
     r.term.window = dialogBlock('permissions')
-    const replies: string[] = []
-    const toasts: string[] = []
-    await handleCcmdCallback(
-      {
-        callbackQuery: { data: 'ccmd:model' },
-        from: { id: OWNER },
-        chatId: '-100500',
-        answerCallbackQuery: async ({ text }) => {
-          toasts.push(text)
-        },
-      },
-      {
-        allowedUserIds: [OWNER],
-        tmuxKeysTarget: r.pane.target,
-        log: quietLog(),
-        exec: r.pane.exec,
-        captureExec: r.pane.captureExec,
-        sleep: r.pane.sleep,
-        sendReply: async (_chat, html) => {
-          replies.push(html)
-        },
-      },
-    )
+    const { toasts, replies } = await tap(r, 'model', '-100500')
     expect(replies).toEqual([])
     expect(toasts[0]).toContain('сессия не готова')
   })
 })
 
+async function tap(r: Rig, name: string, chatId: string): Promise<{ toasts: string[]; replies: string[] }> {
+  const toasts: string[] = []
+  const replies: string[] = []
+  const { target, ...seams } = r.pane
+  await handleCcmdCallback(
+    {
+      callbackQuery: { data: `ccmd:${name}` },
+      from: { id: OWNER },
+      chatId,
+      answerCallbackQuery: async ({ text }) => {
+        toasts.push(text)
+      },
+    },
+    {
+      allowedUserIds: [OWNER],
+      tmuxKeysTarget: target,
+      log: quietLog(),
+      ...seams,
+      sendReply: async (_chat, html) => {
+        replies.push(html)
+      },
+    },
+  )
+  return { toasts, replies }
+}
+
 test('the fixture of a free session is taken as free', async () => {
   const r = rig()
-  r.pane.captureExec = async () => ({ exitCode: 0, stdout: screen('idle'), stderr: '' })
-  expect((await r.run('effort high')).status).toBe('done')
+  r.term.text = () => screen('idle').replace(/^❯[ \u00a0]*$/m, `❯\u00a0${r.term.draft}`)
+  await r.run('effort high')
+  expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter'])
 })

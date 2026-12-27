@@ -10,19 +10,11 @@ import {
   type CcmdCallbackDeps,
 } from '../../src/telegram/cc-panel-ui.js'
 import type { Logger } from '../../src/log.js'
+import { busyBox, fakePane, idleBox } from '../dialogs/helpers.js'
 
 const log = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger
 const ALLOWED = [164795011]
 const PANE = { paneTarget: '%1', socketPath: '/tmp/s' }
-
-// A minimal idle composer — IT2-1 now probes the pane before the sendSlashCommand
-// fall-through, so the send-path fakes must serve an idle snapshot to proceed.
-const IDLE_PROBE = [
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-  '  ? for shortcuts',
-].join('\n')
 
 function makeCtx(data: string, fromId: number | undefined): {
   ctx: CcmdCallbackContext
@@ -39,20 +31,9 @@ function makeCtx(data: string, fromId: number | undefined): {
   return { ctx, answers }
 }
 
-function capturingExec(): { calls: string[][]; deps: CcmdCallbackDeps } {
-  const calls: string[][] = []
-  const deps: CcmdCallbackDeps = {
-    allowedUserIds: ALLOWED,
-    tmuxKeysTarget: PANE,
-    log,
-    exec: async (args) => {
-      calls.push([...args])
-      return { exitCode: 0, stderr: '' }
-    },
-    // IT2-1: the non-control send path now probes the pane first; serve idle.
-    captureExec: async () => ({ exitCode: 0, stdout: IDLE_PROBE, stderr: '' }),
-  }
-  return { calls, deps }
+function capturingExec(draw = idleBox): { calls: string[][]; deps: CcmdCallbackDeps } {
+  const { calls, ...pane } = fakePane(draw)
+  return { calls, deps: { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, ...pane } }
 }
 
 describe('parseCcmdCallback', () => {
@@ -104,15 +85,14 @@ describe('handleCcmdCallback', () => {
   })
 
   test('authorized + valid command types /<name> into pane', async () => {
-    // Use a non-control command (`context`) — the simple sendSlashCommand path.
+    // Use a non-control command (`context`): typed by session-command.ts.
     // (compact/clear have their own state-aware routing, covered separately.)
     const { calls, deps } = capturingExec()
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}context`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
-    // sendSlashCommand: C-u clear, then literal text, then Enter
-    expect(calls.some((c) => c.includes('/context'))).toBe(true)
-    expect(calls.some((c) => c.includes('C-u'))).toBe(true)
-    expect(answers[0]).toContain('выполнено')
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['C-u', '/context', 'Enter'])
+    // Entered, but nobody looked at what came of it.
+    expect(answers[0]).toBe('отправлено: /context')
   })
 
   test('authorized + unknown command: toast, NO command typed', async () => {
@@ -143,7 +123,7 @@ describe('handleCcmdCallback', () => {
 // ─────────────────────────────────────────────────────────────────────
 // Control-command routing (task 6): `clear` and `compact` go through the
 // state-aware sendControlCommand (probe → interrupt → confirm), while every
-// other panel command stays on sendSlashCommand. We prove the split by
+// other panel command goes through runSessionCommand. We prove the split by
 // scripting capture-pane snapshots for the control path and asserting the
 // send-keys / capture-pane calls.
 // ─────────────────────────────────────────────────────────────────────
@@ -282,18 +262,6 @@ describe('handleCcmdCallback control routing', () => {
     expect(answers[0]).toContain('не выполнено: агент занят')
   })
 
-  // IT2-1: the non-control `context` button now PROBES the pane (an idle gate)
-  // before the sendSlashCommand path — one capture-pane, then the send at idle.
-  test('non-control command (context) probes idle, then sends via sendSlashCommand', async () => {
-    const { sends, captures, deps } = controlDeps([IDLE])
-    const { ctx, answers } = makeCtx(`${CCMD_PREFIX}context`, ALLOWED[0]!)
-    await handleCcmdCallback(ctx, deps)
-    // Exactly one probe (the idle gate), then the /context send.
-    expect(captures.length).toBe(1)
-    expect(sends.some((c) => c.includes('/context'))).toBe(true)
-    expect(answers[0]).toContain('выполнено: /context')
-  })
-
   // IT2-1: a non-control button tapped while a permission dialog is OPEN must NOT
   // blind-fire — the trailing Enter would approve the dialog. Refuse, send nothing.
   test('non-control command (status) on a DIALOG pane refuses, types NOTHING', async () => {
@@ -302,7 +270,7 @@ describe('handleCcmdCallback control routing', () => {
       '│ ❯ 1. Yes                       │',
       '│   2. No                        │',
     ].join('\n')
-    const { sends, deps } = controlDeps([dialog])
+    const { calls: sends, deps } = capturingExec(() => dialog)
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}status`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
     expect(sends.length).toBe(0) // never typed into an open dialog
@@ -314,7 +282,7 @@ describe('handleCcmdCallback control routing', () => {
   // IT2-1: likewise a BUSY pane refuses (the command would be queued behind a
   // running tool), rather than blind-firing.
   test('non-control command (context) on a BUSY pane refuses, types NOTHING', async () => {
-    const { sends, deps } = controlDeps([BUSY])
+    const { calls: sends, deps } = capturingExec(busyBox)
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}context`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
     expect(sends.length).toBe(0)

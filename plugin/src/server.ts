@@ -33,6 +33,7 @@ import {
   resolveGuestModeEnabled,
   resolveHudEnabled,
   resolveLiveProgressConfig,
+  resolveDisplayRecipient,
   resolveOwnerChatIds,
   type AppConfig,
   type StatePaths,
@@ -112,7 +113,7 @@ import { botCommands } from './commands/oob.js'
 import type { TmuxKeysTarget } from './commands/keys.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
 import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
-import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
+import { startCcmdCallback } from './telegram/cc-panel-ui.js'
 import { handleNewqCallback } from './telegram/newq-confirm-ui.js'
 import { registerOwnerScopedCommands } from './telegram/command-scope.js'
 import { startWebhookServer, type WebhookServerHandle } from './webhook/server.js'
@@ -506,6 +507,8 @@ const livePhrase = new LivePhrase({
     || askUserQuestionRelay.pendingCount() > 0
     || dialogWatch?.waitsForPerson() === true,
 })
+// The one chat that may see what is on the session's screen; null = nobody.
+const displayRecipient = resolveDisplayRecipient(config).chat
 // Where the live phrase is on, no other surface shows the same work.
 const muted = (chatId: string): boolean => livePhrase.owns(chatId)
 
@@ -1015,50 +1018,38 @@ bot.on('callback_query:data', async ctx => {
   // `/<name>` into the pane and submits — identical to typing `/cc <name>`.
   // Never mutates the keyboard message — the owner taps it repeatedly.
   if (data.startsWith('ccmd:')) {
-    try {
-      await handleCcmdCallback(
-        {
-          callbackQuery: { data },
-          from: { id: ctx.from?.id },
-          ...(ctx.chat?.id !== undefined ? { chatId: String(ctx.chat.id) } : {}),
-          answerCallbackQuery: async arg => {
-            await ctx.answerCallbackQuery(arg)
-          },
+    startCcmdCallback(
+      {
+        callbackQuery: { data },
+        from: { id: ctx.from?.id },
+        ...(ctx.chat?.id !== undefined ? { chatId: String(ctx.chat.id) } : {}),
+        answerCallbackQuery: async arg => {
+          await ctx.answerCallbackQuery(arg)
         },
-        {
-          allowedUserIds: config.allowed_user_ids,
-          log,
-          ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
-          // FIX-7: destructive `clear` posts the /new confirm card (fresh
-          // message through the safe-wrapped api), never a one-tap clear.
-          sendConfirmCard: async (chatId, text, keyboard) => {
-            await telegramApi.sendMessage(chatId, text, {
-              parse_mode: 'HTML',
-              reply_markup: keyboard,
-            })
-          },
-          sendReply: async (chatId, html, keyboard) => {
-            await telegramApi.sendMessage(chatId, html, {
-              parse_mode: 'HTML',
-              ...(keyboard !== undefined ? { reply_markup: keyboard } : {}),
-            })
-          },
-          secrets: apiSecrets,
-          ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
+      },
+      {
+        allowedUserIds: config.allowed_user_ids,
+        log,
+        ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
+        // FIX-7: destructive `clear` posts the /new confirm card (fresh
+        // message through the safe-wrapped api), never a one-tap clear.
+        sendConfirmCard: async (chatId, text, keyboard) => {
+          await telegramApi.sendMessage(chatId, text, {
+            parse_mode: 'HTML',
+            reply_markup: keyboard,
+          })
         },
-      )
-    } catch (err) {
-      log.error('ccmd callback_query handler threw', {
-        error: err instanceof Error ? err.message : String(err),
-      })
-      try {
-        await ctx.answerCallbackQuery({ text: 'ошибка' })
-      } catch (ackErr) {
-        log.warn('ccmd error-ack answerCallbackQuery failed', {
-          error: ackErr instanceof Error ? ackErr.message : String(ackErr),
-        })
-      }
-    }
+        sendReply: async (chatId, html, keyboard) => {
+          await telegramApi.sendMessage(chatId, html, {
+            parse_mode: 'HTML',
+            ...(keyboard !== undefined ? { reply_markup: keyboard } : {}),
+          })
+        },
+        secrets: apiSecrets,
+        recipient: displayRecipient,
+        ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
+      },
+    )
     return
   }
   // /new confirm card (newq:*) — one-tap-with-confirm clear of the session
@@ -1483,6 +1474,7 @@ const handlerDeps: HandlerDeps = {
     ? {
         tmuxKeys: {
           target: tmuxKeysTarget,
+          recipient: displayRecipient,
           secrets: apiSecrets,
           ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
         },

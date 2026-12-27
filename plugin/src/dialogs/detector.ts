@@ -68,8 +68,6 @@ export interface MenuDialog {
   risk: DialogRisk
   /** Esc leaves the dialog and changes nothing. */
   escCloses: boolean
-  /** «Switch model?» only: the model it names, and what stands after `/model` above it. */
-  modelSwitch?: { model: string; asked: string }
   /** The dialog as printed, to be redacted before it leaves the process. */
   text: string
   fingerprint: string
@@ -137,6 +135,18 @@ function splitScreen(text: string): Screen {
     ruleWidth: last === -1 ? 0 : lines[last]!.length,
     composer,
   }
+}
+
+// The input box of Claude Code: the last two rules drawn from column 0 with the
+// prompt under the first one. Null when it is not on the screen. Unlike the
+// dialogs it is looked for in a pane of any width.
+export function inputBox(text: string): { above: string[]; draft: string[] } | null {
+  const lines = text.split('\n').map((l) => l.replace(/\s+$/, ''))
+  const rules = lines.flatMap((l, i) => (/^─{10,}$/.test(l) ? [i] : []))
+  if (rules.length < 2) return null
+  const top = rules[rules.length - 2]!
+  const draft = lines.slice(top + 1, rules[rules.length - 1]!)
+  return draft.length > 0 && PROMPT_RE.test(draft[0]!) ? { above: lines.slice(0, top), draft } : null
 }
 
 // One line; the UI cuts it to the button width after the secrets are hidden.
@@ -214,45 +224,64 @@ function matchModelPicker(s: Screen): Draft | null {
 
 // ── «Switch model?» ─────────────────────────────────────────────────────
 
-// The other subtitle this window can have, «A PreModelSwitch hook asked you to
-// confirm», is a question of somebody's hook in words of its own: not matched.
-const SWITCH_SUBTITLE = 'Your next response will be slower and use more tokens'
-const SWITCH_BODY_RE =
-  /^This conversation is cached for the current model\. Switching to (\S.{0,60}) means the full history gets re-read\.$/
+const SWITCH_CACHED =
+  /^Your next response will be slower and use more tokens This conversation is cached for the current model\. Switching to (\S.{0,60}) means the full history gets re-read\.$/
+// The other subtitle: the window was raised by somebody's hook, and what
+// follows are the hook's own words. They are shown, never interpreted.
+const SWITCH_HOOK = /^A PreModelSwitch hook asked you to confirm\b[.:]?\s*(.*)$/
 const SWITCH_FOOTER = 'enter to confirm · esc to cancel'
+const MAX_HOOK_WORDS = 600
 
+// A narrow pane breaks any line of this window, so each part is joined first.
 function matchModelSwitch(s: Screen): Draft | null {
-  const c = s.content
-  const echo = /^❯[ \u00a0]\/model(?:[ \u00a0]+(\S.*))?$/.exec(lastNonBlank(s.above))
-  if (c.length < 6 || !echo) return null
-  if (c[0]!.trim() !== 'Switch model?' || c[1]!.trim() !== SWITCH_SUBTITLE) return null
-  if (c[c.length - 1]!.trim().toLowerCase() !== SWITCH_FOOTER) return null
-  // A narrow pane breaks the sentence over several lines.
-  const body = SWITCH_BODY_RE.exec(c.slice(2, -3).map((l) => l.trim()).join(' '))
-  if (!body) return null
-  const model = body[1]!
-  const wanted = [`Yes, switch to ${model}`, 'No, go back']
+  const c = s.content.map((l) => l.trim())
+  if (c.length < 5 || !/^❯[ \u00a0]\/model(?:[ \u00a0]+\S.*)?$/.test(lastNonBlank(s.above))) return null
+  if (c[0] !== 'Switch model?' || c[c.length - 1]!.toLowerCase() !== SWITCH_FOOTER) return null
+  const rows = c.slice(1, -1)
+  const first = rows.findIndex((l) => /^(?:❯\s+)?1\.\s/.test(l))
+  if (first < 1) return null
+
+  const found: string[] = []
   let cursor = -1
-  for (const [i, line] of c.slice(-3, -1).entries()) {
-    const m = /^\s*(❯\s+)?(\d)\.\s+(\S.*)$/.exec(line)
-    if (!m || Number(m[2]) !== i + 1 || m[3] !== wanted[i]) return null
-    if (m[1] === undefined) continue
-    if (cursor !== -1) return null
-    cursor = i
+  for (const row of rows.slice(first)) {
+    const m = /^(❯\s+)?(\d)\.\s+(\S.*)$/.exec(row)
+    if (!m) {
+      // The rest of an option that did not fit in one line.
+      if (row.startsWith('❯')) return null
+      found[found.length - 1] += ` ${row}`
+      continue
+    }
+    if (Number(m[2]) !== found.length + 1) return null
+    if (m[1] !== undefined) {
+      if (cursor !== -1) return null
+      cursor = found.length
+    }
+    found.push(m[3]!)
   }
-  if (cursor === -1) return null
+  const [yes, no] = found
+  const model = /^Yes, switch to (\S.{0,60})$/.exec(yes ?? '')?.[1]
+  if (found.length !== 2 || yes === undefined || model === undefined || no !== 'No, go back' || cursor === -1) return null
+
+  const words = rows.slice(0, first).join(' ')
+  const cached = SWITCH_CACHED.exec(words)
+  const hook = SWITCH_HOOK.exec(words)
+  if (cached ? cached[1] !== model : hook === null) return null
+  const said = hook?.[1] ?? ''
+  if (said.length > MAX_HOOK_WORDS) return null
   return {
     signature: 'model-switch',
-    question: `Сменить модель на ${model}? Весь разговор прочитается заново: следующий ответ будет медленнее и потратит больше токенов.`,
+    question: cached
+      ? `Сменить модель на ${model}? Весь разговор прочитается заново: следующий ответ будет медленнее и потратит больше токенов.`
+      : `Сменить модель на ${model}? Подтвердить просит хук PreModelSwitch.`,
+    ...(said !== '' ? { detail: said } : {}),
     options: [
-      { label: `Да, включить ${model}`, raw: wanted[0]! },
-      { label: 'Нет, оставить как есть', raw: wanted[1]! },
+      { label: `Да, включить ${model}`, raw: yes },
+      { label: 'Нет, оставить как есть', raw: no },
     ],
     cursor,
     axis: 'vertical',
     risk: 'neutral',
     escCloses: true,
-    modelSwitch: { model, asked: echo[1] ?? '' },
   }
 }
 

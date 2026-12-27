@@ -6,6 +6,8 @@ import { describe, expect, test } from 'bun:test'
 import type { LivePhraseDeps } from '../../src/status/live-phrase.js'
 import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-telegram-api.js'
 import type { TelegramApi } from '../../src/channel/tools.js'
+import { toActivityEvent, type ActivityStatusEvent } from '../../src/hooks/claude-events.js'
+import type { ClaudeHookPayload } from '../../src/schemas.js'
 import { GROUP, OWNER, flood, silentLog, toolEnd, toolStart } from './helpers/live-rig.js'
 import { PhraseApi, makePhraseRig, prompt, stop } from './helpers/phrase-rig.js'
 import { FakeClock } from './helpers/live-rig.js'
@@ -121,6 +123,47 @@ describe('stop', () => {
     expect(await again.during(20_000)).toBe(0)
   })
 
+  // The hooks as the webhook maps them: an end of the session is not an end of a turn.
+  const hook = (session_id: string, rest: Record<string, unknown>): ActivityStatusEvent =>
+    toActivityEvent({ chatId: OWNER, session_id, transcript_path: '/t', cwd: '/', ...rest } as unknown as ClaudeHookPayload)
+  const bash = { tool_name: 'Bash', tool_use_id: 'u1', tool_input: {} }
+
+  test('the session ends while a message waits for its turn', async () => {
+    const r = rig()
+    r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'SessionStart' }))
+    r.phrase.onQuestion(OWNER, 1)
+    r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'SessionEnd' }))
+    expect(await r.during(20_000)).toBe(0)
+    expect(r.api.visible()).toEqual([])
+  })
+
+  test('a late hook of the old session after SessionStart of a new one brings nothing back', async () => {
+    for (const ended of [true, false]) {
+      const r = rig()
+      r.phrase.onQuestion(OWNER, 1)
+      r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'UserPromptSubmit' }))
+      if (ended) r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'SessionEnd' }))
+      r.phrase.handleEvent(OWNER, hook('s2', { hook_event_name: 'SessionStart' }))
+      r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'PostToolUse', ...bash }))
+      r.phrase.handleDisplayText(OWNER, { sessionId: 's1' })
+      expect(await r.during(20_000)).toBe(0)
+      // The new session works as ever, a late end of the old one means nothing.
+      r.phrase.onQuestion(OWNER, 2)
+      r.phrase.handleEvent(OWNER, hook('s2', { hook_event_name: 'UserPromptSubmit' }))
+      r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'SessionEnd' }))
+      expect(await r.during(8000)).toBe(2)
+    }
+  })
+
+  test('the same session compacted in the middle of a turn goes on', async () => {
+    const r = rig()
+    r.phrase.onQuestion(OWNER, 1)
+    r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'UserPromptSubmit' }))
+    r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'SessionStart', source: 'compact' }))
+    r.phrase.handleEvent(OWNER, hook('s1', { hook_event_name: 'PreToolUse', ...bash }))
+    expect(await r.during(8000)).toBe(2)
+  })
+
   test('shutdown', async () => {
     const r = await working()
     const stopped = r.phrase.stop()
@@ -208,5 +251,30 @@ describe('Telegram refuses', () => {
     // One 429 of the reply's own, repeated as ever: the reply is delivered.
     expect(tries).toEqual(['send', 'send'])
     expect(clock.t - at).toBeLessThan(5000)
+  })
+
+  test('skipped while a reply is on its way and until the budget of the chat is full again', async () => {
+    const clock = { t: 1_000_000 }
+    let actions = 0
+    let deliver = (): void => {}
+    const raw = {
+      sendChatAction: async () => {
+        actions++
+      },
+      sendMessage: () =>
+        new Promise((resolve) => {
+          deliver = () => resolve({ message_id: 1 })
+        }),
+    } as unknown as TelegramApi
+    const api = createRateLimitedTelegramApi(raw, silentLog, { now: () => clock.t })
+    const reply = api.sendMessage(OWNER, 'ответ', {})
+    await Bun.sleep(1)
+    await expect(api.sendChatAction(OWNER, 'typing')).rejects.toThrow('replies come first')
+    deliver()
+    await reply
+    await expect(api.sendChatAction(OWNER, 'typing')).rejects.toThrow('replies come first')
+    clock.t += 4000
+    await api.sendChatAction(OWNER, 'typing')
+    expect(actions).toBe(1)
   })
 })

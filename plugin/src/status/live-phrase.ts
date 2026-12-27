@@ -29,6 +29,9 @@
 // it does not come back after the final answer. It is quiet while the session
 // waits for the person, and ends after `ttl_ms` without an event.
 //
+// The end of the session ends everything, also a question whose turn has not
+// started. A late hook of a session that ended or was replaced means nothing.
+//
 // Telegram side
 //   * Every public method is synchronous and never throws. Each line has its
 //     own loop, one call at a time; whether the line is still wanted is checked
@@ -196,6 +199,8 @@ export class LivePhrase {
   private turn: Turn | null = null
   private lastTurn: Turn | null = null
   private readonly doneTurns = new Set<string>()
+  // The session the hooks spoke of last; `over` after its SessionEnd.
+  private session: { id: string; over: boolean } | null = null
 
   // The step: running tools in start order, and what is true between them.
   private running = new Map<string, { state: PhraseState; atMs: number }>()
@@ -308,6 +313,9 @@ export class LivePhrase {
   handleEvent(chatId: string, event: ActivityStatusEvent): void {
     this.guard('event', () => {
       if (!this.owns(chatId) || this.stopped) return
+      // Only a start and a prompt may bring in another session.
+      const opens = event.kind === 'session_start' || event.kind === 'reasoning'
+      if (!this.inSession(event.sessionId, opens)) return
       const turnId = 'turnId' in event ? event.turnId : undefined
       if ('subagent' in event && event.subagent === true) {
         // A helper's step is not the agent's step, but it proves the work goes on.
@@ -322,7 +330,8 @@ export class LivePhrase {
           this.startTurn(turnId)
           return
         case 'session_stop':
-          this.stopTurn(turnId)
+          if (event.sessionEnd === true) this.endSession()
+          else this.stopTurn(turnId)
           return
         case 'session_start':
           // The session was started again, or compacted in the middle of a turn.
@@ -348,9 +357,10 @@ export class LivePhrase {
   }
 
   /** Text the model shows (the MessageDisplay hook): it is writing. The text itself is not read. */
-  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void {
+  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string; sessionId?: string }): void {
     this.guard('text', () => {
-      if (!this.owns(chatId) || this.stopped || chunk.subagent === true || !this.isCurrent(chunk.turnId)) return
+      if (!this.owns(chatId) || this.stopped || chunk.subagent === true) return
+      if (!this.inSession(chunk.sessionId, false) || !this.isCurrent(chunk.turnId)) return
       this.adoptTurn(chunk.turnId)
       this.between = 'writing'
       this.touch()
@@ -387,6 +397,35 @@ export class LivePhrase {
     })
     await Promise.race([this.settled(), deadline])
     if (timer !== undefined) this.clearTimer(timer)
+  }
+
+  // ───── the session ─────
+
+  // May an event of this session be heard? One that opens a session (`opens`)
+  // makes it the current one; any other is heard only from the current one.
+  private inSession(id: string | undefined, opens: boolean): boolean {
+    if (id === undefined) return true
+    if (this.session?.id === id) {
+      if (opens) this.session.over = false
+      return !this.session.over
+    }
+    if (this.session !== null && !opens) return false
+    // Replaced without a SessionEnd: its turn is over. A question no turn took
+    // yet may still reach the new session.
+    if (this.session !== null && !this.session.over) {
+      this.endTurn()
+      this.takeOff((q) => q.turn !== null)
+      this.typingPause(this.open.length > 0 ? 'quiet' : 'off')
+    }
+    this.session = { id, over: false }
+    return true
+  }
+
+  private endSession(): void {
+    if (this.session !== null) this.session.over = true
+    this.endTurn()
+    this.takeOff(() => true)
+    this.typingPause('off')
   }
 
   // ───── questions and turns ─────

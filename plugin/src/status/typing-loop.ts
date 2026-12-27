@@ -11,6 +11,8 @@
 // Used by the multichat router (groups) and by the live phrase (the owner's
 // private chat).
 
+import { isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
+
 export const TYPING_INTERVAL_MS = 4000
 
 export interface TypingLoopDeps {
@@ -107,6 +109,8 @@ export class TypingLoop {
   }
 
   private failed(chatId: string, err: unknown): void {
+    // Skipped locally, a reply of this chat comes first: only this round is lost.
+    if (isProgressBusyError(err)) return
     const after = (err as { parameters?: { retry_after?: unknown } } | null)?.parameters?.retry_after
     if (typeof after === 'number' && after > 0) {
       this.notBeforeMs = Math.max(this.notBeforeMs, this.now() + after * 1000)

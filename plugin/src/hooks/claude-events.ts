@@ -33,6 +33,8 @@ export interface ToolStartEvent {
   readonly toolInput: Record<string, unknown>
   readonly toolUseId: string
   readonly chatId?: string
+  // The Claude Code session the hook fired in. Only the live phrase reads it.
+  readonly sessionId?: string
   // True when the hook fired inside a subagent (the payload carried
   // `agent_id`). Absent for the main session.
   readonly subagent?: true
@@ -51,6 +53,7 @@ export interface ToolEndEvent {
   // raw value so the renderer is the single mask point.
   readonly toolResult?: unknown
   readonly chatId?: string
+  readonly sessionId?: string
   readonly subagent?: true
   readonly turnId?: string
 }
@@ -60,17 +63,22 @@ export interface ToolEndEvent {
 export interface ReasoningEvent {
   readonly kind: 'reasoning'
   readonly chatId?: string
+  readonly sessionId?: string
   readonly turnId?: string
 }
 
 export interface SessionStartEvent {
   readonly kind: 'session_start'
   readonly chatId?: string
+  readonly sessionId?: string
 }
 
 export interface SessionStopEvent {
   readonly kind: 'session_stop'
+  // The session itself ended (SessionEnd), not only its turn (Stop).
+  readonly sessionEnd?: true
   readonly chatId?: string
+  readonly sessionId?: string
   readonly subagent?: true
   readonly turnId?: string
 }
@@ -190,10 +198,10 @@ export function isTaskMutationEvent(event: TaskMirrorEvent): event is TaskMutati
  * conditionally spreads it.
  */
 export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent {
-  const chatIdProp =
+  const commonProps =
     payload.chatId !== undefined && payload.chatId !== ''
-      ? { chatId: payload.chatId }
-      : {}
+      ? { chatId: payload.chatId, sessionId: payload.session_id }
+      : { sessionId: payload.session_id }
   // A hook that fired inside a subagent carries `agent_id` (common field).
   const subagentProp: { subagent?: true } =
     typeof payload.agent_id === 'string' && payload.agent_id !== '' ? { subagent: true } : {}
@@ -209,7 +217,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolName: payload.tool_name,
         toolInput: payload.tool_input,
         toolUseId: payload.tool_use_id,
-        ...chatIdProp,
+        ...commonProps,
         ...subagentProp,
         ...turnProp,
       }
@@ -219,7 +227,7 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         toolName: payload.tool_name,
         toolInput: payload.tool_input,
         toolUseId: payload.tool_use_id,
-        ...chatIdProp,
+        ...commonProps,
         ...subagentProp,
         ...turnProp,
       }
@@ -230,14 +238,14 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
         : event
     }
     case 'Stop':
-      return { kind: 'session_stop', ...chatIdProp, ...subagentProp, ...turnProp }
+      return { kind: 'session_stop', ...commonProps, ...subagentProp, ...turnProp }
     case 'SessionEnd':
       // Real session end also closes the transient status bubble.
-      return { kind: 'session_stop', ...chatIdProp }
+      return { kind: 'session_stop', sessionEnd: true, ...commonProps }
     case 'UserPromptSubmit':
-      return { kind: 'reasoning', ...chatIdProp, ...turnProp }
+      return { kind: 'reasoning', ...commonProps, ...turnProp }
     case 'SessionStart':
-      return { kind: 'session_start', ...chatIdProp }
+      return { kind: 'session_start', ...commonProps }
   }
 }
 
@@ -249,6 +257,7 @@ export function toLookupEvent(hook: ClaudeLookupHook): ToolStartEvent | ToolEndE
     toolInput: {},
     toolUseId: hook.tool_use_id,
     chatId: hook.chatId,
+    sessionId: hook.session_id,
     ...(hook.agent_id !== undefined && hook.agent_id !== '' ? { subagent: true as const } : {}),
     ...(hook.prompt_id !== undefined && hook.prompt_id !== '' ? { turnId: hook.prompt_id } : {}),
   }

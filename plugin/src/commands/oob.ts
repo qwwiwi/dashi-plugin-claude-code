@@ -39,7 +39,7 @@ import {
   sendControlCommand,
   type ControlCommandOpts,
 } from './keys.js'
-import { runSessionCommand, type SessionPane } from './session-command.js'
+import { runSessionCommand, type SessionCommandResult, type SessionPane } from './session-command.js'
 import { buildKeysKeyboard, KEYS_PANEL_HEADER } from '../telegram/keys-panel-ui.js'
 import { buildCcKeyboard, CC_PANEL_HEADER } from '../telegram/cc-panel-ui.js'
 import { buildNewConfirmCard } from '../telegram/newq-confirm-ui.js'
@@ -198,7 +198,7 @@ export interface OobContext {
   // `exec` (send-keys) / `captureExec` (capture-pane) / `sleep` are test-only
   // injection seams — production wires only `target`, so /compact drives the
   // real tmux through sendControlCommand's own defaults.
-  // `secrets` and `windows` serve /cc: what to hide in a shown screen, and the
+  // The rest serves /cc: who may see the screen, what to hide in it, and the
   // cards with option buttons.
   tmuxKeys?: SessionPane
   // /card — the model-free status card service. Undefined when
@@ -245,6 +245,9 @@ export interface OobResult {
   // the permission gate sends its Allow/Deny keyboard. Existing replies omit
   // it and Telegram sends a plain message.
   replyToTelegram?: { text: string; parseMode?: 'HTML'; inlineKeyboard?: InlineKeyboardLike }
+  // /cc: the answer that comes seconds later. Never awaited where updates are
+  // handled; executeOobResult sends it when it is there.
+  later?: Promise<SessionCommandResult>
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1020,22 +1023,9 @@ export async function handleOobCommand(
       }
 
       // Everything else is typed only into a free pane; /model and /effort are
-      // followed to their result (session-command.ts).
-      const res = await runSessionCommand(cc, ctx.chatId, ctx.tmuxKeys, ctx.log)
-      return {
-        handled: true,
-        command: 'cc',
-        // No text: the card with the buttons is the answer.
-        ...(res.html !== ''
-          ? {
-              replyToTelegram: {
-                text: res.html,
-                parseMode: 'HTML' as const,
-                ...(res.keyboard !== undefined ? { inlineKeyboard: res.keyboard } : {}),
-              },
-            }
-          : {}),
-      }
+      // followed to their result (session-command.ts). Not awaited: the next
+      // update (/stop, a button) must not wait for it.
+      return { handled: true, command: 'cc', later: runSessionCommand(cc, ctx.chatId, ctx.tmuxKeys, ctx.log) }
     }
   }
 }
@@ -1069,11 +1059,27 @@ export async function executeOobResult(
       })
     }
   }
+  if (result.later) void sendLater(result.later, result.command, ctx)
   if (result.notifyChannel) {
     const event: ChannelEvent = {
       content: result.notifyChannel.content,
       meta: result.notifyChannel.meta,
     }
     await sendChannelNotification(server, event, ctx.log)
+  }
+}
+
+async function sendLater(later: Promise<SessionCommandResult>, command: string, ctx: OobContext): Promise<void> {
+  try {
+    const res = await later
+    // No text: the card with the buttons is the answer.
+    if (res.html === '') return
+    await ctx.telegramApi.sendMessage(ctx.chatId, res.html, {
+      parse_mode: 'HTML',
+      ...(res.keyboard !== undefined ? { reply_markup: res.keyboard } : {}),
+    })
+    res.onDelivered?.()
+  } catch (err) {
+    ctx.log.warn('oob late reply failed', { command, error: err instanceof Error ? err.message : String(err) })
   }
 }

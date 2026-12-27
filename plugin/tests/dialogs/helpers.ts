@@ -74,3 +74,28 @@ export function asToolOutput(forged: string[], tail: string[] = COMPOSER): strin
     ...tail,
   ].join('\n')
 }
+
+// A pane for the tests of /cc: keys are recorded, `draw` paints the screen from
+// what stands in the input box, and Claude Code is the program in front.
+export function fakePane(draw: (draft: string) => string) {
+  const calls: string[][] = []
+  let draft = ''
+  return {
+    calls,
+    exec: async (args: readonly string[]): Promise<{ exitCode: number; stderr: string }> => {
+      calls.push([...args])
+      draft = args.includes('-l') ? args[args.length - 1]! : ''
+      return { exitCode: 0, stderr: '' }
+    },
+    captureExec: async (args: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> => ({
+      exitCode: 0,
+      stdout: args.includes('display-message') ? '0 /dev/ttys9\n' : draw(draft),
+      stderr: '',
+    }),
+    processes: async (): Promise<string> => 'Ss+  claude\nS+   node\n',
+    sleep: async (): Promise<void> => {},
+  }
+}
+
+export const idleBox = (draft: string): string => [RULE, `❯\u00a0${draft}`, RULE, '  ? for shortcuts'].join('\n')
+export const busyBox = (draft: string): string => `✳ Working… (esc to interrupt)\n${idleBox(draft)}`

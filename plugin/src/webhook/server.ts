@@ -154,7 +154,7 @@ export interface LiveHookSink {
 
 export interface LivePhraseSink {
   handleEvent(chatId: string, event: ReturnType<typeof toActivityEvent>): void
-  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void
+  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string; sessionId?: string }): void
   answer(chatId: string, ended?: { turnId?: string | undefined }): () => void
   finish(chatId: string, reason: string, turnId?: string): void
 }
@@ -502,6 +502,7 @@ async function handleRequest(
         const delta = hook.delta ?? hook.text ?? ''
         if (delta.length > 0) {
           deps.livePhrase?.handleDisplayText(hook.chatId, {
+            sessionId: hook.session_id,
             ...(subagent ? { subagent: true } : {}),
             ...(turnId !== undefined ? { turnId } : {}),
           })

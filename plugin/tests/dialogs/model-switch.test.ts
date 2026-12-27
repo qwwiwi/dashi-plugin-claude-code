@@ -5,10 +5,33 @@ import { describe, expect, test } from 'bun:test'
 
 import { detectDialog, type MenuDialog } from '../../src/dialogs/detector.js'
 import { createDialogRelay } from '../../src/dialogs/relay.js'
+import { menuCardHead } from '../../src/dialogs/ui.js'
 import { asToolOutput, quietLog, switchBlock } from './helpers.js'
 
 const OWNER = 164795011
 const on = (block: string[], echo = '❯ /model sonnet'): string => ['● earlier work', '', echo, ...block].join('\n')
+
+// The program breaks a long line between words and keeps its indent.
+function wrap(block: string[], width: number): string[] {
+  return block.flatMap((line) => {
+    if (/^─+$/.test(line)) return ['─'.repeat(width)]
+    const indent = /^ */.exec(line)![0]
+    const out: string[] = []
+    let row = ''
+    for (const word of line.trim().split(' ')) {
+      if (row !== '' && indent.length + row.length + 1 + word.length > width) {
+        out.push(indent + row)
+        row = word
+      } else row = row === '' ? word : `${row} ${word}`
+    }
+    return [...out, indent + row]
+  })
+}
+
+function hookBlock(words: string): string[] {
+  const block = switchBlock('Opus 5.6', { subtitle: 'A PreModelSwitch hook asked you to confirm' })
+  return block.map((l) => (l.includes('cached') ? `  ${words}` : l))
+}
 
 function menu(text: string): MenuDialog {
   const det = detectDialog(text, 'p')
@@ -23,15 +46,29 @@ describe('detector', () => {
     expect(m.options.map((o) => o.label)).toEqual(['Да, включить Sonnet 5.6', 'Нет, оставить как есть'])
     expect(m.cursor).toBe(0)
     expect(m.escCloses).toBe(true)
-    expect(m.modelSwitch).toEqual({ model: 'Sonnet 5.6', asked: 'sonnet' })
   })
 
-  test('after the picker, with the older footer, and with the sentence broken by a narrow pane', () => {
-    expect(menu(on(switchBlock('Sonnet 5.6'), '❯\u00a0/model')).modelSwitch?.asked).toBe('')
+  test('after the picker, and with the older footer', () => {
+    expect(menu(on(switchBlock('Sonnet 5.6'), '❯\u00a0/model')).signature).toBe('model-switch')
     expect(menu(on(switchBlock('Sonnet 5.6', { footer: 'Enter to confirm · Esc to cancel' }))).signature).toBe('model-switch')
-    const narrow = switchBlock('Sonnet 5.6').flatMap((l) => l.includes('cached') ? l.replace(' Switching', '\n  Switching').split('\n') : [l])
-    expect(narrow.length).toBe(switchBlock('Sonnet 5.6').length + 1)
-    expect(menu(on(narrow)).signature).toBe('model-switch')
+  })
+
+  test('a pane of 48 columns breaks the subtitle, the sentence and a long option', () => {
+    const m = menu(on(wrap(switchBlock('Sonnet 5.6 (1M context, preview)'), 48)))
+    expect(m.options.map((o) => o.label)).toEqual(['Да, включить Sonnet 5.6 (1M context, preview)', 'Нет, оставить как есть'])
+    expect(m.fingerprint).toBe(menu(on(wrap(switchBlock('Sonnet 5.6 (1M context, preview)'), 130))).fingerprint)
+  })
+
+  test('raised by a PreModelSwitch hook: the same buttons, the words of the hook as they are', () => {
+    const block = hookBlock('Opus costs more this week.')
+    for (const b of [block, wrap(block, 48)]) {
+      const m = menu(on(b))
+      expect(m.question).toContain('хук PreModelSwitch')
+      expect(m.detail).toBe('Opus costs more this week.')
+      expect(m.escCloses).toBe(true)
+      expect(menuCardHead(m, { secrets: [], pickerTimeoutMs: 300_000 })).toContain('Opus costs more this week.')
+    }
+    expect(menu(on(block)).fingerprint).not.toBe(menu(on(hookBlock('Another reason.'))).fingerprint)
   })
 
   test('another model is another dialog', () => {
@@ -51,7 +88,8 @@ describe('detector', () => {
     for (const text of [
       on(switchBlock('Sonnet 5.6'), '❯ switch the model'),
       on(switchBlock('Sonnet 5.6', { extra: 'One line more.' })),
-      on(switchBlock('Sonnet 5.6', { subtitle: 'A PreModelSwitch hook asked you to confirm' })),
+      on(switchBlock('Sonnet 5.6', { subtitle: 'Somebody asked you to confirm' })),
+      on(switchBlock('Sonnet 5.6', { options: ['Yes, switch to Sonnet 5.6', 'No, go back', 'Always'] })),
       on(switchBlock('Sonnet 5.6', { options: ['Yes, switch to Opus 5.6', 'No, go back'] })),
       on(switchBlock('Sonnet 5.6', { options: ['No, go back', 'Yes, switch to Sonnet 5.6'] })),
     ]) expect(detectDialog(text).kind).toBe('screen')

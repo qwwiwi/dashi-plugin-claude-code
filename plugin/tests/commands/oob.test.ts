@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
+import { busyBox, fakePane, idleBox } from '../dialogs/helpers.js'
 import {
   BOT_COMMANDS,
   handleOobCommand,
@@ -874,44 +875,20 @@ describe('/cc panel', () => {
     expect(res.replyToTelegram!.text).toContain('ждёт ответа в диалоге')
   })
 
-  // FIX-6: an ARGFUL `/cc <cmd>` (e.g. `model opus`) probes the pane and refuses
-  // when it is not idle, before the blind sendSlashCommand.
-  test('/cc model opus into a busy pane refuses (probe-before-send)', async () => {
-    const parsed = parseOobCommand('/cc model opus')
-    if (!parsed) throw new Error('parse failed')
-    const calls: string[][] = []
-    const ctx = makeCtx()
-    ctx.tmuxKeys = {
-      target: { paneTarget: '%1', socketPath: '/tmp/s' },
-      exec: async (args) => {
-        calls.push([...args])
-        return { exitCode: 0, stderr: '' }
-      },
-      captureExec: async () => ({ exitCode: 0, stdout: BUSY_PANE, stderr: '' }),
-      sleep: noSleep,
-    }
-    const res = await handleOobCommand(parsed, ctx)
-    expect(calls.length).toBe(0) // did not blind-send into a busy pane
-    expect(res.replyToTelegram!.text).toContain('сессия не готова')
+  // An argful `/cc <cmd>` is typed only into a free pane; its answer comes later.
+  test('/cc model opus into a busy pane refuses, types NOTHING', async () => {
+    const { calls, ...pane } = fakePane(busyBox)
+    const ctx = makeCtx({ tmuxKeys: { target: { paneTarget: '%1' }, ...pane } })
+    const res = await handleOobCommand(parseOobCommand('/cc model opus')!, ctx)
+    expect((await res.later!).html).toContain('сессия не готова')
+    expect(calls).toEqual([])
   })
 
-  // FIX-6: an argful `/cc <cmd>` into an IDLE pane still sends (probe passed).
-  test('/cc model opus into an idle pane sends the command', async () => {
-    const parsed = parseOobCommand('/cc model opus')
-    if (!parsed) throw new Error('parse failed')
-    const calls: string[][] = []
-    const ctx = makeCtx()
-    ctx.tmuxKeys = {
-      target: { paneTarget: '%1', socketPath: '/tmp/s' },
-      exec: async (args) => {
-        calls.push([...args])
-        return { exitCode: 0, stderr: '' }
-      },
-      captureExec: async () => ({ exitCode: 0, stdout: IDLE_PANE, stderr: '' }),
-      sleep: noSleep,
-    }
-    const res = await handleOobCommand(parsed, ctx)
-    expect(calls.some((c) => c.includes('/model opus'))).toBe(true)
-    expect(res.replyToTelegram!.text).toContain('отправлено в сессию')
+  test('/cc context into an idle pane types the command', async () => {
+    const { calls, ...pane } = fakePane(idleBox)
+    const ctx = makeCtx({ tmuxKeys: { target: { paneTarget: '%1' }, ...pane } })
+    const res = await handleOobCommand(parseOobCommand('/cc context')!, ctx)
+    expect((await res.later!).html).toContain('отправлено в сессию')
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['C-u', '/context', 'Enter'])
   })
 })

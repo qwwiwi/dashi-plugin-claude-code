@@ -28,7 +28,7 @@ import {
   type KeysExec,
   type TmuxKeysTarget,
 } from '../commands/keys.js'
-import { isFollowed, runSessionCommand, type SessionWindows } from '../commands/session-command.js'
+import { isFollowed, runSessionCommand, type SessionPane, type SessionWindows } from '../commands/session-command.js'
 import type { ControlFailureReason } from './control-result.js'
 import { buildNewConfirmCard } from './newq-confirm-ui.js'
 import type { InlineKeyboardLike } from '../channel/tools.js'
@@ -139,7 +139,10 @@ export interface CcmdCallbackDeps {
   // An answer longer than a toast: the picker, the window the session waits on,
   // the result. Goes only to the private chat of the person who tapped.
   sendReply?: (chatId: string, html: string, keyboard?: InlineKeyboardLike) => Promise<void>
-  // What session-command.ts needs besides the pane.
+  // What session-command.ts needs besides the pane (see SessionPane).
+  recipient?: string | null
+  processes?: SessionPane['processes']
+  now?: SessionPane['now']
   secrets?: ReadonlyArray<string>
   windows?: SessionWindows
 }
@@ -151,6 +154,20 @@ const CONTROL_FAILURE: Readonly<Record<ControlFailureReason, string>> = {
   unknown: 'не вижу, свободна ли сессия',
   'not-submitted': 'команда не отправилась',
   tmux: 'терминал не ответил',
+}
+
+// The entry for the update handler: a command takes seconds, and the next update
+// (/stop, a button) must not wait for it.
+export function startCcmdCallback(ctx: CcmdCallbackContext, deps: CcmdCallbackDeps): void {
+  void handleCcmdCallback(ctx, deps).catch(async (err: unknown) => {
+    deps.log.error('ccmd callback_query handler threw', { error: err instanceof Error ? err.message : String(err) })
+    // The button must not hang when the handler threw before it could answer.
+    await ctx.answerCallbackQuery({ text: 'ошибка' }).catch((ackErr: unknown) => {
+      deps.log.warn('ccmd error-ack answerCallbackQuery failed', {
+        error: ackErr instanceof Error ? ackErr.message : String(ackErr),
+      })
+    })
+  })
 }
 
 // Dispatch a `ccmd:*` callback. Always answers the callback query and returns
@@ -226,7 +243,8 @@ export async function handleCcmdCallback(
   }
   // IT2-1: a trailing Enter into an OPEN dialog approves it, and into a BUSY
   // pane the command is queued: runSessionCommand types only into a free pane.
-  // The screen may be shown only in the private chat of the person who tapped.
+  // The answer goes only to the private chat of the person who tapped, and the
+  // screen in it only to `recipient`.
   const chatId = ctx.chatId === String(fromId) ? ctx.chatId : undefined
   const reply = chatId !== undefined ? deps.sendReply : undefined
   const followed = reply !== undefined && isFollowed(name)
@@ -242,6 +260,9 @@ export async function handleCcmdCallback(
       ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
       ...(deps.secrets !== undefined ? { secrets: deps.secrets } : {}),
       ...(deps.windows !== undefined ? { windows: deps.windows } : {}),
+      ...(deps.recipient !== undefined ? { recipient: deps.recipient } : {}),
+      ...(deps.processes !== undefined ? { processes: deps.processes } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
     deps.log,
   )
@@ -249,6 +270,7 @@ export async function handleCcmdCallback(
   // Of the other commands only the window in the way is worth a message.
   if (reply !== undefined && chatId !== undefined && res.html !== '' && (followed || res.keyboard !== undefined)) {
     await reply(chatId, res.html, res.keyboard)
+    res.onDelivered?.()
   }
   return true
 }
