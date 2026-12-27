@@ -61,6 +61,49 @@ describe('buildHookRequest', () => {
     expect(JSON.parse(spoofed.body)).not.toHaveProperty('hook_source')
   })
 
+  test('a lookup of a live feeder: the event, the tool and ids, nothing of the payload', () => {
+    const lookup = (tool: string, source?: string): Record<string, unknown> => {
+      const result = buildHookRequest({
+        env: {
+          TELEGRAM_HOOK_CHAT_ID: '1',
+          TELEGRAM_HOOK_AGENT_ID: 'dashi-channel',
+          TELEGRAM_WEBHOOK_URL: 'http://x',
+          TELEGRAM_WEBHOOK_TOKEN: TOKEN,
+          ...(source !== undefined ? { TELEGRAM_HOOK_SOURCE: source } : {}),
+        },
+        hook: {
+          ...baseHook(),
+          hook_event_name: 'PostToolUse',
+          prompt_id: 'turn-1',
+          agent_id: 'a1',
+          tool_name: tool,
+          tool_use_id: 'toolu_1',
+          tool_input: { file_path: '/srv/private.md', pattern: 'private' },
+          tool_response: 'private '.repeat(100_000),
+          a_field_of_tomorrow: 'private',
+        },
+      })
+      if ('kind' in result) throw new Error('unreachable')
+      return JSON.parse(result.body) as Record<string, unknown>
+    }
+    for (const tool of ['Read', 'Grep', 'Glob']) {
+      expect(lookup(tool, 'live')).toEqual({
+        chatId: '1',
+        agentId: 'dashi-channel',
+        hook_source: 'live',
+        hook_event_name: 'PostToolUse',
+        session_id: 's1',
+        prompt_id: 'turn-1',
+        agent_id: 'a1',
+        tool_name: tool,
+        tool_use_id: 'toolu_1',
+      })
+    }
+    // Everything else goes as before.
+    expect(lookup('Bash', 'live')).toHaveProperty('tool_input')
+    expect(lookup('Read')).toHaveProperty('tool_input')
+  })
+
   test('attaches optional agentId when provided', () => {
     const result = buildHookRequest({
       env: {

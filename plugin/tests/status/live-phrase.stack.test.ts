@@ -33,6 +33,8 @@ class FakeBot {
   wire: Wire[] = []
   premium = true
   fail: Error[] = []
+  /** A text whose send never comes back. */
+  hang = ''
   private nextId = 100
 
   constructor(private readonly clock: FakeClock) {}
@@ -51,6 +53,7 @@ class FakeBot {
     api: {
       sendMessage: async (_chat: string, text: string, other: Record<string, unknown>) => {
         this.record('sendMessage', text, other)
+        if (text === this.hang) await new Promise(() => {})
         return this.message(text, other)
       },
       editMessageText: async (_chat: string, _id: number, text: string, other: Record<string, unknown>) => {
@@ -120,7 +123,7 @@ describe('over the real wrappers', () => {
     const start = clock.t
     phrase.onQuestion(OWNER)
     const answer = api.sendMessage(OWNER, 'answer', {})
-    phrase.finish(OWNER, 'reply')
+    phrase.answer(OWNER)()
     await clock.advance(10_000)
     await answer
     expect(fake.wire.filter((w) => w.text === 'answer').map((w) => w.at - start)).toEqual([0])
@@ -142,7 +145,7 @@ describe('over the real wrappers', () => {
         await clock.advance(2000)
       }
       const parts = Array.from({ length: 6 }, (_, i) => api.sendMessage(OWNER, `answer ${i}`, {}))
-      void Promise.all(parts).then(() => phrase.finish(OWNER, 'reply'))
+      void Promise.all(parts).then(() => phrase.answer(OWNER)())
       await clock.advance(30_000)
       return fake.wire.map((w) => ({ ...w, at: w.at - start }))
     }
@@ -155,6 +158,52 @@ describe('over the real wrappers', () => {
     expect(removed.method).toBe('deleteMessage')
     expect(removed.at).toBe(answers(on).at(-1)!)
   })
+})
+
+describe('nothing under the line repeats its calls', () => {
+  const offline = (): Error => Object.assign(new Error('connect'), { code: 'ECONNREFUSED' })
+
+  test('the first send never left, the answer came: no send after it', async () => {
+    const clock = new FakeClock()
+    const fake = new FakeBot(clock)
+    fake.fail = [offline()]
+    const phrase = makePhrase(clock, fake.stack(), phraseConfig())
+    phrase.onQuestion(OWNER)
+    await clock.advance(100)
+    phrase.answer(OWNER)()
+    await clock.advance(60_000)
+    expect(fake.wire.map((w) => w.method)).toEqual(['sendMessage'])
+  })
+
+  test('an edit that failed is not repeated after the line has gone', async () => {
+    const clock = new FakeClock()
+    const fake = new FakeBot(clock)
+    const phrase = makePhrase(clock, fake.stack(), phraseConfig())
+    phrase.onQuestion(OWNER)
+    await clock.advance(2000)
+    fake.fail = [refusal(502, 'Bad Gateway')]
+    phrase.handleEvent(OWNER, toolStart('Bash'))
+    await clock.advance(100)
+    phrase.answer(OWNER)()
+    await clock.advance(60_000)
+    expect(fake.wire.map((w) => w.method)).toEqual(['sendMessage', 'editMessageText', 'deleteMessage'])
+  })
+})
+
+test('the line goes with the first part of an answer while the second one hangs', async () => {
+  const clock = new FakeClock()
+  const fake = new FakeBot(clock)
+  const api = fake.stack()
+  fake.hang = 'part 2'
+  const phrase = makePhrase(clock, api, phraseConfig())
+  phrase.onQuestion(OWNER)
+  await clock.advance(5000)
+  const answered = phrase.answer(OWNER)
+  await api.sendMessage(OWNER, 'part 1', {})
+  void api.sendMessage(OWNER, 'part 2', {})
+  answered()
+  await clock.advance(0)
+  expect(fake.wire.slice(0, 3).map((w) => w.method + w.text)).toEqual(['sendMessageДумаю', 'sendMessagepart 1', 'deleteMessage'])
 })
 
 // ───── the other surfaces ─────
@@ -208,7 +257,7 @@ async function turn(phrase: Record<string, unknown> | null, wired = true, live =
   await tasks.applyReconciledView(OWNER, { sessionId: 's1', todos: RECONCILED, freshness: { kind: 'fresh', reconciledAgeMs: 0 } })
   await clock.advance(7000)
   await event(toolEnd('Bash', 'a'))
-  line?.finish(OWNER, 'reply')
+  line?.answer(OWNER)()
   await event(stop('turn-1'))
   await clock.advance(30_000)
   await status.cancel(OWNER, 'end of the test')

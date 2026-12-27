@@ -489,6 +489,26 @@ describe('Album fragment persistence (Bug #2)', () => {
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 
+  test('an album that failed names its own messages to the live phrase', async () => {
+    const clock = makeClock()
+    const { deps, statePaths } = makeDeps({
+      albumBuffer: makeBuffer(50, clock),
+      server: { notification: async (): Promise<void> => { throw new Error('mcp transport blew up') } },
+    })
+    const lost: Array<ReadonlyArray<number>> = []
+    deps.livePhrase = { onQuestion: () => {}, onQuestionLost: (_chat, ids) => { lost.push(ids) }, finish: () => {} }
+    for (const messageId of [1, 2]) {
+      await handleInboundDocument(
+        makeAlbumCtx({ chatId: 164795011, fromId: 164795011, messageId, mediaGroupId: 'late', fileId: `doc-${messageId}` }),
+        deps,
+      )
+    }
+    await clock.tick(60)
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(lost).toEqual([[1, 2]])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
   test('router/flush failure moves the album dir to dead-letter', async () => {
     const clock = makeClock()
     const buffer = makeBuffer(50, clock)

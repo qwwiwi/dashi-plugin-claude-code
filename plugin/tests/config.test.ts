@@ -747,6 +747,12 @@ describe('live_phrase config', () => {
     expect(load({ enabled: true, states }).live_phrase?.states).toEqual(states)
   })
 
+  test('a fallback is one emoji, however many code points it takes', () => {
+    for (const fallback of ['✍', '✍️', '🤔', '👨‍👩‍👧‍👦', '👍🏽', '🇰🇿', '1️⃣']) {
+      expect(load({ states: { thinking: { fallback } } }).live_phrase?.states.thinking).toEqual({ fallback })
+    }
+  })
+
   test('what cannot work is refused', () => {
     for (const bad of [
       { min_edit_interval_ms: 1000 },
@@ -754,6 +760,7 @@ describe('live_phrase config', () => {
       { states: { thinking: { phrase: 'две\nстроки' } } },
       { states: { thinking: { custom_emoji_id: 5368324170671202286 } } },
       { states: { thinking: { custom_emoji_id: 'abc' } } },
+      ...['', 'a', '1', '🤔🤔', '🤔 ', '🤔\n', '🤔\nтекст', 'текст', '🤔!'].map((fallback) => ({ states: { thinking: { fallback } } })),
     ]) {
       expect(() => load(bad)).toThrow()
     }

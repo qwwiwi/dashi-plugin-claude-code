@@ -1123,8 +1123,8 @@ describe('live phrase signals', () => {
     const { deps, statePaths } = makeDeps({ config, ...(server !== undefined ? { server } : {}) })
     const seen: string[] = []
     deps.livePhrase = {
-      onQuestion: (id, album) => { seen.push(`question ${id}${album !== undefined ? ` ${album}` : ''}`) },
-      onQuestionLost: (id) => { seen.push(`lost ${id}`) },
+      onQuestion: (id, messageId) => { seen.push(`question ${id} ${messageId}`) },
+      onQuestionLost: (id, messageIds) => { seen.push(`lost ${id} ${messageIds.join()}`) },
       finish: (id, reason) => { seen.push(`finish ${id} ${reason}`) },
     }
     return { deps, statePaths, seen }
@@ -1132,14 +1132,14 @@ describe('live phrase signals', () => {
   const say = (text: string, from = owner): Context =>
     makeCtx({ text, chatId: from, chatType: 'private', fromId: from })
 
-  test('text and media of the owner are questions, an album item names its album', async () => {
+  test('text and media of the owner are questions, each with its message id', async () => {
     const { deps, statePaths, seen } = rig()
     try {
       await handleInboundText(say('Что в отчёте?'), deps)
       const media = makeMediaCtx({ kind: 'document', chatId: owner, chatType: 'private', fromId: owner })
-      ;(media.message as unknown as Record<string, unknown>).media_group_id = 'album-1'
+      Object.assign(media.message as object, { media_group_id: 'album-1', message_id: 43 })
       await handleInboundDocument(media, deps)
-      expect(seen).toEqual([`question ${owner}`, `question ${owner} album-1`])
+      expect(seen).toEqual([`question ${owner} 42`, `question ${owner} 43`])
     } finally {
       rmSync(statePaths.root, { recursive: true, force: true })
     }
@@ -1161,7 +1161,7 @@ describe('live phrase signals', () => {
     const { deps, statePaths, seen } = rig(server)
     try {
       await expect(handleInboundText(say('Что в отчёте?'), deps)).rejects.toThrow('channel notify failed')
-      expect(seen).toEqual([`question ${owner}`, `lost ${owner}`])
+      expect(seen).toEqual([`question ${owner} 42`, `lost ${owner} 42`])
     } finally {
       rmSync(statePaths.root, { recursive: true, force: true })
     }

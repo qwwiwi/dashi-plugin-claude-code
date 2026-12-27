@@ -182,8 +182,11 @@ export interface PatchOptions {
    *  PostToolUse entries plus PreCompact. Off unless asked for. */
   readonly liveProgress?: boolean
   /** Register the feeders of the live phrase: the same scoped async PreToolUse
-   *  and PostToolUse entries, with Read / Grep / Glob on top. */
+   *  and PostToolUse entries, with Read / Grep / Glob on top, and PreCompact. */
   readonly livePhrase?: boolean
+  /** Baked into the reminder command together with livePhrase: the config file
+   *  the plugin reads, when it is not <state dir>/config.json. */
+  readonly reminderConfigFile?: string
   /** EXPERIMENTAL. The MessageDisplay feeder (sentences between the steps):
    *  `true` registers it, `false` removes it, absent keeps an earlier explicit
    *  opt-in (our own MessageDisplay entry already in the settings) and never
@@ -319,6 +322,9 @@ function buildReminderCommand(opts: PatchOptions): string {
   if (opts.reminderStateDir !== undefined && opts.reminderStateDir.length > 0) {
     envParts.push(`TELEGRAM_STATE_DIR=${sq(opts.reminderStateDir)}`)
   }
+  if (opts.livePhrase === true && opts.reminderConfigFile !== undefined) {
+    envParts.push(`TELEGRAM_CONFIG_FILE=${sq(opts.reminderConfigFile)}`)
+  }
   return `${envParts.join(' ')} bun ${sq(opts.reminderHelperPath!)}`
 }
 
@@ -437,13 +443,9 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     if (withLive || withPhrase) {
       if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_PRE_MATCHER)))
       if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_POST_MATCHER)))
-    }
-    if (withLive) {
       if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
-      if (event === 'MessageDisplay' && withSentences) {
-        rebuilt.push(buildLiveEntry(opts))
-      }
     }
+    if (event === 'MessageDisplay' && withSentences) rebuilt.push(buildLiveEntry(opts))
     // The gate hook lives on PreToolUse only, and is registered FIRST so its
     // deny verdict is evaluated before any later hook runs.
     if (event === 'PreToolUse' && withGate) {
@@ -570,6 +572,7 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     ...(permissionGateHelperPath ? { permissionGateHelperPath } : {}),
     ...(policyPath ? { policyPath } : {}),
     ...(reminderHelperPath ? { reminderHelperPath, reminderStateDir } : {}),
+    ...(process.env.TELEGRAM_CONFIG_FILE ? { reminderConfigFile: pathResolve(process.env.TELEGRAM_CONFIG_FILE) } : {}),
     ...(permissionRequestHelperPath ? { permissionRequestHelperPath } : {}),
     ...(permissionRequestTimeoutMs !== undefined ? { permissionRequestTimeoutMs } : {}),
     ...(removePermissionRequest ? { removePermissionRequest } : {}),

@@ -50,7 +50,7 @@ async function start(extra: Partial<WebhookDeps> = {}): Promise<void> {
     livePhrase: rig.phrase,
     ...extra,
   })
-  rig.phrase.onQuestion(OWNER)
+  rig.phrase.onQuestion(OWNER, 1)
   await rig.clock.advance(3000)
 }
 
@@ -106,11 +106,89 @@ describe('the live phrase on the hook route', () => {
     expect(rig.api.visible()).toEqual(['Думаю'])
   })
 
+  test('the first part went out and the next one failed: the line goes', async () => {
+    let calls = 0
+    await start({ sendMessage: async () => { if (++calls > 1) throw new Error('Internal Server Error') } })
+    // Markup makes the rendered text longer than one message.
+    const text = Array.from({ length: 300 }, (_, i) => `**${i}** <&> слово`).join('\n\n').slice(0, 4096)
+    expect(await post('/hooks/fallback-reply', { chat_id: OWNER, text })).toEqual({ status: 'send_failed' })
+    expect(calls).toBeGreaterThan(1)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('a repeat answered from memory leaves the line of the next question', async () => {
+    await start({ sendMessage: async () => {} })
+    const body = { chat_id: OWNER, text: 'Готово.', turn: `u-${stateDir}` }
+    expect(await post('/hooks/fallback-reply', body)).toEqual({ status: 'sent' })
+    expect(rig.api.visible()).toEqual([])
+    rig.phrase.onQuestion(OWNER, 2)
+    expect(await post('/hooks/fallback-reply', body)).toEqual({ status: 'sent' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('an odd turn id does not cost the owner the answer', async () => {
+    await start({ sendMessage: async () => {} })
+    for (const prompt_id of ['', 'x'.repeat(300), 7]) {
+      expect(await post('/hooks/fallback-reply', { chat_id: OWNER, text: `Готово ${prompt_id}`, prompt_id })).toEqual({ status: 'sent' })
+    }
+  })
+
+  test('a fallback answer that lands late leaves the line of a question that came meanwhile', async () => {
+    let land = (): void => {}
+    const gate = new Promise<void>((resolve) => { land = resolve })
+    let asked = false
+    await start({
+      sendMessage: async () => {
+        rig.phrase.onQuestion(OWNER, 2)
+        asked = true
+        await gate
+      },
+    })
+    await hook('UserPromptSubmit', { prompt: 'вопрос' })
+    const sent = post('/hooks/fallback-reply', { chat_id: OWNER, text: 'Готово.', prompt_id: 'turn-1' })
+    while (!asked) await new Promise((resolve) => setTimeout(resolve, 1))
+    await hook('Stop', { stop_hook_active: false })
+    land()
+    expect(await sent).toEqual({ status: 'sent' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('a lookup comes with a name and ids only, and still moves the line', async () => {
+    const seen: string[] = []
+    await start({
+      onHookEvent: (chatId) => { seen.push(chatId) },
+      liveHooks: {
+        handleDisplayText: () => {},
+        handleCompact: () => {},
+        handleEvent: (_chat, event) => { seen.push(event.kind) },
+      },
+    })
+    const send = (event: string, extra: Record<string, unknown> = {}): Promise<unknown> => post('/hooks/agent', {
+      chatId: OWNER, hook_source: 'live', hook_event_name: event, session_id: 's1', prompt_id: 'turn-1',
+      tool_name: 'Read', tool_use_id: 'toolu_1', ...extra,
+    })
+    expect(await send('PreToolUse')).toEqual({ status: 'accepted' })
+    expect(rig.api.visible()).toEqual(['Читаю файл'])
+    await send('PostToolUse')
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    // A helper's lookup is not the agent's step.
+    await send('PreToolUse', { agent_id: 'a1', tool_use_id: 'toolu_2' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    expect(seen).toEqual([OWNER, 'tool_start', OWNER, 'tool_end', OWNER, 'tool_start'])
+  })
+
+  test('/compact, however it was started, removes the line; an automatic one keeps it', async () => {
+    await start()
+    await hook('PreCompact', { trigger: 'auto', hook_source: 'live' })
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    await hook('PreCompact', { trigger: 'manual', hook_source: 'live' })
+    expect(rig.api.visible()).toEqual([])
+  })
+
   test('a hook is answered while Telegram hangs on the line', async () => {
     await start()
     rig.api.editGate = new Promise<void>(() => {})
     await hook('PreToolUse', READ)
-    await hook('Stop', { stop_hook_active: false })
     expect(rig.api.methods()).toEqual(['sendMessage', 'editMessageText'])
   })
 })

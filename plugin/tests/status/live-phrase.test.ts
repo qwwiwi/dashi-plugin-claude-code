@@ -4,16 +4,36 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 
+import type { Logger } from '../../src/log.js'
 import type { MultichatPolicy } from '../../src/chats/policy-loader.js'
 import { phraseStateForTool } from '../../src/status/live-phrase.js'
 import { GROUP, OWNER, REPLY, STOP, flood, messageGone, toolEnd, toolStart } from './helpers/live-rig.js'
 import { ICONS, makePhraseRig, phraseConfig, prompt, refusal, stop, type PhraseRig } from './helpers/phrase-rig.js'
 
 /** A question arrived and its turn has begun; the line is on screen. */
-async function asked(rig: PhraseRig, turn = 'turn-1'): Promise<void> {
-  rig.phrase.onQuestion(OWNER)
+async function asked(rig: PhraseRig, turn = 'turn-1', messageId = 1): Promise<void> {
+  rig.phrase.onQuestion(OWNER, messageId)
   rig.phrase.handleEvent(OWNER, prompt(turn))
   await rig.clock.advance(0)
+}
+
+/** An answer to everything asked so far went out. */
+function answered(rig: PhraseRig): void {
+  rig.phrase.answer(OWNER)()
+}
+
+const step = (tool: string, turnId: string): ReturnType<typeof toolStart> =>
+  ({ ...toolStart(tool), turnId }) as ReturnType<typeof toolStart>
+
+const serverError = (): Error => refusal(500, 'Internal Server Error')
+
+const onDisk = (rig: PhraseRig): unknown => JSON.parse(readFileSync(rig.stateFile, 'utf8')).messages
+
+/** A log that keeps its warnings. */
+function warnings(): { log: Logger; lines: string[] } {
+  const lines: string[] = []
+  const note = (msg: string, extra?: unknown): void => { lines.push(`${msg} ${JSON.stringify(extra ?? {})}`) }
+  return { lines, log: { debug: () => {}, info: () => {}, warn: note, error: note } as unknown as Logger }
 }
 
 describe('states', () => {
@@ -191,7 +211,7 @@ describe('edits', () => {
     rig.phrase.handleEvent(OWNER, toolStart('Bash'))
     await rig.clock.advance(60_000)
     expect(rig.api.methods().filter((m) => m === 'editMessageText')).toHaveLength(3)
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     await rig.clock.advance(0)
     expect(rig.api.visible()).toEqual([])
   })
@@ -231,7 +251,7 @@ describe('icon', () => {
     expect(rig.api.texts()).toEqual(['🤔 Думаю', 'Думаю'])
     rig.phrase.handleEvent(OWNER, toolStart('Bash'))
     await rig.clock.advance(3000)
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     await asked(rig, 'turn-2')
     expect(rig.api.calls.slice(1).every((c) => c.opts.entities === undefined)).toBe(true)
     expect(rig.api.visible()).toEqual(['Думаю'])
@@ -259,10 +279,11 @@ describe('icon', () => {
 
 describe('endings', () => {
   const endings: ReadonlyArray<[string, (rig: PhraseRig) => void]> = [
-    ['an answer', (rig) => rig.phrase.finish(OWNER, 'reply')],
+    ['an answer', answered],
+    ['/stop', (rig) => rig.phrase.finish(OWNER, 'stop')],
     ['the end of the turn without an answer', (rig) => rig.phrase.handleEvent(OWNER, stop('turn-1'))],
     ['a Stop hook that names no turn, or the end of the session', (rig) => rig.phrase.handleEvent(OWNER, STOP)],
-    ['a question that did not reach the agent', (rig) => rig.phrase.onQuestionLost(OWNER)],
+    ['a question that did not reach the agent', (rig) => rig.phrase.onQuestionLost(OWNER, [1])],
   ]
   for (const [name, end] of endings) {
     test(`${name} removes the line and leaves no record and no timer`, async () => {
@@ -296,7 +317,7 @@ describe('endings', () => {
     rig.phrase.handleEvent(OWNER, toolStart('Bash'))
     await rig.clock.advance(2000)
     expect(rig.api.methods()).toEqual(['sendMessage', 'editMessageText'])
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     rig.phrase.handleEvent(OWNER, toolStart('Read'))
     await rig.clock.advance(1000)
     land()
@@ -310,7 +331,7 @@ describe('endings', () => {
     let land = (): void => {}
     rig.api.sendGate = new Promise<void>((resolve) => { land = resolve })
     await asked(rig)
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     land()
     await rig.clock.advance(0)
     expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
@@ -322,7 +343,7 @@ describe('endings', () => {
     const rig = makePhraseRig()
     await asked(rig)
     rig.phrase.handleEvent(OWNER, REPLY())
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     rig.phrase.handleEvent(OWNER, toolStart('Bash'))
     await rig.clock.advance(10_000)
     expect(rig.api.visible()).toEqual([])
@@ -342,97 +363,344 @@ describe('endings', () => {
     const rig = makePhraseRig()
     await asked(rig)
     rig.api.fail.deleteMessage = [refusal(500, 'Internal Server Error'), flood(7)]
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
     await rig.clock.advance(8999)
     expect(rig.api.visible()).toEqual(['Думаю'])
     await rig.clock.advance(1)
     expect(rig.api.visible()).toEqual([])
   })
 
-  test('a delete given up for now is tried again with the next question', async () => {
+  test('a known message is deleted with growing pauses until Telegram confirms it', async () => {
     const rig = makePhraseRig()
     await asked(rig)
-    rig.api.fail.deleteMessage = Array.from({ length: 5 }, () => refusal(500, 'Internal Server Error'))
-    rig.phrase.finish(OWNER, 'reply')
-    await rig.clock.advance(120_000)
+    rig.api.fail.deleteMessage = Array.from({ length: 12 }, serverError)
+    answered(rig)
+    await rig.clock.advance(0)
+    const start = rig.clock.t
+    await rig.clock.advance(3 * 60 * 60 * 1000)
+    expect(rig.api.visible()).toEqual([])
+    expect(existsSync(rig.stateFile)).toBe(false)
+    const at = rig.api.calls.filter((c) => c.method === 'deleteMessage').map((c) => (c.at - start) / 1000)
+    expect(at).toEqual([0, 2, 6, 14, 30, 62, 126, 254, 510, 1022, 1622, 2222, 2822])
+    expect(rig.clock.pendingTimers()).toBe(0)
+  })
+
+  test('the owner deleted the line first: Telegram says so, and nothing is tried again or logged', async () => {
+    const { log, lines } = warnings()
+    const rig = makePhraseRig({ log })
+    await asked(rig)
+    rig.api.fail.deleteMessage = [refusal(400, 'Bad Request: message to delete not found')]
+    answered(rig)
+    await rig.clock.advance(60_000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
+    expect(existsSync(rig.stateFile)).toBe(false)
+    expect(lines).toEqual([])
+  })
+
+  test('noticed on an edit: the end of the line logs no file error and no path', async () => {
+    const { log, lines } = warnings()
+    const rig = makePhraseRig({ log })
+    await asked(rig)
+    rig.api.fail.editMessageText = [messageGone()]
+    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(3000)
+    rig.api.fail.deleteMessage = [refusal(400, 'Bad Request: message to delete not found')]
+    answered(rig)
+    await rig.clock.advance(1000)
+    expect(lines.join()).not.toContain('state file')
+    expect(lines.join()).not.toContain(rig.stateFile)
+  })
+
+  test('older than Telegram lets a bot delete: given up, with one line in the log', async () => {
+    const { log, lines } = warnings()
+    const rig = makePhraseRig({ log })
+    await asked(rig)
+    rig.api.fail.deleteMessage = [refusal(400, "Bad Request: message can't be deleted")]
+    answered(rig)
+    await rig.clock.advance(3_600_000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
+    expect(lines).toHaveLength(1)
+  })
+
+  test('a hanging edit does not hold back the delete', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.api.editGate = new Promise<void>(() => {})
+    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(2000)
+    answered(rig)
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+    await asked(rig, 'turn-2', 2)
     expect(rig.api.visible()).toEqual(['Думаю'])
-    await asked(rig, 'turn-2')
-    expect(rig.api.visible()).toHaveLength(1)
-    expect(JSON.parse(readFileSync(rig.stateFile, 'utf8')).messages).toEqual([{ chat_id: OWNER, message_id: 101 }])
   })
 })
 
-describe('two questions', () => {
-  test('quick ones share one line, and one answer leaves nothing on screen', async () => {
-    const rig = makePhraseRig()
-    rig.phrase.onQuestion(OWNER)
-    rig.phrase.onQuestion(OWNER)
-    await rig.clock.advance(0)
+describe('the first send', () => {
+  test('its answer got lost: no second line, and one warning that names the chat', async () => {
+    const { log, lines } = warnings()
+    const rig = makePhraseRig({ log })
+    rig.api.fail.sendMessage = [Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })]
+    await asked(rig)
+    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(60_000)
+    answered(rig)
+    await rig.clock.advance(60_000)
     expect(rig.api.methods()).toEqual(['sendMessage'])
-    rig.phrase.finish(OWNER, 'reply')
-    await rig.clock.advance(5000)
-    expect(rig.api.visible()).toEqual([])
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('did not confirm the line')
+    expect(lines[0]).toContain(`"chat_id":"${OWNER}"`)
   })
 
-  test('a question that waited gets its line when its own turn begins, once', async () => {
+  const offline = (): Error => Object.assign(new Error('connect'), { code: 'ECONNREFUSED' })
+
+  test('it never left: made again while the line is wanted', async () => {
+    const rig = makePhraseRig()
+    rig.api.fail.sendMessage = [offline()]
+    await asked(rig)
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('it never left and the answer came meanwhile: not made again', async () => {
+    const rig = makePhraseRig()
+    rig.api.fail.sendMessage = [offline()]
+    await asked(rig)
+    answered(rig)
+    await rig.clock.advance(60_000)
+    expect(rig.api.methods()).toEqual(['sendMessage'])
+  })
+})
+
+describe('one owner for a line', () => {
+  test('the answer came before the hooks of its turn: they open nothing', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.onQuestion(OWNER, 1)
+    await rig.clock.advance(0)
+    answered(rig)
+    rig.phrase.handleEvent(OWNER, prompt('turn-1'))
+    rig.phrase.handleEvent(OWNER, step('Bash', 'turn-1'))
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual([])
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
+  })
+
+  test('the end of a turn leaves the line of a question that came after its answer', async () => {
     const rig = makePhraseRig()
     await asked(rig)
-    rig.phrase.onQuestion(OWNER)
-    rig.phrase.finish(OWNER, 'reply')
+    answered(rig)
+    rig.phrase.onQuestion(OWNER, 2)
+    await rig.clock.advance(0)
     rig.phrase.handleEvent(OWNER, stop('turn-1'))
-    await rig.clock.advance(100)
-    expect(rig.api.visible()).toEqual([])
-    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
-    await rig.clock.advance(100)
+    await rig.clock.advance(1000)
     expect(rig.api.visible()).toEqual(['Думаю'])
-    rig.phrase.finish(OWNER, 'reply')
+    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    await rig.clock.advance(1000)
+    // The same message all the time: two sends, one delete.
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage', 'sendMessage'])
     rig.phrase.handleEvent(OWNER, stop('turn-2'))
-    // A turn nobody asked for in the chat (a scheduled job) shows nothing.
-    rig.phrase.handleEvent(OWNER, prompt('turn-3'))
-    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('an answer that was already on its way leaves the line of a later question', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    const delivered = rig.phrase.answer(OWNER)
+    rig.phrase.onQuestion(OWNER, 2)
+    delivered()
+    await rig.clock.advance(1000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    // Its next parts say nothing new.
+    delivered()
+    await rig.clock.advance(1000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    answered(rig)
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('the late error of an older album leaves the line of a new question', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.onQuestion(OWNER, 1)
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.onQuestion(OWNER, 3)
+    rig.phrase.onQuestionLost(OWNER, [1, 2])
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.onQuestionLost(OWNER, [3])
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('one prompt takes all waiting questions: a scheduled turn after it shows no line', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.onQuestion(OWNER, 1)
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.handleEvent(OWNER, prompt('turn-1'))
+    await rig.clock.advance(0)
+    expect(rig.api.methods()).toEqual(['sendMessage'])
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    rig.phrase.handleEvent(OWNER, prompt('scheduled'))
+    rig.phrase.handleEvent(OWNER, step('Bash', 'scheduled'))
     await rig.clock.advance(5000)
     expect(rig.api.visible()).toEqual([])
   })
 
-  test('the items of one album are one question', async () => {
+  test('a question taken inside the running turn ends with the answer of that turn', async () => {
     const rig = makePhraseRig()
-    for (let i = 0; i < 3; i++) rig.phrase.onQuestion(OWNER, 'album-1')
-    rig.phrase.handleEvent(OWNER, prompt('turn-1'))
-    rig.phrase.finish(OWNER, 'reply')
+    await asked(rig)
+    rig.phrase.onQuestion(OWNER, 2)
+    answered(rig)
     rig.phrase.handleEvent(OWNER, stop('turn-1'))
-    rig.phrase.handleEvent(OWNER, prompt('turn-2'))
+    rig.phrase.handleEvent(OWNER, prompt('scheduled'))
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  test('a question that waited out a turn without an answer keeps its line into its own turn', async () => {
+    const rig = makePhraseRig()
+    rig.phrase.handleEvent(OWNER, prompt('scheduled'))
+    rig.phrase.onQuestion(OWNER, 1)
+    rig.phrase.handleEvent(OWNER, stop('scheduled'))
+    await rig.clock.advance(1000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.handleEvent(OWNER, prompt('turn-1'))
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    await rig.clock.advance(1000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
+  })
+
+  test('a turn interrupted in the terminal sends no Stop: the next turn removes its line', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.phrase.handleEvent(OWNER, prompt('scheduled'))
     await rig.clock.advance(1000)
     expect(rig.api.visible()).toEqual([])
+  })
+
+  test('hooks of a finished turn neither move nor close the line of the next question', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    await asked(rig, 'turn-2', 2)
+    for (const late of [step('Bash', 'turn-1'), prompt('turn-1'), stop('turn-1')]) rig.phrase.handleEvent(OWNER, late)
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('hooks of an unknown turn do not either while another one runs', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    for (const other of [step('Bash', 'other'), stop('other')]) rig.phrase.handleEvent(OWNER, other)
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('the text of a Stop hook answers its own turn and nothing that came after it', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.handleEvent(OWNER, stop('turn-1'))
+    await rig.clock.advance(0)
+    // Question 2 came while turn-1 ran and is still open.
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    rig.phrase.answer(OWNER, { turnId: 'turn-1' })()
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([])
+
+    rig.phrase.onQuestion(OWNER, 3)
+    for (const turnId of ['turn-1', 'never-seen', undefined]) rig.phrase.answer(OWNER, { turnId })()
+    rig.phrase.handleEvent(OWNER, prompt('turn-3'))
+    rig.phrase.answer(OWNER, { turnId: 'turn-1' })()
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+  })
+
+  test('/stop: late steps of the interrupted turn do not name the work of the next question', async () => {
+    const rig = makePhraseRig()
+    await asked(rig)
+    rig.phrase.finish(OWNER, 'stop')
+    rig.phrase.onQuestion(OWNER, 2)
+    rig.phrase.handleEvent(OWNER, step('Bash', 'turn-1'))
+    await rig.clock.advance(5000)
+    expect(rig.api.visible()).toEqual(['Думаю'])
   })
 })
 
 describe('restart', () => {
+  // The bot of phraseConfig.
+  const BOT = 1
+
   test('ids on screen are kept in a private file, and the next process deletes them', async () => {
     const before = makePhraseRig()
     await asked(before)
     expect(statSync(before.stateFile).mode & 0o777).toBe(0o600)
 
     const after = makePhraseRig({ stateFile: before.stateFile })
-    after.phrase.recover()
+    after.phrase.recover(BOT)
     await after.clock.advance(0)
     expect(after.api.calls).toMatchObject([{ method: 'deleteMessage', chatId: OWNER, messageId: 100 }])
     expect(existsSync(before.stateFile)).toBe(false)
   })
 
-  test('the leftover goes also when the feature has been switched off', async () => {
+  test('the leftover goes also when the feature has been switched off, and only once', async () => {
     const before = makePhraseRig()
     await asked(before)
-    const after = makePhraseRig({ stateFile: before.stateFile, config: phraseConfig(null) })
-    after.phrase.recover()
+    const off = { stateFile: before.stateFile, config: phraseConfig(null) }
+    const after = makePhraseRig(off)
+    after.phrase.recover(BOT)
     await after.clock.advance(0)
     expect(after.api.methods()).toEqual(['deleteMessage'])
+    const later = makePhraseRig(off)
+    later.phrase.recover(BOT)
+    await later.clock.advance(60_000)
+    expect(later.api.calls).toEqual([])
+  })
+
+  test('a delete that kept failing goes on in the next process, for as long as it takes', async () => {
+    const before = makePhraseRig()
+    await asked(before)
+    before.api.fail.deleteMessage = Array.from({ length: 50 }, serverError)
+    answered(before)
+    await before.clock.advance(600_000)
+    expect(onDisk(before)).toEqual([{ bot_id: BOT, chat_id: OWNER, message_id: 100 }])
+
+    const after = makePhraseRig({ stateFile: before.stateFile })
+    after.api.fail.deleteMessage = Array.from({ length: 8 }, serverError)
+    after.phrase.recover(BOT)
+    await after.clock.advance(3_600_000)
+    expect(after.api.calls).toHaveLength(9)
+    expect(existsSync(before.stateFile)).toBe(false)
+  })
+
+  test('a line of another bot in the same folder is not touched and not forgotten', async () => {
+    const before = makePhraseRig()
+    await asked(before)
+    const other = makePhraseRig({ stateFile: before.stateFile, config: { ...phraseConfig(), bot_id: 2 } })
+    other.api.nextId = 500
+    other.phrase.recover(2)
+    await asked(other)
+    answered(other)
+    await other.clock.advance(1000)
+    expect(other.api.calls.filter((c) => c.method === 'deleteMessage')).toMatchObject([{ messageId: 500 }])
+    expect(onDisk(before)).toEqual([{ bot_id: BOT, chat_id: OWNER, message_id: 100 }])
+  })
+
+  test('the bot Telegram named counts, not the configured one', async () => {
+    const before = makePhraseRig()
+    await asked(before)
+    const after = makePhraseRig({ stateFile: before.stateFile })
+    after.phrase.recover(2)
+    await after.clock.advance(1000)
+    expect(after.api.calls).toEqual([])
   })
 
   test('a broken state file is ignored', async () => {
     const rig = makePhraseRig()
-    for (const text of ['{', '[]', '{"messages":[{"chat_id":"-100","message_id":1},{"chat_id":"701","message_id":"x"},null]}']) {
+    for (const text of ['{', '[]', '{"messages":[{"chat_id":"-100","message_id":1},{"chat_id":"701","message_id":"x"},null,{"chat_id":"701","message_id":7}]}']) {
       writeFileSync(rig.stateFile, text)
-      rig.phrase.recover()
+      rig.phrase.recover(BOT)
     }
     await rig.clock.advance(0)
     expect(rig.api.calls).toEqual([])
@@ -461,10 +729,10 @@ describe('where it works', () => {
   test('off by default: no call, no file, no other surface silenced', async () => {
     for (const settings of [null, {}, { enabled: false }]) {
       const rig = makePhraseRig({ config: phraseConfig(settings) })
-      rig.phrase.recover()
+      rig.phrase.recover(1)
       await asked(rig)
       rig.phrase.handleEvent(OWNER, toolStart('Bash'))
-      rig.phrase.finish(OWNER, 'reply')
+      answered(rig)
       await rig.clock.advance(60_000)
       expect(rig.api.calls).toEqual([])
       expect(existsSync(rig.stateFile)).toBe(false)

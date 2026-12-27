@@ -35,6 +35,13 @@ export const MultichatConfigSchema = z.object({
 })
 export type MultichatConfig = z.infer<typeof MultichatConfigSchema>
 
+// One character on screen that is a picture: an emoji, a flag or a keycap.
+function isOneEmoji(text: string): boolean {
+  const characters = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)]
+  return characters.length === 1
+    && /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u.test(text)
+}
+
 // One state of the live phrase line. Everything is optional: a missing phrase
 // is the Russian default, a missing id means the phrase stands without an icon.
 // The id has 19 digits, more than a JSON number holds, hence a string.
@@ -42,7 +49,7 @@ const LivePhraseStateSchema = z.object({
   phrase: z.string().trim().min(1).max(64).regex(/^[^\r\n]*$/, 'live_phrase: a phrase is one line').optional(),
   custom_emoji_id: z.string().regex(/^\d{1,32}$/, 'live_phrase: custom_emoji_id is a string of digits, in quotes').optional(),
   // The ordinary emoji the icon is attached to (the Bot API wants one).
-  fallback: z.string().trim().min(1).max(16).optional(),
+  fallback: z.string().max(32).refine(isOneEmoji, 'live_phrase: fallback is one emoji and nothing else').optional(),
 }).optional()
 
 export const AppConfigSchema = z.object({

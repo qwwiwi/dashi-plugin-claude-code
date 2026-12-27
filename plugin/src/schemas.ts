@@ -122,6 +122,9 @@ export const FallbackReplyRouteRequestSchema = z.object({
   // The hook's name for the turn (its dedup token). A repeat with the same
   // name is the same answer asked for again after a failed send.
   turn: z.string().min(1).max(256).optional(),
+  // `prompt_id` of the Stop payload: the turn as the other hooks name it. Only
+  // the live phrase reads it, so an odd one must not cost the owner the answer.
+  prompt_id: z.string().min(1).max(256).optional().catch(undefined),
 })
 export type FallbackReplyRouteRequest = z.infer<typeof FallbackReplyRouteRequestSchema>
 
@@ -520,6 +523,8 @@ export const ClaudePreCompactSchema = z
   .object({
     ...ClaudeHookCommonShape,
     hook_event_name: z.literal('PreCompact'),
+    // «manual» for /compact, «auto» when the context gets full during a turn.
+    trigger: z.unknown().optional(),
   })
   .passthrough()
 
@@ -528,6 +533,24 @@ export const ClaudeLiveHookPayloadSchema = z.discriminatedUnion('hook_event_name
   ClaudePreCompactSchema,
 ])
 export type ClaudeLiveHookPayload = z.infer<typeof ClaudeLiveHookPayloadSchema>
+
+// What the feeder sends about a lookup (scripts/post-hook.ts): that it happened
+// and its ids. Strict: a path or a query in the body means it is not this.
+const LookupShape = {
+  chatId: ClaudeHookCommonShape.chatId,
+  agentId: z.string().optional(),
+  hook_source: z.literal('live'),
+  session_id: z.string().min(1),
+  prompt_id: z.string().optional(),
+  agent_id: z.string().optional(),
+  tool_name: z.enum(['Read', 'Grep', 'Glob']),
+  tool_use_id: z.string().min(1),
+} as const
+export const ClaudeLookupHookSchema = z.discriminatedUnion('hook_event_name', [
+  z.object({ ...LookupShape, hook_event_name: z.literal('PreToolUse') }).strict(),
+  z.object({ ...LookupShape, hook_event_name: z.literal('PostToolUse') }).strict(),
+])
+export type ClaudeLookupHook = z.infer<typeof ClaudeLookupHookSchema>
 
 export const ClaudeHookPayloadSchema = z.discriminatedUnion('hook_event_name', [
   ClaudePreToolUseSchema,

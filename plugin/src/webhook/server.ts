@@ -22,6 +22,7 @@ import type { Logger } from '../log.js'
 import { writeDeadLetter } from '../state/store.js'
 import {
   ClaudeLiveHookPayloadSchema,
+  ClaudeLookupHookSchema,
   WebhookPayloadSchema,
   type WebhookPayload,
 } from '../schemas.js'
@@ -30,6 +31,7 @@ import type { PermissionGateCardSource } from '../telegram/permission-gate-ui.js
 import { sendChannelNotification, normalizeMeta } from '../channel/notify.js'
 import {
   toActivityEvent,
+  toLookupEvent,
   toTodoWriteEvent,
   isTaskMutationEvent,
   type TaskMirrorEvent,
@@ -153,6 +155,7 @@ export interface LiveHookSink {
 export interface LivePhraseSink {
   handleEvent(chatId: string, event: ReturnType<typeof toActivityEvent>): void
   handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void
+  answer(chatId: string, ended?: { turnId?: string | undefined }): () => void
   finish(chatId: string, reason: string): void
 }
 
@@ -510,6 +513,9 @@ async function handleRequest(
           })
         }
       } else if (!subagent) {
+        // After /compact nobody works on a question. An automatic compaction
+        // happens in the middle of a turn, and the turn goes on after it.
+        if (hook.trigger !== 'auto') deps.livePhrase?.finish(hook.chatId, 'compact')
         deps.liveHooks?.handleCompact(hook.chatId, turnId)
       }
     } catch (err) {
@@ -517,6 +523,32 @@ async function handleRequest(
         hook: hook.hook_event_name,
         error: err instanceof Error ? err.message : String(err),
       })
+    }
+    reply(res, 200, { status: 'accepted' })
+    return
+  }
+
+  // A lookup of the live-message feeder: a name and ids, for the two live
+  // surfaces only (see the same branch for full payloads below).
+  const lookup = ClaudeLookupHookSchema.safeParse(parsed)
+  if (lookup.success) {
+    const hook = lookup.data
+    if (!chatIdAllowed(config, hook.chatId)) {
+      log.warn('webhook chatId not in allowlist', { chat_id: hook.chatId })
+      reply(res, 403, { error: 'chatId not in allowlist' })
+      return
+    }
+    if (!isOwnAgentId(hook.agentId)) {
+      reply(res, 404, { error: `agent '${hook.agentId}' not found` })
+      return
+    }
+    try {
+      deps.onHookEvent?.(hook.chatId)
+      const event = toLookupEvent(hook)
+      deps.livePhrase?.handleEvent(hook.chatId, event)
+      deps.liveHooks?.handleEvent?.(hook.chatId, event)
+    } catch (err) {
+      log.warn('lookup dispatch failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
     }
     reply(res, 200, { status: 'accepted' })
     return

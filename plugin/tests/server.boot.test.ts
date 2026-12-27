@@ -139,6 +139,16 @@ describe('pinned card refresh at channel startup', () => {
   })
 })
 
+describe('live phrase recovery at channel startup', () => {
+  test('runs once, after Telegram named the bot and before anything can ask for a line', () => {
+    const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+    expect(source.match(/livePhrase\.recover\(/g)?.length).toBe(1)
+    const at = source.indexOf('livePhrase.recover(botIdentity.id)')
+    expect(at).toBeGreaterThan(source.indexOf('await bot.init()'))
+    expect(at).toBeLessThan(source.indexOf('await startWebhookServer('))
+  })
+})
+
 // ─────────────────────────────────────────────────────────────────────
 // M3 — policy path is the EXACT file path, not a dir hint.
 //

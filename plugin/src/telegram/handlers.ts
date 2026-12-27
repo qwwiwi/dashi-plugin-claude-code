@@ -136,8 +136,8 @@ export interface AlbumDispatchDeps {
 
 // What the inbound handlers need of the live phrase (status/live-phrase.ts).
 export interface LivePhraseControl {
-  onQuestion(chatId: string, album?: string): void
-  onQuestionLost(chatId: string): void
+  onQuestion(chatId: string, messageId?: number): void
+  onQuestionLost(chatId: string, messageIds: ReadonlyArray<number>): void
   finish(chatId: string, reason: string): void
 }
 
@@ -385,7 +385,7 @@ function maybeBumpMirror(ctx: Context, deps: HandlerDeps): void {
   const chatNum = ctx.chat?.id
   if (chatNum === undefined) return
   const chatId = String(chatNum)
-  deps.livePhrase?.onQuestion(chatId, ctx.message?.media_group_id)
+  deps.livePhrase?.onQuestion(chatId, ctx.message?.message_id)
   noteOwnerMessageForLive(deps, chatId)
   if (!hasMirror && !hasHud) return
   // Sequence matters (status-pin wave, 2026-07-04): the pinned status card
@@ -682,7 +682,8 @@ async function gateAndNotify(
   deps.log.info('inbound delivered', { kind, chat_id: decision.chatId })
   const delivered = await sendChannelNotification(deps.server, event, deps.log)
   if (!delivered) {
-    deps.livePhrase?.onQuestionLost(decision.chatId)
+    const messageId = ctx.message?.message_id
+    if (messageId !== undefined) deps.livePhrase?.onQuestionLost(decision.chatId, [messageId])
     // Throw so the poller dead-letters this update AND advances offset (it
     // does that on every handler throw). We never want infinite redelivery
     // for a notify-transport failure — the channel may be torn down.
@@ -1277,7 +1278,11 @@ export async function sendAlbumNotification(
   })
   const delivered = await sendChannelNotification(deps.server, event, deps.log)
   if (!delivered) {
-    deps.livePhrase?.onQuestionLost(ids.chatId)
+    // The items of this album only: a newer question keeps its line.
+    deps.livePhrase?.onQuestionLost(
+      ids.chatId,
+      album.messages.flatMap((m) => (m.messageId !== undefined ? [m.messageId] : [])),
+    )
     // Bug #2 (TASK-4): throw so the caller dead-letters the on-disk
     // album dir. Pre-fix this logged "content lost"; now persistence
     // gives us a recovery path.

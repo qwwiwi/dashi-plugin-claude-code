@@ -527,6 +527,7 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
     statePath: string,
     transcriptPath: string,
     webhookToken = 'tok',
+    payload: Record<string, unknown> = {},
   ): Promise<{ code: number }> {
     return new Promise((resolve) => {
       const child = spawn('bun', [HOOK], {
@@ -542,7 +543,7 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
       })
       child.on('close', (code) => resolve({ code: code ?? -1 }))
       child.on('error', () => resolve({ code: -1 }))
-      child.stdin.end(JSON.stringify({ transcript_path: transcriptPath, session_id: 'sess-e2e' }))
+      child.stdin.end(JSON.stringify({ transcript_path: transcriptPath, session_id: 'sess-e2e', ...payload }))
     })
   }
 
@@ -562,6 +563,23 @@ describe('hook E2E dedup persistence (FIX 1)', () => {
     try {
       await runHook(route.port, join(dir, 'state.json'), transcriptPath)
       expect(route.received[0]).toEqual({ chat_id: '164795011', text, turn: 'u1' })
+    } finally {
+      await route.close()
+    }
+  })
+
+  test('the turn of the Stop payload travels with the answer', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'fr-e2e-'))
+    const transcriptPath = join(dir, 'transcript.jsonl')
+    writeFileSync(
+      transcriptPath,
+      [line('user', TG_PROMPT('164795011', 10)), line('assistant', [{ type: 'text', text: 'ok' }], 'u1')].join('\n') + '\n',
+      'utf8',
+    )
+    const route = await startStubRoute(() => ({ status: 200, json: { status: 'sent' } }))
+    try {
+      await runHook(route.port, join(dir, 'state.json'), transcriptPath, 'tok', { prompt_id: 'turn-1' })
+      expect(route.received[0]).toEqual({ chat_id: '164795011', text: 'ok', turn: 'u1', prompt_id: 'turn-1' })
     } finally {
       await route.close()
     }

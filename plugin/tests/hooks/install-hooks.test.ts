@@ -672,9 +672,24 @@ describe('install-hooks.sh — live message flags', () => {
     const phrase = install({ live_phrase: { enabled: true } })
     expect(phrase.PreToolUse).toEqual(both.PreToolUse!)
     expect(phrase.PostToolUse!.map((e) => e.matcher)).toEqual(both.PostToolUse!.map((e) => e.matcher))
-    expect(phrase.PreCompact).toBeUndefined()
+    expect(phrase.PreCompact!.map((e) => [e.marker, e.hooks[0]!.async])).toEqual([[LIVE_MARKER, true]])
+    expect(phrase.MessageDisplay).toBeUndefined()
 
-    expect(install({ live_phrase: { enabled: false } }).PreToolUse).toBeUndefined()
+    const off = install({ live_phrase: { enabled: false } })
+    expect([off.PreToolUse, off.PreCompact]).toEqual([undefined, undefined])
+  })
+
+  test('the reminder is told the config file of the plugin, and only with the live phrase on', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    const file = join(tmp, "it's config.json")
+    const commands = (config: unknown): string => {
+      writeFileSync(file, JSON.stringify(config))
+      expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir, TELEGRAM_CONFIG_FILE: file }).code).toBe(0)
+      return patchedHooks(readJson()).UserPromptSubmit!.flatMap((e) => e.hooks.map((h) => h.command)).join('\n')
+    }
+    expect(commands({ live_phrase: { enabled: true } })).toContain(`TELEGRAM_CONFIG_FILE='${file.replace("'", "'\\''")}'`)
+    expect(commands({})).not.toContain('TELEGRAM_CONFIG_FILE')
   })
 
   test('without a flag the plugin config decides: live_progress.enabled keeps the step feeders', () => {

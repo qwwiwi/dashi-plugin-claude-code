@@ -387,7 +387,8 @@ export function createRateLimitedTelegramApi(
   //     bucket is at least half full.
   // Otherwise it is refused locally. One attempt, never retried; its own 429
   // closes the gate for progress and background traffic.
-  // `ignoreBudget` drops the bucket condition (a delete spends no send budget).
+  // `ignoreBudget` leaves only the flood gate: a delete spends no send budget and
+  // must not wait for the second part of an answer whose first part is there.
   async function runProgress<T>(
     chatId: string,
     method: string,
@@ -396,18 +397,20 @@ export function createRateLimitedTelegramApi(
   ): Promise<T> {
     const gated = gateRemainingMs()
     if (gated > 0) throw makeFloodGateError(method, gated)
-    const state = getChatState(chatId)
-    if (state.foreground > 0) throw makeProgressBusyError(method, 1000)
-    const t = now()
-    refill(state.bucket, t)
-    refill(globalBucket, t)
-    if (!ignoreBudget && state.bucket.tokens < state.bucket.capacity) {
-      throw makeProgressBusyError(
-        method,
-        (state.bucket.capacity - state.bucket.tokens) / state.bucket.refillPerMs,
-      )
+    if (!ignoreBudget) {
+      const state = getChatState(chatId)
+      if (state.foreground > 0) throw makeProgressBusyError(method, 1000)
+      const t = now()
+      refill(state.bucket, t)
+      refill(globalBucket, t)
+      if (state.bucket.tokens < state.bucket.capacity) {
+        throw makeProgressBusyError(
+          method,
+          (state.bucket.capacity - state.bucket.tokens) / state.bucket.refillPerMs,
+        )
+      }
+      if (globalBucket.tokens < globalBucket.capacity / 2) throw makeProgressBusyError(method, 1000)
     }
-    if (globalBucket.tokens < globalBucket.capacity / 2) throw makeProgressBusyError(method, 1000)
     try {
       return await op()
     } catch (err) {

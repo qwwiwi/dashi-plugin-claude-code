@@ -181,6 +181,16 @@ describe('rate-limited Telegram API: progress calls stay out of the foreground q
     await api.deleteMessage(CHAT, 1, { ...PROGRESS, ignoreBudget: true })
   })
 
+  test('a delete with ignoreBudget goes while a reply hangs', async () => {
+    const clock = new FakeClock()
+    const stub = makeStub(clock)
+    const api = createRateLimitedTelegramApi(stub.api, log, opts(clock))
+    stub.hold = { text: 'reply', gate: new Promise<void>(() => {}) }
+    void api.sendMessage(CHAT, 'reply', {})
+    await flush()
+    await api.deleteMessage(CHAT, 1, { ...PROGRESS, ignoreBudget: true })
+  })
+
   test('a reply does not wait for a progress send in flight', async () => {
     const clock = new FakeClock()
     const stub = makeStub(clock)

@@ -36,6 +36,9 @@
 //     to «no autonomy block» — it can never kill the hook and lose the
 //     channel-discipline reminder itself.
 //
+//   * The same holds for the live-phrase check, which reads the plugin config
+//     with the plugin's own code: a failure there means «no live phrase».
+//
 // Env:
 //   CHAT_ID              the Telegram chat id this session serves. Negative
 //                        ids are groups/supergroups (multichat); anything
@@ -200,13 +203,54 @@ const LIVE_STEPS_REMINDER =
   'no commands, paths, file names, ids or addresses in it.'
 
 /**
+ * Does the plugin show the live phrase in this chat? Asked of the plugin's own
+ * code over the plugin's own settings (its `.env` and config file, the owner,
+ * the chat policy): a raw look at `live_phrase.enabled` would hide the line
+ * about the steps in a chat that has no phrase. Loaded only when the config
+ * switches the phrase on, so nobody else pays for it.
+ */
+async function hasLivePhrase(env: NodeJS.ProcessEnv, chatId: string): Promise<boolean> {
+  try {
+    // Relative paths mean the directory Claude Code was started in, as for the plugin.
+    const { loadEnvFile, prebootEnvFile } = await import('../src/preboot-env.js')
+    const cwd = env.CLAUDE_PROJECT_DIR || process.cwd()
+    const settings: NodeJS.ProcessEnv = { ...env }
+    loadEnvFile(resolve(cwd, prebootEnvFile(env)), settings)
+    const stateDir = resolve(cwd, settings.TELEGRAM_STATE_DIR ?? '')
+    settings.TELEGRAM_STATE_DIR = stateDir
+    settings.TELEGRAM_CONFIG_FILE = resolve(cwd, settings.TELEGRAM_CONFIG_FILE || resolve(stateDir, 'config.json'))
+    const raw: unknown = JSON.parse(readFileSync(settings.TELEGRAM_CONFIG_FILE, 'utf8'))
+    if ((raw as { live_phrase?: { enabled?: unknown } } | null)?.live_phrase?.enabled !== true) return false
+
+    const [{ loadConfig }, { loadPolicyFromPath, resolveMultichatPaths }, { livePhraseChat }] = await Promise.all([
+      import('../src/config.js'),
+      import('../src/chats/policy-loader.js'),
+      import('../src/status/live-phrase-chat.js'),
+    ])
+    // The token decides nothing here; a hook may have to do without it.
+    const config = loadConfig({ ...settings, TELEGRAM_BOT_TOKEN: settings.TELEGRAM_BOT_TOKEN || '1:not-used-by-the-reminder' })
+    const loadPolicy = (): ReturnType<typeof loadPolicyFromPath> | null => {
+      if (!config.multichat.enabled) return null
+      try {
+        return loadPolicyFromPath(resolveMultichatPaths(config.multichat, settings, cwd).policyPath)
+      } catch {
+        return null // the plugin runs without the policy then, too
+      }
+    }
+    return livePhraseChat(config, loadPolicy()) === chatId
+  } catch {
+    return false
+  }
+}
+
+/**
  * One line asking for human step descriptions, emitted only while the live
  * message is on for this direct chat: `live_progress.enabled` in the plugin
  * config (state dir from the baked TELEGRAM_STATE_DIR) and not switched off
  * by `/live off` or the TELEGRAM_LIVE_PROGRESS kill switch. FAIL-OPEN: any
  * missing or unreadable file means no line; it can never gate the turn.
  */
-export function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   try {
     const chatId = (env.CHAT_ID ?? '').trim()
     if (!/^[1-9]\d*$/.test(chatId)) return undefined
@@ -215,18 +259,16 @@ export function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): string 
     if (stateDir === '') return undefined
     const configPath = env.TELEGRAM_CONFIG_FILE?.trim() || resolve(stateDir, 'config.json')
     const config: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
-    const { live_progress: live, live_phrase: phrase } = (config ?? {}) as {
-      live_progress?: { enabled?: unknown }
-      live_phrase?: { enabled?: unknown }
-    }
-    // The live phrase stands instead of the live message: nobody sees the steps.
-    if (live?.enabled !== true || phrase?.enabled === true) return undefined
+    const live = (config as { live_progress?: { enabled?: unknown } } | null)?.live_progress
+    if (live?.enabled !== true) return undefined
     try {
       const state: unknown = JSON.parse(readFileSync(resolve(stateDir, 'live-progress.json'), 'utf8'))
       if ((state as { switched_off?: unknown } | null)?.switched_off === true) return undefined
     } catch {
       // No state file yet: the switch is on.
     }
+    // The live phrase stands instead of the live message: nobody sees the steps.
+    if (await hasLivePhrase(env, chatId)) return undefined
     return LIVE_STEPS_REMINDER
   } catch {
     return undefined
@@ -239,7 +281,7 @@ export function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): string 
  *  block loads its module lazily. */
 export async function composeReminder(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const channel = reminderForChat(env.CHAT_ID)
-  const live = liveStepsReminder(env)
+  const live = await liveStepsReminder(env)
   const autonomy = await autonomyReminder(env)
   const tov = tovReminder(env)
   return [channel, live, autonomy, tov]

@@ -182,6 +182,8 @@ export interface SendMessageOpts extends CustomEmojiOpts {
   // only when no reply waits and the chat has spare budget, takes no token a
   // reply needs, and its own 429 never costs a reply its retries.
   progress?: boolean
+  // Exactly one attempt: the reliable layer neither repeats nor dead-letters it.
+  once?: boolean
 }
 
 export interface EditOpts extends CustomEmojiOpts {
@@ -197,6 +199,8 @@ export interface EditOpts extends CustomEmojiOpts {
   background?: boolean
   // The live message. See SendMessageOpts.progress.
   progress?: boolean
+  // See SendMessageOpts.once.
+  once?: boolean
 }
 
 // Options for calls made by a non-essential surface (the live message).
@@ -206,9 +210,10 @@ export interface BackgroundCallOpts {
   background?: boolean
   // The live message. See SendMessageOpts.progress.
   progress?: boolean
-  // With `progress`: do not wait until the send budget of the chat is full. For
-  // a delete, which spends none of it: the live phrase goes right after the
-  // answer, and that answer has just taken a token.
+  // With `progress`: wait neither for the send budget of the chat nor for the
+  // replies in its queue. For a delete, which spends none of the budget: the
+  // live phrase goes with the first part of an answer, while the next parts are
+  // still on their way.
   ignoreBudget?: boolean
 }
 
@@ -810,9 +815,10 @@ export interface ToolDeps {
   telegramApi: TelegramApi
   log: Logger
   statusManager: StatusManager
-  // Live phrase: removed when an answer went out. Synchronous, never throws,
-  // never waits for Telegram. Absent = the feature is not wired.
-  livePhrase?: { finish(chatId: string, reason: string): void }
+  // Live phrase: `answer` is asked at the start of a tool that answers, its
+  // result is called at the first confirmed delivery (later calls do nothing).
+  // Synchronous, never throws, never waits for Telegram. Absent = not wired.
+  livePhrase?: { answer(chatId: string): () => void; finish(chatId: string, reason: string): void }
   // H4 fix (2026-05-23): when multichat is enabled, the policy is the
   // authoritative outbound allowlist. Omitted in legacy DM-only mode.
   policy?: MultichatPolicy
@@ -1276,7 +1282,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
 
         const replyToId = args.reply_to !== undefined ? Number(args.reply_to) : undefined
 
+        const answered = deps.livePhrase?.answer(args.chat_id)
         const sentIds: number[] = []
+        const noteSent = (messageId: number): void => {
+          sentIds.push(messageId)
+          answered?.()
+        }
 
         // ── M1 Rich Messages (Bot API 10.1) ─────────────────────────────
         // Attempt a single RAW-markdown rich send when ALL conditions hold.
@@ -1336,7 +1347,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           if (replyToId !== undefined) richOpts.reply_to_message_id = replyToId
           const res = await telegramApi.sendRichMessage(args.chat_id, richBody, richOpts)
           if ('message_id' in res) {
-            sentIds.push(res.message_id)
+            noteSent(res.message_id)
             richSent = true
           }
           // else res.fallback === true → fall through to the HTML path below.
@@ -1362,7 +1373,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             const chunk = chunks[i] as string
             try {
               const out = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-              sentIds.push(out.message_id)
+              noteSent(out.message_id)
             } catch (err) {
               if (isTelegramHtmlParseError(err)) {
                 // Telegram rejected our HTML. Retry the SAME chunk as plain
@@ -1377,7 +1388,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                 // A quote cannot exist without markup: send its text, not tags.
                 const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
                 const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
-                sentIds.push(out.message_id)
+                noteSent(out.message_id)
               } else {
                 throw err
               }
@@ -1397,7 +1408,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             if (args.format === 'markdownv2') chunkOpts.parse_mode = 'MarkdownV2'
             const chunk = chunks[i] as string
             const sent = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-            sentIds.push(sent.message_id)
+            noteSent(sent.message_id)
           }
         }
 
@@ -1410,10 +1421,8 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           const out = isPhotoExtension(canonical)
             ? await telegramApi.sendPhoto(args.chat_id, canonical, opts)
             : await telegramApi.sendDocument(args.chat_id, canonical, opts)
-          sentIds.push(out.message_id)
+          noteSent(out.message_id)
         }
-
-        deps.livePhrase?.finish(args.chat_id, 'reply')
 
         // Real answer shipped — clear the transient status. complete() is
         // idempotent (no-op when no status is active), so this is safe even
@@ -1522,6 +1531,9 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           return toolError(name, err instanceof Error ? err.message : String(err))
         }
         const messageId = Number(args.message_id)
+        // The Stop hook takes a delivered edit for the answer of the turn
+        // (REPLY_TOOL_NAMES in scripts/fallback-reply-hook.ts); so does this.
+        const answered = deps.livePhrase?.answer(args.chat_id)
         // Wave 2: re-render the message richly IN PLACE when its new body
         // carries a construct the legacy edit degrades. Same gate as the
         // reply path — content decides, shields veto — so a progress card
@@ -1550,6 +1562,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // a tool error. Only an explicit { fallback: true } falls through.
           const res = await telegramApi.editRichMessage(args.chat_id, messageId, editRichBody)
           if ('ok' in res) {
+            answered?.()
             return { content: [{ type: 'text', text: `edited (id: ${args.message_id})` }] }
           }
         }
@@ -1595,6 +1608,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             sentPlain = true
           }
         }
+        answered?.()
         const cut = sentPlain && plainBody.length < unquoted.length
         const note = cut ? `, as plain text cut to ${TELEGRAM_MAX_MESSAGE} chars` : ''
         return { content: [{ type: 'text', text: `edited (id: ${args.message_id}${note})` }] }
@@ -1796,9 +1810,10 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         if (args.height !== undefined) params.height = args.height
         // ONE attempt. A Bot API error (unknown method, bad widget, ...) goes
         // back to the agent as-is minus secrets; the agent decides what next.
+        const answered = deps.livePhrase?.answer(args.chat_id)
         try {
           const sent = await telegramApi.sendWidget(args.chat_id, params)
-          deps.livePhrase?.finish(args.chat_id, 'widget')
+          answered?.()
           return { content: [{ type: 'text', text: `widget sent (id: ${sent.message_id})` }] }
         } catch (err) {
           return toolError(name, redactSecrets(err instanceof Error ? err.message : String(err)))
@@ -1841,8 +1856,9 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         }
         if (args.caption !== undefined) delivery.caption = args.caption
         if (args.reply_to !== undefined) delivery.replyTo = Number(args.reply_to)
+        const answered = deps.livePhrase?.answer(args.chat_id)
         const out = await deliverComponent(telegramApi, delivery)
-        if (out.kind !== 'failed') deps.livePhrase?.finish(args.chat_id, 'component')
+        if (out.kind === 'widget' || out.kind === 'text') answered?.()
         switch (out.kind) {
           case 'widget':
             deps.componentMessages?.record(args.chat_id, out.messageId)
@@ -1876,13 +1892,14 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
               `(the record lives only while the channel runs) — nothing was sent or deleted; send a new component with send_component instead`,
           )
         }
+        const answered = deps.livePhrase?.answer(args.chat_id)
         const out = await deliverComponent(telegramApi, {
           chatId: args.chat_id,
           component: args.component,
           data: args.data,
           redact,
         })
-        if (out.kind !== 'failed') deps.livePhrase?.finish(args.chat_id, 'component')
+        if (out.kind === 'widget' || out.kind === 'text') answered?.()
         switch (out.kind) {
           case 'widget': {
             deps.componentMessages?.record(args.chat_id, out.messageId)

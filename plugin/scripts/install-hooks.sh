@@ -32,7 +32,7 @@
 # the plugin config decides (live_progress.enabled); --no-live-progress removes
 # them. Only entries with the installer's own marker are touched.
 # live_phrase.enabled in the plugin config registers the same step feeders with
-# Read|Grep|Glob on top (docs/live-phrase.md); there is no flag for it.
+# Read|Grep|Glob on top, and PreCompact (docs/live-phrase.md); it has no flag.
 # --live-sentences is EXPERIMENTAL and off by default: it adds the
 # MessageDisplay feeder (a sentence may arrive after the step it precedes).
 # A re-run without it keeps an earlier opt-in; --no-live-sentences removes it.

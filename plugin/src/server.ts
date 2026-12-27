@@ -495,9 +495,6 @@ const livePhrase = new LivePhrase({
   policy: multichatPolicy ?? null,
   stateFile: join(statePaths.root, 'live-phrase.json'),
 })
-// Also with the feature off: a line left by an earlier process must go. No
-// state file (the feature was never on) means no call.
-livePhrase.recover()
 // Where the live phrase is on, no other surface shows the same work.
 const muted = (chatId: string): boolean => livePhrase.owns(chatId)
 
@@ -1639,6 +1636,11 @@ try {
   // shutdown() schedules process.exit; throw so the async stack stops.
   throw err
 }
+
+// A line left on screen by an earlier process, also with the feature off. Only
+// now is it known which bot this is, and only its own lines may be deleted. No
+// state file (the feature was never on) means no call.
+livePhrase.recover(botIdentity.id)
 
 // Prompts an earlier run could not delete. Never rejects.
 void askUserQuestionUi.releaseEarlierPrompts()
