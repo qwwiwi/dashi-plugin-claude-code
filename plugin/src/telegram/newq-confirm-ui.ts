@@ -3,8 +3,7 @@
 // `/new` clears the current Claude Code context (it runs the native `/clear`).
 // Because that is irreversible, a bare `/new` does NOT act immediately: it
 // posts a confirmation card with two buttons. The tap is what actually drives
-// the pane, routed through the RELIABLE `sendControlCommand` (probe → optionally
-// interrupt → send → confirm), never a blind Enter.
+// the pane, the same way as every `/cc` (`runSessionCommand`), never a blind Enter.
 //
 // Callback data uses the `newq:` prefix so it never collides with the other
 // inline flows sharing bot.on('callback_query:data'):
@@ -21,14 +20,7 @@
 // else gets an answerCallbackQuery toast and NOTHING is typed. Auth precedes
 // parsing so a non-allowed caller learns nothing about the flow.
 
-import {
-  sendControlCommand,
-  type ControlCommandResult,
-  type KeysCaptureExec,
-  type KeysExec,
-  type TmuxKeysTarget,
-} from '../commands/keys.js'
-import { controlFailureMessage } from './control-result.js'
+import { runSessionCommand, type SessionPane } from '../commands/session-command.js'
 import type { InlineKeyboardLike } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 
@@ -166,20 +158,12 @@ export interface NewqCallbackContext {
   ): Promise<void>
 }
 
-// Injectable control-command sender — defaults to the real reliable
-// `sendControlCommand`. Tests pass a fake so they never touch tmux.
-export type ControlSender = (
-  target: TmuxKeysTarget,
-  name: string,
-  opts: { interruptIfBusy?: boolean; exec?: KeysExec; captureExec?: KeysCaptureExec; sleep?: (ms: number) => Promise<void> },
-) => Promise<ControlCommandResult>
-
 export interface NewqCallbackDeps {
   allowedUserIds: readonly number[]
-  tmuxKeysTarget?: TmuxKeysTarget
+  pane?: SessionPane
   log: Logger
-  // Injected for tests; defaults to the real reliable sender.
-  sendControl?: ControlSender
+  // Injected for tests.
+  runCommand?: typeof runSessionCommand
   // FIX-8: owner DM chat ids (resolveOwnerChatIds). A confirm from a non-owner
   // chat is refused (the /clear drives the single global DM session). Omitted →
   // check skipped (legacy/tests).
@@ -252,7 +236,7 @@ export async function handleNewqCallback(
     }
   }
 
-  if (deps.tmuxKeysTarget === undefined) {
+  if (deps.pane === undefined) {
     await ctx.answerCallbackQuery({ text: 'pane недоступен' })
     await ctx.editMessageText('<b>новый диалог</b> — pane недоступен.', { parse_mode: 'HTML' })
     return true
@@ -270,12 +254,13 @@ export async function handleNewqCallback(
       error: err instanceof Error ? err.message : String(err),
     })
   }
-  const send = deps.sendControl ?? sendControlCommand
-  const result = await send(deps.tmuxKeysTarget, 'clear', { interruptIfBusy: true })
-  if (result.ok && ctx.chatId !== undefined) deps.onCleared?.(ctx.chatId)
-  const text = result.ok
-    ? '<b>новый диалог</b> — контекст очищен.'
-    : controlFailureMessage(result.reason)
-  await ctx.editMessageText(text, { parse_mode: 'HTML' })
+  const run = deps.runCommand ?? runSessionCommand
+  const result = await run({ name: 'clear', rest: '' }, ctx.chatId ?? '', deps.pane, deps.log)
+  if (result.status === 'done' && ctx.chatId !== undefined) deps.onCleared?.(ctx.chatId)
+  await ctx.editMessageText(result.html, {
+    parse_mode: 'HTML',
+    ...(result.keyboard !== undefined ? { reply_markup: result.keyboard } : {}),
+  })
+  result.onDelivered?.()
   return true
 }

@@ -4,8 +4,8 @@
 // Control commands: /help, /status, /stop, /compact, /new, /mirror, /keys, /cc,
 // /lease, /card.
 // The session-driving controls (/stop, /compact, /new-confirm, /cc, /keys) act
-// on the agent's tmux pane through the RELIABLE injection layer in keys.ts
-// (probe → optionally interrupt → send → confirm), never a blind Enter.
+// on the agent's tmux pane; commands are typed only by session-command.ts,
+// never with a blind Enter.
 // Still NOT a command: /halt.
 //
 // Parsing rules:
@@ -22,7 +22,7 @@
 //   - /card sends a FRESH model-free status card (the plugin's own status
 //     widget service) and never wakes Claude either.
 //   - /compact injects Claude Code's own /compact into the pane via
-//     sendControlCommand and reports the REAL result (ok/busy/dialog/…).
+//     runSessionCommand and reports the REAL result (ok/busy/dialog/…).
 //   - /new is one-tap-with-confirm: a bare /new posts a confirmation card;
 //     the tap (newq: callback in server.ts) runs the destructive /clear.
 //   - /stop sends Escape (interrupt) into the pane; falls back to a channel
@@ -34,21 +34,13 @@ import type { TelegramApi, InlineKeyboardLike } from '../channel/tools.js'
 import { sendChannelNotification, type ChannelEvent } from '../channel/notify.js'
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import {
-  capturePane,
-  classifyPane,
   parseCcCommand,
-  sendSlashCommand,
   sendNamedKey,
-  sendControlCommand,
-  type ControlCommandOpts,
-  type KeysCaptureExec,
-  type KeysExec,
-  type TmuxKeysTarget,
 } from './keys.js'
+import { dropWaitingCommands, runSessionCommand, type SessionCommandResult, type SessionPane } from './session-command.js'
 import { buildKeysKeyboard, KEYS_PANEL_HEADER } from '../telegram/keys-panel-ui.js'
 import { buildCcKeyboard, CC_PANEL_HEADER } from '../telegram/cc-panel-ui.js'
 import { buildNewConfirmCard } from '../telegram/newq-confirm-ui.js'
-import { controlFailureMessage } from '../telegram/control-result.js'
 import { readContextUsage, formatContextUsage } from '../status/context-usage.js'
 import { DEFAULT_CONTEXT_WINDOW_TOKENS, resolveContextWindowForModel } from '../config.js'
 import {
@@ -201,14 +193,9 @@ export interface OobContext {
   // /keys target — the pane of the agent's Claude session. Undefined when the
   // plugin can't resolve a pane (no tmux config); the handler then explains.
   // `exec` (send-keys) / `captureExec` (capture-pane) / `sleep` are test-only
-  // injection seams — production wires only `target`, so /compact drives the
-  // real tmux through sendControlCommand's own defaults.
-  tmuxKeys?: {
-    target: TmuxKeysTarget
-    exec?: KeysExec
-    captureExec?: KeysCaptureExec
-    sleep?: (ms: number) => Promise<void>
-  }
+  // injection seams. The rest serves /cc and /compact: who may see the screen, what to hide in it, and the
+  // cards with option buttons.
+  tmuxKeys?: SessionPane
   // /card — the model-free status card service. Undefined when
   // status_widget.enabled=false; the handler then explains.
   statusWidget?: {
@@ -253,6 +240,9 @@ export interface OobResult {
   // the permission gate sends its Allow/Deny keyboard. Existing replies omit
   // it and Telegram sends a plain message.
   replyToTelegram?: { text: string; parseMode?: 'HTML'; inlineKeyboard?: InlineKeyboardLike }
+  // /cc: the answer that comes seconds later. Never awaited where updates are
+  // handled; executeOobResult sends it when it is there.
+  later?: Promise<SessionCommandResult>
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -273,7 +263,7 @@ function helpText(live: boolean, withMirror: boolean): string {
     + '<code>/mirror on|off|status</code> — управлять зеркалом терминала (tmux, обновляется в реальном времени)\n'
     + (live ? `<code>/live on|off</code> — ход работы: шаги одним тихим сообщением${liveNote}\n` : '')
     + '<code>/keys</code> — панель кнопок: тап = нажатие в сессии (ответить на нативный диалог Claude Code; есть ⌫ backspace и 🧹 clear)\n'
-    + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>\n'
+    + '<code>/cc</code> — панель команд Claude Code (тап = выполнить); либо <code>/cc &lt;команда&gt;</code>: <code>/cc model opus</code>; без имени – <code>/cc model</code>, <code>/cc effort</code> – выбор кнопками\n'
     + '<code>/card</code> — прислать свежую карточку статуса (без участия модели)\n'
     + '<code>/lease &lt;scope&gt;</code> — выдать мандат автономии (напр. <code>/lease деплой стейджинга; ttl=48h</code>); без аргумента — список активных\n\n'
     + '<i>примечание: /stop — best-effort: посылает Escape в сессию, но не может '
@@ -651,6 +641,9 @@ export async function handleOobCommand(
 
     case 'stop': {
       ctx.log.info('oob /stop', { chat_id: ctx.chatId })
+      // Before anything is awaited: a /cc that still waits for its turn must not
+      // run after the Escape. Each of them gets its own answer.
+      if (ctx.tmuxKeys) dropWaitingCommands(ctx.tmuxKeys.target)
       // Cancel any active status — the user explicitly asked to halt, so
       // leaving "Печатает..." pulsing while we wait for Claude to notice
       // the channel event would be confusing. Best-effort: errors in cancel
@@ -695,9 +688,8 @@ export async function handleOobCommand(
     }
 
     case 'compact': {
-      // Non-destructive: shrink the session context. Runs Claude Code's own
-      // /compact reliably (probe → interrupt-if-busy → send → confirm) and
-      // reports the REAL outcome so the owner knows if it actually fired.
+      // Non-destructive: shrink the session context. The same as `/cc compact`:
+      // interrupts a busy session and reports what really came of it.
       if (!ctx.tmuxKeys) {
         return {
           handled: true,
@@ -709,20 +701,10 @@ export async function handleOobCommand(
         }
       }
       ctx.log.info('oob /compact', { chat_id: ctx.chatId })
-      const opts: ControlCommandOpts = { interruptIfBusy: true }
-      if (ctx.tmuxKeys.exec) opts.exec = ctx.tmuxKeys.exec
-      if (ctx.tmuxKeys.captureExec) opts.captureExec = ctx.tmuxKeys.captureExec
-      if (ctx.tmuxKeys.sleep) opts.sleep = ctx.tmuxKeys.sleep
-      const res = await sendControlCommand(ctx.tmuxKeys.target, 'compact', opts)
       return {
         handled: true,
         command: 'compact',
-        replyToTelegram: {
-          text: res.ok
-            ? '<b>контекст сжимается</b> — команда принята сессией.'
-            : controlFailureMessage(res.reason),
-          parseMode: 'HTML',
-        },
+        later: runSessionCommand({ name: 'compact', rest: '' }, ctx.chatId, ctx.tmuxKeys, ctx.log),
       }
     }
 
@@ -984,7 +966,6 @@ export async function handleOobCommand(
         }
       }
       ctx.log.info('oob /cc', { chat_id: ctx.chatId, name: cc.name })
-      const shown = cc.rest ? `/${cc.name} ${cc.rest}` : `/${cc.name}`
 
       // IT2-6: typed `/cc clear` is DESTRUCTIVE (wipes the context) → route
       // through the SAME confirm card as /new, hud:new and ccmd:clear. Never a
@@ -1004,57 +985,9 @@ export async function handleOobCommand(
         }
       }
 
-      // FIX-6 (Codex): the typed /cc path must NOT blind-fire into a busy pane
-      // or an open dialog. Argless CONTROL `compact` goes through the reliable
-      // state-aware sender (probe → interrupt-if-busy → confirm), exactly like the
-      // ccmd: button, and reports the REAL result. `compact` is non-destructive so
-      // it stays one-tap.
-      if (cc.rest === '' && cc.name === 'compact') {
-        const opts: ControlCommandOpts = { interruptIfBusy: true }
-        if (ctx.tmuxKeys.exec) opts.exec = ctx.tmuxKeys.exec
-        if (ctx.tmuxKeys.captureExec) opts.captureExec = ctx.tmuxKeys.captureExec
-        if (ctx.tmuxKeys.sleep) opts.sleep = ctx.tmuxKeys.sleep
-        const res = await sendControlCommand(ctx.tmuxKeys.target, cc.name, opts)
-        return {
-          handled: true,
-          command: 'cc',
-          replyToTelegram: {
-            text: res.ok
-              ? `<b>отправлено в сессию:</b> <code>${escapeHtml(shown)}</code>`
-              : controlFailureMessage(res.reason),
-            parseMode: 'HTML',
-          },
-        }
-      }
-
-      // Other /cc <cmd> (argful, e.g. `model opus`, or read-only `context`):
-      // at MINIMUM probe the pane and refuse if it is not idle (dialog/busy/
-      // unknown), so a trailing Enter can never approve a dialog or get queued
-      // behind a busy tool. Only a positively-idle pane gets the blind send.
-      const state = classifyPane(await capturePane(ctx.tmuxKeys.target, ctx.tmuxKeys.captureExec))
-      if (state !== 'idle') {
-        return {
-          handled: true,
-          command: 'cc',
-          replyToTelegram: {
-            text:
-              `<b>/cc</b> — сессия не готова (<code>${state}</code>), не отправляю `
-              + `<code>${escapeHtml(shown)}</code>. Попробуй позже или через /keys.`,
-            parseMode: 'HTML',
-          },
-        }
-      }
-      const sent = await sendSlashCommand(ctx.tmuxKeys.target, cc, ctx.tmuxKeys.exec)
-      return {
-        handled: true,
-        command: 'cc',
-        replyToTelegram: {
-          text: sent.ok
-            ? `<b>отправлено в сессию:</b> <code>${escapeHtml(shown)}</code>`
-            : `<b>/cc</b> — tmux ошибка: <code>${escapeHtml(sent.error)}</code>`,
-          parseMode: 'HTML',
-        },
-      }
+      // One way for every command (session-command.ts). Not awaited: the next
+      // update (/stop, a button) must not wait for it.
+      return { handled: true, command: 'cc', later: runSessionCommand(cc, ctx.chatId, ctx.tmuxKeys, ctx.log) }
     }
   }
 }
@@ -1088,11 +1021,27 @@ export async function executeOobResult(
       })
     }
   }
+  if (result.later) void sendLater(result.later, result.command, ctx)
   if (result.notifyChannel) {
     const event: ChannelEvent = {
       content: result.notifyChannel.content,
       meta: result.notifyChannel.meta,
     }
     await sendChannelNotification(server, event, ctx.log)
+  }
+}
+
+async function sendLater(later: Promise<SessionCommandResult>, command: string, ctx: OobContext): Promise<void> {
+  try {
+    const res = await later
+    // No text: the card with the buttons is the answer.
+    if (res.html === '') return
+    await ctx.telegramApi.sendMessage(ctx.chatId, res.html, {
+      parse_mode: 'HTML',
+      ...(res.keyboard !== undefined ? { reply_markup: res.keyboard } : {}),
+    })
+    res.onDelivered?.()
+  } catch (err) {
+    ctx.log.warn('oob late reply failed', { command, error: err instanceof Error ? err.message : String(err) })
   }
 }

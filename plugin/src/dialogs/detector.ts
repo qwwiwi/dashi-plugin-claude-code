@@ -21,13 +21,16 @@
 //     only on a screen that holds nothing else: those dialogs come up before
 //     the session starts, when no tool has printed anything yet;
 //   - a picker is accepted only right under the echo of its slash command,
-//     which Claude Code prints from column 0.
+//     which Claude Code prints from column 0. So is the question «Switch
+//     model?», which `/model <name>` and the model picker lead to.
 // The permission prompt is deliberately not in the table: it has its own
 // card (PermissionRequest hook); seen only on the screen it stays text.
 //
 // The table is tied to the screens of Claude Code 2.1.354 (fixtures in
 // tests/dialogs/fixtures). A changed layout stops matching and falls back to
-// text with the keypad.
+// text with the keypad. «Switch model?» has no captured screen: its words and
+// their order come from the program itself (2.1.331; the same words are in
+// 2.1.346, 2.1.355 and 2.1.358), its frame from the other dialogs.
 //
 // PURE: no I/O.
 
@@ -35,6 +38,7 @@ import { fingerprintOf } from './fingerprint.js'
 
 export type DialogSignature =
   | 'model-picker'
+  | 'model-switch'
   | 'effort-picker'
   | 'resume-picker'
   | 'folder-trust'
@@ -133,6 +137,18 @@ function splitScreen(text: string): Screen {
   }
 }
 
+// The input box of Claude Code: the last two rules drawn from column 0 with the
+// prompt under the first one. Null when it is not on the screen. Unlike the
+// dialogs it is looked for in a pane of any width.
+export function inputBox(text: string): { above: string[]; draft: string[] } | null {
+  const lines = text.split('\n').map((l) => l.replace(/\s+$/, ''))
+  const rules = lines.flatMap((l, i) => (/^─{10,}$/.test(l) ? [i] : []))
+  if (rules.length < 2) return null
+  const top = rules[rules.length - 2]!
+  const draft = lines.slice(top + 1, rules[rules.length - 1]!)
+  return draft.length > 0 && PROMPT_RE.test(draft[0]!) ? { above: lines.slice(0, top), draft } : null
+}
+
 // One line; the UI cuts it to the button width after the secrets are hidden.
 function clipLabel(s: string): string {
   return s.replace(/\s+/g, ' ').trim()
@@ -199,6 +215,69 @@ function matchModelPicker(s: Screen): Draft | null {
     signature: 'model-picker',
     question: 'Какую модель включить',
     options,
+    cursor,
+    axis: 'vertical',
+    risk: 'neutral',
+    escCloses: true,
+  }
+}
+
+// ── «Switch model?» ─────────────────────────────────────────────────────
+
+const SWITCH_CACHED =
+  /^Your next response will be slower and use more tokens This conversation is cached for the current model\. Switching to (\S.{0,60}) means the full history gets re-read\.$/
+// The other subtitle: the window was raised by somebody's hook, and what
+// follows are the hook's own words. They are shown, never interpreted.
+const SWITCH_HOOK = /^A PreModelSwitch hook asked you to confirm\b[.:]?\s*(.*)$/
+const SWITCH_FOOTER = 'enter to confirm · esc to cancel'
+const MAX_HOOK_WORDS = 600
+
+// A narrow pane breaks any line of this window, so each part is joined first.
+function matchModelSwitch(s: Screen): Draft | null {
+  const c = s.content.map((l) => l.trim())
+  if (c.length < 5 || !/^❯[ \u00a0]\/model(?:[ \u00a0]+\S.*)?$/.test(lastNonBlank(s.above))) return null
+  if (c[0] !== 'Switch model?' || c[c.length - 1]!.toLowerCase() !== SWITCH_FOOTER) return null
+  const rows = c.slice(1, -1)
+  const first = rows.findIndex((l) => /^(?:❯\s+)?1\.\s/.test(l))
+  if (first < 1) return null
+
+  const found: string[] = []
+  let cursor = -1
+  for (const row of rows.slice(first)) {
+    const m = /^(❯\s+)?(\d)\.\s+(\S.*)$/.exec(row)
+    if (!m) {
+      // The rest of an option that did not fit in one line.
+      if (row.startsWith('❯')) return null
+      found[found.length - 1] += ` ${row}`
+      continue
+    }
+    if (Number(m[2]) !== found.length + 1) return null
+    if (m[1] !== undefined) {
+      if (cursor !== -1) return null
+      cursor = found.length
+    }
+    found.push(m[3]!)
+  }
+  const [yes, no] = found
+  const model = /^Yes, switch to (\S.{0,60})$/.exec(yes ?? '')?.[1]
+  if (found.length !== 2 || yes === undefined || model === undefined || no !== 'No, go back' || cursor === -1) return null
+
+  const words = rows.slice(0, first).join(' ')
+  const cached = SWITCH_CACHED.exec(words)
+  const hook = SWITCH_HOOK.exec(words)
+  if (cached ? cached[1] !== model : hook === null) return null
+  const said = hook?.[1] ?? ''
+  if (said.length > MAX_HOOK_WORDS) return null
+  return {
+    signature: 'model-switch',
+    question: cached
+      ? `Сменить модель на ${model}? Весь разговор прочитается заново: следующий ответ будет медленнее и потратит больше токенов.`
+      : `Сменить модель на ${model}? Подтвердить просит хук PreModelSwitch.`,
+    ...(said !== '' ? { detail: said } : {}),
+    options: [
+      { label: `Да, включить ${model}`, raw: yes },
+      { label: 'Нет, оставить как есть', raw: no },
+    ],
     cursor,
     axis: 'vertical',
     risk: 'neutral',
@@ -392,6 +471,7 @@ function matchBypassWarning(s: Screen): Draft | null {
 // The versioned table. Order does not matter: the titles differ.
 const SIGNATURES: ReadonlyArray<(s: Screen) => Draft | null> = [
   matchModelPicker,
+  matchModelSwitch,
   matchEffortPicker,
   matchResumePicker,
   matchFolderTrust,

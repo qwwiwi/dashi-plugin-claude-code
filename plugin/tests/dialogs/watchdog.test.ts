@@ -77,6 +77,7 @@ function rig(startText: string, opts: { relay?: boolean } = {}): Rig {
           chatId: CHAT,
           paneId: 'p',
           capture,
+          onPane: (work) => work(),
           pressKeys: async (tokens) => {
             keys.push(...tokens)
             return true

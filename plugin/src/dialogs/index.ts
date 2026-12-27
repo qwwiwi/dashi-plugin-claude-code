@@ -9,14 +9,17 @@ import { resolveDialogsConfig, resolveOwnerChatIds, type AppConfig } from '../co
 import {
   capturePane,
   parseKeyTokens,
-  sendKeys,
+  runOnPaneChain,
+  sendKeysInner,
   type KeysCaptureExec,
   type KeysExec,
   type TmuxKeysTarget,
 } from '../commands/keys.js'
 import type { TelegramApi } from '../channel/tools.js'
 import type { Logger } from '../log.js'
+import type { Detection, MenuDialog } from './detector.js'
 import { createDialogRelay, type DialogCallbackContext, type DialogRelay } from './relay.js'
+import { buildScreenAlert } from './ui.js'
 import { createDialogWatchdog, type DialogWatchdog } from './watchdog.js'
 
 export { DLG_PREFIX } from './ui.js'
@@ -46,6 +49,14 @@ export interface DialogWatch {
   relay: DialogRelay | undefined
   /** Press whitelisted keys in the pane. False when any of them is refused. */
   pressKeys(tokens: readonly string[]): Promise<boolean>
+  /** Send the buttons for a menu to this chat now. False when it cannot get them. */
+  showCard(chatId: string, menu: MenuDialog): Promise<boolean>
+  /** A command showed this dialog in the owner's chat as text: no second message about it. */
+  noteShown(chatId: string, fingerprint: string): void
+  /** The watchdog stays out while `work` drives the pane. */
+  hold<T>(work: () => Promise<T>): Promise<T>
+  /** The session stands on a dialog, or its card is open. */
+  waitsForPerson(): boolean
   /** Start the capture loop. */
   start(): void
   stop(): void
@@ -76,14 +87,17 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
 
   const capture = (): Promise<string> => capturePane(target, deps.captureExec)
 
-  async function pressKeys(tokens: readonly string[]): Promise<boolean> {
+  const onPane = <T>(work: () => Promise<T>): Promise<T> => runOnPaneChain(target, work)
+
+  // Only inside `onPane`.
+  async function pressHere(tokens: readonly string[]): Promise<boolean> {
     // The whole list is checked before the first key goes out.
     const parsed = parseKeyTokens(tokens.join(' '))
     if ('error' in parsed || parsed.steps.length !== tokens.length) {
       log.warn('dialogs: key refused', { reason: 'error' in parsed ? parsed.error : 'token count' })
       return false
     }
-    const sent = await sendKeys(target, parsed, deps.exec)
+    const sent = await sendKeysInner(target, parsed, deps.exec)
     if (!sent.ok) log.warn('dialogs: key press failed', { error: sent.error })
     return sent.ok
   }
@@ -96,13 +110,42 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
         chatId,
         paneId,
         capture,
-        pressKeys,
+        onPane,
+        pressKeys: pressHere,
+        showNow,
         secrets: deps.secrets,
         pickerTimeoutMs: cfg.pickerTimeoutMs,
         ...(deps.now !== undefined ? { now: deps.now } : {}),
       })
     : undefined
 
+  async function showCard(menu: MenuDialog): Promise<boolean> {
+    if (relay === undefined || (await relay.open(menu, { again: true })) === undefined) return false
+    watchdog.noteShown(menu.fingerprint)
+    return true
+  }
+
+  // A press met another dialog than its own.
+  async function showNow(found: Exclude<Detection, { kind: 'none' }>): Promise<void> {
+    if (found.kind === 'menu') {
+      await showCard(found)
+      return
+    }
+    const alert = buildScreenAlert(found.text, deps.secrets)
+    try {
+      await deps.telegramApi.sendMessage(chatId, alert.html, {
+        parse_mode: 'HTML',
+        skipOutboundStamp: true,
+        reply_markup: alert.keyboard,
+      })
+      watchdog.noteShown(found.fingerprint)
+    } catch (err) {
+      // The watchdog tells about it in its own time.
+      log.warn('dialogs: window not shown', { error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  let held = 0
   const watchdog = createDialogWatchdog({
     log,
     telegramApi: deps.telegramApi,
@@ -111,6 +154,7 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
     capture,
     ...(relay !== undefined ? { relay } : {}),
     pendingCards: deps.pendingCards,
+    paused: () => held > 0,
     secrets: deps.secrets,
     afterMs: cfg.afterMs,
     menuAfterMs: cfg.menuAfterMs,
@@ -122,7 +166,21 @@ export function createDialogWatch(deps: DialogWatchDeps): DialogWatch | undefine
     chatId,
     watchdog,
     relay,
-    pressKeys,
+    pressKeys: (tokens) => onPane(() => pressHere(tokens)),
+    // The relay answers to the owner's private chat only.
+    showCard: async (toChat, menu) => toChat === chatId && (await showCard(menu)),
+    noteShown: (toChat, fingerprint) => {
+      if (toChat === chatId) watchdog.noteShown(fingerprint)
+    },
+    hold: async (work) => {
+      held += 1
+      try {
+        return await work()
+      } finally {
+        held -= 1
+      }
+    },
+    waitsForPerson: () => relay?.openFingerprint() !== undefined || watchdog.dialogOnScreen(),
     start: () => {
       if (timer !== undefined) return
       timer = setInterval(() => void watchdog.tick(), cfg.pollMs)

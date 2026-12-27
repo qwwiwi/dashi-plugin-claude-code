@@ -6,11 +6,10 @@ import {
   createNewqNonceGuard,
   handleNewqCallback,
   parseNewqCallback,
-  type ControlSender,
   type NewqCallbackContext,
   type NewqCallbackDeps,
 } from '../../src/telegram/newq-confirm-ui.js'
-import type { ControlCommandResult } from '../../src/commands/keys.js'
+import type { runSessionCommand, SessionCommandResult } from '../../src/commands/session-command.js'
 import type { Logger } from '../../src/log.js'
 
 const log = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger
@@ -42,10 +41,13 @@ function makeCtx(
   return { ctx, answers, edits }
 }
 
-// A ControlSender fake that records the call and returns a scripted result.
-function fakeSender(result: ControlCommandResult): { calls: string[]; sender: ControlSender } {
+const DONE: SessionCommandResult = { status: 'done', html: 'контекст очищен', toast: '' }
+const BUSY: SessionCommandResult = { status: 'blocked', html: 'не выполнено: агент занят', toast: '' }
+
+// A fake of runSessionCommand that records the call and returns a scripted result.
+function fakeSender(result: SessionCommandResult): { calls: string[]; sender: typeof runSessionCommand } {
   const calls: string[] = []
-  const sender: ControlSender = async (_target, name) => {
+  const sender: typeof runSessionCommand = async ({ name }) => {
     calls.push(name)
     return result
   }
@@ -91,8 +93,8 @@ describe('buildNewConfirmCard', () => {
 
 describe('handleNewqCallback', () => {
   test('unauthorized user id → toast, NO clear, NO edit', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const { ctx, answers, edits } = makeCtx(`${NEWQ_PREFIX}confirm`, 999)
     await handleNewqCallback(ctx, deps)
     expect(calls.length).toBe(0)
@@ -101,8 +103,8 @@ describe('handleNewqCallback', () => {
   })
 
   test('missing id is unauthorized (fail-closed)', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const { ctx, answers } = makeCtx(`${NEWQ_PREFIX}confirm`, undefined)
     await handleNewqCallback(ctx, deps)
     expect(calls.length).toBe(0)
@@ -110,8 +112,8 @@ describe('handleNewqCallback', () => {
   })
 
   test('confirm ok → clears + edits card to «контекст очищен»', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const { ctx, answers, edits } = makeCtx(`${NEWQ_PREFIX}confirm`, ALLOWED[0]!)
     await handleNewqCallback(ctx, deps)
     expect(calls).toEqual(['clear'])
@@ -121,16 +123,16 @@ describe('handleNewqCallback', () => {
   })
 
   test('confirm busy → edits card to the busy failure message', async () => {
-    const { sender } = fakeSender({ ok: false, reason: 'busy' })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { sender } = fakeSender(BUSY)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const { ctx, edits } = makeCtx(`${NEWQ_PREFIX}confirm`, ALLOWED[0]!)
     await handleNewqCallback(ctx, deps)
     expect(edits.some((e) => e.includes('агент занят'))).toBe(true)
   })
 
   test('cancel → edits card to «Отменено», no clear', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const { ctx, edits } = makeCtx(`${NEWQ_PREFIX}cancel`, ALLOWED[0]!)
     await handleNewqCallback(ctx, deps)
     expect(calls.length).toBe(0)
@@ -138,8 +140,8 @@ describe('handleNewqCallback', () => {
   })
 
   test('confirm with no pane → toast + edit, no clear', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, log, runCommand: sender }
     const { ctx, answers, edits } = makeCtx(`${NEWQ_PREFIX}confirm`, ALLOWED[0]!)
     await handleNewqCallback(ctx, deps)
     expect(calls.length).toBe(0)
@@ -150,8 +152,8 @@ describe('handleNewqCallback', () => {
   // ─── FIX-14: nonce staleness + double-tap dedup ──────────────────────────
 
   test('expired confirm nonce (>60s) → refused, NO clear', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
-    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, tmuxKeysTarget: PANE, log, sendControl: sender }
+    const { calls, sender } = fakeSender(DONE)
+    const deps: NewqCallbackDeps = { allowedUserIds: ALLOWED, pane: { target: PANE }, log, runCommand: sender }
     const staleTs = Date.now() - 120_000 // 2 min old
     const { ctx, answers, edits } = makeCtx(`${NEWQ_PREFIX}confirm:${staleTs}`, ALLOWED[0]!)
     await handleNewqCallback(ctx, deps)
@@ -161,15 +163,15 @@ describe('handleNewqCallback', () => {
   })
 
   test('fresh nonce → clears; a SECOND tap of the same nonce is refused', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const guard = createNewqNonceGuard()
     const ts = Date.now()
     const data = `${NEWQ_PREFIX}confirm:${ts}`
     const deps: NewqCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
-      sendControl: sender,
+      runCommand: sender,
       nonceGuard: guard,
     }
     // First tap fires the clear.
@@ -187,14 +189,14 @@ describe('handleNewqCallback', () => {
   // DIFFERENT <rand>, so their FULL nonces differ. Both first-taps must fire —
   // the second card must NOT be swallowed as «уже выполнено».
   test('two same-ms cards (same ts, different rand) → BOTH first taps fire', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const guard = createNewqNonceGuard()
     const ts = Date.now()
     const deps: NewqCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
-      sendControl: sender,
+      runCommand: sender,
       nonceGuard: guard,
     }
     const cardA = makeCtx(`${NEWQ_PREFIX}confirm:${ts}:aaaa1111`, ALLOWED[0]!)
@@ -209,12 +211,12 @@ describe('handleNewqCallback', () => {
   // ─── FIX-8: owner-DM scoping ─────────────────────────────────────────────
 
   test('confirm from a NON-owner chat → refused, NO clear', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const deps: NewqCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
-      sendControl: sender,
+      runCommand: sender,
       ownerChatIds: [164795011],
     }
     // Tap arrives from a group chat (negative id) — not the owner DM.
@@ -225,12 +227,12 @@ describe('handleNewqCallback', () => {
   })
 
   test('confirm from the owner DM → clears', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const deps: NewqCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
-      sendControl: sender,
+      runCommand: sender,
       ownerChatIds: [164795011],
     }
     const { ctx } = makeCtx(`${NEWQ_PREFIX}confirm`, ALLOWED[0]!, '164795011')

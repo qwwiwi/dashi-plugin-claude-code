@@ -46,6 +46,7 @@ import { htmlChunkToPlain } from '../format/guest-layout.js'
 import { isPhotoExtension, MAX_ATTACHMENT_BYTES } from '../security/paths.js'
 import type { Logger } from '../log.js'
 import { redactSecrets } from '../safety/redact.js'
+import { TypingLoop } from '../status/typing-loop.js'
 import {
   assertValidChatId,
   getChatPolicyOrDeny,
@@ -105,11 +106,9 @@ export interface RouterDeps {
 // for replies without hammering the disk (one readdir per chat).
 // Matches PLAN.md section 2 ("setInterval(200ms)").
 const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 200
-// M7 typing indicator. Telegram clears a chat action ~5s after it is sent, so
-// re-send every 4s to keep the "typing…" status alive while the per-chat
-// session works. TYPING_MAX_TICKS caps the loop (~2 min) so a session that
-// never produces an outbox reply cannot leave the indicator spinning forever.
-const TYPING_INTERVAL_MS = 4000
+// M7 typing indicator (status/typing-loop.ts). TYPING_MAX_TICKS caps the loop
+// (~2 min) so a session that never produces an outbox reply cannot leave the
+// indicator spinning forever.
 const TYPING_MAX_TICKS = 30
 
 /**
@@ -220,10 +219,7 @@ export class MultichatRouter {
   // for this chat". sendChatAction('typing') is re-sent every ~4s (Telegram
   // clears the status after 5s); stopped when the reply is delivered or after
   // an idle cap so a session that never replies cannot leave it spinning.
-  private readonly typingTimers = new Map<
-    string,
-    ReturnType<typeof setInterval>
-  >()
+  private readonly typing: TypingLoop
   private started = false
 
   constructor(deps: RouterDeps) {
@@ -234,6 +230,23 @@ export class MultichatRouter {
     this.telegramApi = deps.telegramApi
     this.logger = deps.logger
     this.redact = deps.redact ?? ((text: string): string => redactSecrets(text))
+    this.typing = new TypingLoop({
+      send: (chatId) => this.telegramApi.sendChatAction(chatId, 'typing'),
+      maxTicks: TYPING_MAX_TICKS,
+      onCapped: (chatId) => {
+        this.logger.debug?.('router.typing.capped', { chat_id: chatId })
+        // Codex review [medium]: the session never produced a reply this
+        // turn — drop the stale pending reply target too, so it cannot
+        // mis-thread a much-later un-prompted outbox message.
+        this.pendingReplyTo.delete(chatId)
+      },
+      onError: (chatId, err) => {
+        this.logger.debug?.('router.typing.send_failed', {
+          chat_id: chatId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      },
+    })
   }
 
   /**
@@ -275,9 +288,7 @@ export class MultichatRouter {
     }
     // M7: tear down any live typing-indicator loops so timers don't leak
     // across stop()/start() cycles (and the process can exit cleanly).
-    for (const chatId of Array.from(this.typingTimers.keys())) {
-      this.stopTypingLoop(chatId)
-    }
+    this.typing.stopAll()
     this.pendingReplyTo.clear()
     this.pool.stopWatchdog()
     // FIX-E M3: clear any lingering dispatch chain heads. The values
@@ -515,7 +526,7 @@ export class MultichatRouter {
       if (input.message_id !== undefined) {
         this.pendingReplyTo.set(input.chat_id, input.message_id)
       }
-      this.startTypingLoop(input.chat_id)
+      this.typing.start(input.chat_id)
     }
 
     this.logger.debug?.('router.dispatch.ok', {
@@ -602,54 +613,6 @@ export class MultichatRouter {
    * id is logged and silently skipped (the chat was already denied at
    * dispatch, so a poll loop here is a programmer error in start()).
    */
-  /**
-   * M7: start (or no-op if already running) the group typing indicator for a
-   * chat. Sends `sendChatAction('typing')` immediately, then every
-   * `TYPING_INTERVAL_MS` until {@link stopTypingLoop} is called (reply
-   * delivered) or `TYPING_MAX_TICKS` is reached (session never replied).
-   * Send errors are swallowed — a failed chat action must never affect
-   * delivery or crash the interval. The timer is `unref`'d so it never keeps
-   * the process alive on its own.
-   */
-  private startTypingLoop(chatId: string): void {
-    if (this.typingTimers.has(chatId)) return
-    const send = (): void => {
-      void Promise.resolve(this.telegramApi.sendChatAction(chatId, 'typing')).catch(
-        (err: unknown) => {
-          this.logger.debug?.('router.typing.send_failed', {
-            chat_id: chatId,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        },
-      )
-    }
-    send()
-    let ticks = 0
-    const timer = setInterval(() => {
-      ticks += 1
-      if (ticks >= TYPING_MAX_TICKS) {
-        this.logger.debug?.('router.typing.capped', { chat_id: chatId })
-        this.stopTypingLoop(chatId)
-        // Codex review [medium]: the session never produced a reply this
-        // turn — drop the stale pending reply target too, so it cannot
-        // mis-thread a much-later un-prompted outbox message.
-        this.pendingReplyTo.delete(chatId)
-        return
-      }
-      send()
-    }, TYPING_INTERVAL_MS)
-    timer.unref?.()
-    this.typingTimers.set(chatId, timer)
-  }
-
-  /** M7: stop the typing indicator for a chat. No-op when none is running. */
-  private stopTypingLoop(chatId: string): void {
-    const timer = this.typingTimers.get(chatId)
-    if (timer === undefined) return
-    clearInterval(timer)
-    this.typingTimers.delete(chatId)
-  }
-
   private startOutboxLoop(chatId: string): void {
     // TASK-5 bug 4 (2026-05-27): assertValidChatId at the outbox-loop
     // entry point. start() iterates `policy.allowlist.chats`, which
@@ -840,7 +803,7 @@ export class MultichatRouter {
     }
 
     // M7: a reply is leaving for this chat — the agent is no longer "typing".
-    this.stopTypingLoop(chatId)
+    this.typing.stop(chatId)
     // FIX-F (2026-05-27, Opus router #14): map OutboxMessage.format to
     // the Telegram parse_mode. The Zod schema in inbox-bridge.ts
     // populates `format` with the default 'html' when the writer omits

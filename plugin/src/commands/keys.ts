@@ -85,7 +85,7 @@ export const NAMED_TOKENS: Readonly<Record<string, string>> = Object.freeze({
   // the left; `clear` (Ctrl-U) erases the whole input line at once. Both are
   // control keys — they can only DELETE in the input field, never inject text,
   // so they don't widen the pane-injection surface. C-u is the same line-clear
-  // already used by sendSlashCommand below.
+  // every typed command starts with.
   backspace: 'BSpace',
   clear: 'C-u',
 } as const)
@@ -139,17 +139,33 @@ export interface TmuxKeysTarget {
   onInterrupt?: () => void
 }
 
+// The socket flags; they stand before the tmux command.
+export function tmuxSocketArgs(target: TmuxKeysTarget): string[] {
+  if (target.socketPath) return ['-S', target.socketPath]
+  return target.socketName ? ['-L', target.socketName] : []
+}
+
 function noteKeySent(target: TmuxKeysTarget, key: string): void {
   if (key === 'Escape') target.onInterrupt?.()
 }
 
-export type KeysExec = (args: readonly string[]) => Promise<{ exitCode: number; stderr: string }>
+// `timeoutMs`: what is left of the caller's deadline; a tmux call never outlives it.
+export interface KeysExecOpts {
+  timeoutMs?: number
+}
 
-async function defaultKeysExec(args: readonly string[]): Promise<{ exitCode: number; stderr: string }> {
+export type KeysExec = (args: readonly string[], opts?: KeysExecOpts) => Promise<{ exitCode: number; stderr: string }>
+
+const TMUX_TIMEOUT_MS = 5000
+
+export async function defaultKeysExec(
+  args: readonly string[],
+  opts: KeysExecOpts = {},
+): Promise<{ exitCode: number; stderr: string }> {
   try {
     const { stderr } = await execFileAsync('tmux', args as string[], {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: opts.timeoutMs ?? TMUX_TIMEOUT_MS,
     })
     return { exitCode: 0, stderr }
   } catch (err) {
@@ -163,7 +179,18 @@ async function defaultKeysExec(args: readonly string[]): Promise<{ exitCode: num
 
 // Send the validated steps to the pane, one send-keys call per step (mixing
 // -l and named keys in a single call is error-prone). Stops on first failure.
-export async function sendKeys(
+// Goes through the per-pane chain (runOnPaneChain): a tap must not land between
+// the last look at the screen and the Enter of a command being typed.
+export function sendKeys(
+  target: TmuxKeysTarget,
+  parsed: ParsedKeys,
+  exec: KeysExec = defaultKeysExec,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  return runOnPaneChain(target, () => sendKeysInner(target, parsed, exec))
+}
+
+// For work that already holds the queue of the pane (runOnPaneChain).
+export async function sendKeysInner(
   target: TmuxKeysTarget,
   parsed: ParsedKeys,
   exec: KeysExec = defaultKeysExec,
@@ -233,56 +260,11 @@ export function parseCcCommand(args: string): ParsedCc | { error: string } {
   return { name, rest }
 }
 
-// Type `/<name> [rest]` into the pane and submit with Enter. Clears the input
-// line first (C-u) so a leftover draft can't corrupt the command — the same
-// hygiene used when driving another agent's pane by hand.
-//
-// IT2-7: funnelled through the SAME per-pane serialization chain as
-// sendControlCommand (via runOnPaneChain, defined below) so an argful /cc, a
-// /keys tap, or /stop cannot interleave its keystrokes with an in-flight control
-// 3-shot. The raw body lives in `sendSlashCommandInner`; the export is the
-// chained wrapper. Return contract is unchanged.
-export function sendSlashCommand(
-  target: TmuxKeysTarget,
-  parsed: ParsedCc,
-  exec: KeysExec = defaultKeysExec,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  return runOnPaneChain(target, () => sendSlashCommandInner(target, parsed, exec))
-}
-
-async function sendSlashCommandInner(
-  target: TmuxKeysTarget,
-  parsed: ParsedCc,
-  exec: KeysExec = defaultKeysExec,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const socketArgs = target.socketPath
-    ? ['-S', target.socketPath]
-    : target.socketName
-      ? ['-L', target.socketName]
-      : []
-  const text = parsed.rest ? `/${parsed.name} ${parsed.rest}` : `/${parsed.name}`
-  // `text` always starts with '/', so it can never be parsed as a tmux flag.
-  const steps: Array<readonly string[]> = [
-    [...socketArgs, 'send-keys', '-t', target.paneTarget, 'C-u'],
-    [...socketArgs, 'send-keys', '-t', target.paneTarget, '-l', text],
-    [...socketArgs, 'send-keys', '-t', target.paneTarget, 'Enter'],
-  ]
-  for (const args of steps) {
-    const res = await exec(args)
-    if (res.exitCode !== 0) {
-      return { ok: false, error: res.stderr.slice(0, 200) || `tmux exited ${res.exitCode}` }
-    }
-  }
-  return { ok: true }
-}
-
 // Send a single named key (Escape, Enter, …) to the pane — used by /stop to
 // interrupt Claude, and reusable by other control commands.
 //
 // IT2-7: the export is serialized through the per-pane chain (runOnPaneChain) so
-// a /stop Escape can't land between an in-flight control 3-shot's keystrokes.
-// The raw body is `sendNamedKeyInner`; sendControlCommandInner calls the INNER
-// form directly (it already holds the pane chain — re-chaining would deadlock).
+// a /stop Escape can't land between the keystrokes of a command being typed.
 export function sendNamedKey(
   target: TmuxKeysTarget,
   key: string,
@@ -310,11 +292,10 @@ async function sendNamedKeyInner(
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// /clear, /compact & friends — RELIABLE control-command injection.
+// Reading the pane for the commands typed by session-command.ts.
 //
-// Problem (owner, 2026-07-01, verified empirically): the 3-shot
-// `sendSlashCommand` above (C-u / -l '/cmd' / Enter) is correct ONLY when the
-// pane is IDLE. It fails in two states:
+// Problem (owner, 2026-07-01, verified empirically): a blind
+// 3-shot (C-u / -l '/cmd' / Enter) is correct ONLY when the pane is IDLE. It fails in two states:
 //   - BUSY: Claude Code QUEUES text typed while it is working; the command
 //     sits in the queue and runs ~25s later (or is silently dropped).
 //   - DIALOG: a native permission/confirm dialog is open; the trailing Enter
@@ -322,7 +303,6 @@ async function sendNamedKeyInner(
 // Fix: PROBE the pane state before sending, then CONFIRM the command actually
 // fired afterwards. Never blind-Enter into a busy pane or an open dialog.
 //
-// Additive — `sendSlashCommand` stays for argful /cc passthrough (idle only).
 // Everything here is driven by `capture-pane`, whose stdout the send-only
 // `KeysExec` deliberately drops, so a dedicated capture exec type is needed.
 
@@ -332,15 +312,17 @@ async function sendNamedKeyInner(
 // send-keys fake.
 export type KeysCaptureExec = (
   args: readonly string[],
+  opts?: KeysExecOpts,
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 
-async function defaultKeysCaptureExec(
+export async function defaultKeysCaptureExec(
   args: readonly string[],
+  opts: KeysExecOpts = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync('tmux', args as string[], {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: opts.timeoutMs ?? TMUX_TIMEOUT_MS,
     })
     return { exitCode: 0, stdout, stderr }
   } catch (err) {
@@ -359,13 +341,15 @@ async function defaultKeysCaptureExec(
 export async function capturePane(
   target: TmuxKeysTarget,
   exec: KeysCaptureExec = defaultKeysCaptureExec,
+  // `historyLines`: that many lines above the visible screen as well.
+  opts: KeysExecOpts & { historyLines?: number } = {},
 ): Promise<string> {
-  const socketArgs = target.socketPath
-    ? ['-S', target.socketPath]
-    : target.socketName
-      ? ['-L', target.socketName]
-      : []
-  const res = await exec([...socketArgs, 'capture-pane', '-p', '-t', target.paneTarget])
+  const { historyLines, ...execOpts } = opts
+  const above = historyLines !== undefined ? ['-S', `-${historyLines}`] : []
+  const res = await exec(
+    [...tmuxSocketArgs(target), 'capture-pane', '-p', '-t', target.paneTarget, ...above],
+    execOpts,
+  )
   if (res.exitCode !== 0) return ''
   return res.stdout
 }
@@ -478,35 +462,6 @@ export function classifyPane(text: string): PaneState {
   }
   return 'unknown'
 }
-
-// Real timer sleep. Tests inject an instant no-op so the confirm-fire poll does
-// not actually wait ~1.5s.
-const realSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms))
-
-export interface ControlCommandOpts {
-  // Interrupt a BUSY pane (Escape, wait, re-probe) before sending. When false
-  // (default) a busy pane is left untouched and reported as busy.
-  interruptIfBusy?: boolean
-  // Delay primitive — injected as an instant no-op in tests.
-  sleep?: (ms: number) => Promise<void>
-  // Send-only exec (send-keys). Defaults to the real tmux exec.
-  exec?: KeysExec
-  // Capture-capable exec (capture-pane). Defaults to the real tmux exec.
-  captureExec?: KeysCaptureExec
-}
-
-// Discriminated union: either it fired, or it did not — with the precise reason
-// so the caller can tell the user WHY (dialog open, pane busy, never submitted,
-// a raw tmux failure, or an UNKNOWN pane we refused to blind-send into).
-//
-// `unknown` (FIX-1, both reviews): a failed capture-pane returns '' and an
-// unrecognised screen both classify as `unknown`. We NEVER send into an
-// unknown pane — a blind Enter could approve a dialog we failed to recognise —
-// so the caller sees an explicit `unknown` reason rather than a silent send.
-export type ControlCommandResult =
-  | { ok: true }
-  | { ok: false; reason: 'dialog' | 'busy' | 'not-submitted' | 'tmux' | 'unknown' }
 
 // The composer text region = the lines framed by the LAST two horizontal box
 // rules (the input box borders). We check THIS region — not the whole capture —
@@ -623,12 +578,22 @@ function confirmedFired(name: string, snap: string, baseline: string): boolean {
   return false
 }
 
+// Whether `/compact` or `/clear` ran: the input box no longer holds it, it is
+// not queued, and its sign is new against `baseline`, the screen before typing.
+export function controlFired(name: string, snap: string, baseline: string): boolean {
+  return (
+    !composerRegion(snap).includes(`/${name}`) &&
+    !bottomChrome(snap).includes('Press up to edit queued messages') &&
+    confirmedFired(name, snap, baseline)
+  )
+}
+
 // FIX-4 (both reviews): per-pane serialization. This code drives the user's
 // ONLY communication channel by injecting keystrokes; two concurrent control
 // sends into the SAME pane (e.g. a HUD «Сжать» tap racing a typed /compact)
 // could interleave C-u / text / Enter and corrupt the command — or worse,
 // let one call's Enter land on another's half-typed draft. IT2-7: EVERY pane
-// write — sendControlCommand, sendSlashCommand, sendNamedKey — chains through
+// write — sendKeys, sendNamedKey, a typed /cc — chains through
 // this per-target promise (runOnPaneChain) so they run strictly one-at-a-time.
 // Keyed by socket+pane so distinct panes stay independent. The stored chain is
 // the SETTLED (never-rejecting) tail, so a failed/throwing call never poisons the
@@ -637,13 +602,13 @@ const paneChains = new Map<string, Promise<void>>()
 
 // IT2-7: run `fn` strictly after any in-flight pane operation for the SAME
 // target, and make the next caller wait for `fn`. The single per-pane
-// serialization primitive shared by sendControlCommand, sendSlashCommand and
-// sendNamedKey so their keystrokes can never interleave. The stored chain tail
+// serialization primitive shared by sendKeys, sendNamedKey
+// and session-command.ts so their keystrokes can never interleave. The stored chain tail
 // is the SETTLED (never-rejecting) promise, so a throwing/failing op never
 // poisons the next one. NOT re-entrant: an op already running inside the chain
 // must call the *Inner form directly, never re-enter through here (it would
 // deadlock waiting on its own tail).
-function runOnPaneChain<T>(target: TmuxKeysTarget, fn: () => Promise<T>): Promise<T> {
+export function runOnPaneChain<T>(target: TmuxKeysTarget, fn: () => Promise<T>): Promise<T> {
   const key = paneKey(target)
   const prior = paneChains.get(key) ?? Promise.resolve()
   // Chain on the prior tail (which never rejects) so an earlier failure can't
@@ -663,144 +628,4 @@ function runOnPaneChain<T>(target: TmuxKeysTarget, fn: () => Promise<T>): Promis
 
 function paneKey(target: TmuxKeysTarget): string {
   return `${target.socketPath ?? ''} ${target.socketName ?? ''} ${target.paneTarget}`
-}
-
-// Reliable control-command injection: probe → (optionally interrupt) → send →
-// CONFIRM, serialized per pane. `name` must pass `SLASH_NAME_RE` — the SAME
-// closed slash-name whitelist `sendSlashCommand` uses. Control commands here
-// take NO args (/clear, /compact, …).
-export function sendControlCommand(
-  target: TmuxKeysTarget,
-  name: string,
-  opts: ControlCommandOpts = {},
-): Promise<ControlCommandResult> {
-  return runOnPaneChain(target, () => sendControlCommandInner(target, name, opts))
-}
-
-async function sendControlCommandInner(
-  target: TmuxKeysTarget,
-  name: string,
-  opts: ControlCommandOpts,
-): Promise<ControlCommandResult> {
-  // Reuse the frozen slash-name whitelist. A name outside it is a programming
-  // error (callers validate via `parseCcCommand` first), so fail loudly rather
-  // than smuggle an unvalidated token toward the pane.
-  if (!SLASH_NAME_RE.test(name)) {
-    throw new RangeError(`sendControlCommand: invalid command name «${name}»`)
-  }
-  const exec = opts.exec ?? defaultKeysExec
-  const captureExec = opts.captureExec ?? defaultKeysCaptureExec
-  const sleep = opts.sleep ?? realSleep
-  const interruptIfBusy = opts.interruptIfBusy ?? false
-
-  const socketArgs = target.socketPath
-    ? ['-S', target.socketPath]
-    : target.socketName
-      ? ['-L', target.socketName]
-      : []
-
-  // a. Probe pane state. This snapshot is ALSO the PRE-SEND baseline (FIX-2) —
-  //    the fired-marker check below requires a FRESH transition against it.
-  let baseline = await capturePane(target, captureExec)
-  let state = classifyPane(baseline)
-
-  // b. Dialog open → send NOTHING (the trailing Enter would approve it).
-  if (state === 'dialog') {
-    return { ok: false, reason: 'dialog' }
-  }
-
-  // c. Busy → either interrupt (Escape, wait, re-probe) or refuse.
-  if (state === 'busy') {
-    if (!interruptIfBusy) {
-      return { ok: false, reason: 'busy' }
-    }
-    // IT2-7: call the INNER (unchained) form — we already hold the pane chain,
-    // so re-entering runOnPaneChain here would deadlock on our own tail.
-    const esc = await sendNamedKeyInner(target, 'Escape', exec)
-    if (!esc.ok) return { ok: false, reason: 'tmux' }
-    await sleep(350)
-    baseline = await capturePane(target, captureExec)
-    state = classifyPane(baseline)
-    if (state === 'busy') {
-      return { ok: false, reason: 'busy' }
-    }
-    if (state === 'dialog') {
-      // Interrupting surfaced a confirm dialog — never type a command into it.
-      return { ok: false, reason: 'dialog' }
-    }
-  }
-
-  // FIX-1 (both reviews): require a POSITIVE idle before sending. A failed
-  // capture ('' → unknown) or any unrecognised screen must NEVER fall through
-  // to the 3-shot — a blind Enter could approve a dialog we failed to classify.
-  if (state !== 'idle') {
-    return { ok: false, reason: 'unknown' }
-  }
-
-  // d. 3-shot: clear the line, type '/'+name, (settle) then submit with Enter.
-  const text = `/${name}`
-  // `text` always starts with '/', so it can never be parsed as a tmux flag.
-  const preEnter: Array<readonly string[]> = [
-    [...socketArgs, 'send-keys', '-t', target.paneTarget, 'C-u'],
-    [...socketArgs, 'send-keys', '-t', target.paneTarget, '-l', text],
-  ]
-  for (const args of preEnter) {
-    const res = await exec(args)
-    if (res.exitCode !== 0) return { ok: false, reason: 'tmux' }
-  }
-  await sleep(120) // let the TUI render the typed text before Enter
-
-  // FIX-3 + IT2-3 (both reviews): TOCTOU guard, refined. Between typing the draft
-  // and pressing Enter a native dialog / busy state can surface — those are the
-  // DANGEROUS states (a trailing Enter would approve a dialog or queue behind a
-  // running tool), so we ABORT on them (wipe the draft, refuse). But typing a
-  // slash command ALSO opens Claude Code's autocomplete popup, which can REPLACE
-  // the idle footer hints → classifyPane === 'unknown'; a slow paint can also
-  // hide the draft transiently. Refusing on unknown/absent here would kill every
-  // control send. So we poll a short window (~600ms) for the composer to actually
-  // show our '/name' draft, and as long as the pane is NOT busy/dialog we press
-  // Enter once the draft is visible. Only if the draft never appears do we refuse
-  // (not-submitted).
-  let draftReady = false
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const snap = await capturePane(target, captureExec)
-    const st = classifyPane(snap)
-    if (st === 'dialog' || st === 'busy') {
-      // A dangerous state surfaced in the settle window — never Enter. Wipe the
-      // draft so it can't be submitted by a later keystroke.
-      await exec([...socketArgs, 'send-keys', '-t', target.paneTarget, 'C-u'])
-      return { ok: false, reason: st }
-    }
-    if (composerRegion(snap).includes(text)) {
-      draftReady = true
-      break
-    }
-    if (attempt < 2) await sleep(250)
-  }
-  if (!draftReady) {
-    await exec([...socketArgs, 'send-keys', '-t', target.paneTarget, 'C-u'])
-    return { ok: false, reason: 'not-submitted' }
-  }
-
-  const enter = await exec([...socketArgs, 'send-keys', '-t', target.paneTarget, 'Enter'])
-  if (enter.exitCode !== 0) return { ok: false, reason: 'tmux' }
-
-  // e. Confirm-fire: poll for the fired signal. IT2-2: capture IMMEDIATELY after
-  //    Enter (a fresh marker often lands right away), then a few short intervals
-  //    to cover a slow render — waiting a full 500ms first needlessly delayed the
-  //    ok. Success requires ALL of: composer emptied (the region above the last
-  //    rule no longer holds '/'+name) AND not queued ('Press up to edit queued
-  //    messages' absent WITHIN the bottom chrome, so a stale/scrolled quote of it
-  //    can't false-fail) AND a FRESH command-specific fired OCCURRENCE vs the
-  //    pre-send baseline (a stale marker never certifies success).
-  for (let attempt = 0; attempt < 4; attempt++) {
-    if (attempt > 0) await sleep(400)
-    const snap = await capturePane(target, captureExec)
-    const composerEmptied = !composerRegion(snap).includes(text)
-    const queued = bottomChrome(snap).includes('Press up to edit queued messages')
-    if (composerEmptied && !queued && confirmedFired(name, snap, baseline)) {
-      return { ok: true }
-    }
-  }
-  return { ok: false, reason: 'not-submitted' }
 }

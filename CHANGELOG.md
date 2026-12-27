@@ -15,6 +15,41 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.5] — 2026-12-27
+
+### Added
+- «Switch model?» is a known window: it arrives as buttons like the model picker, also in a
+  narrow pane and when a PreModelSwitch hook raised it. The plugin never answers it by itself;
+  with the buttons off it comes as text with the `/keys` keypad.
+- `/cc model` and `/cc effort` without an argument, and the buttons of `/cc` (new: effort),
+  lead to a choice by buttons.
+- «печатает…» under the bot's name in the owner's private chat while the agent works, together
+  with the live phrase. `live_phrase.typing: false` switches it off.
+
+### Changed
+- `/cc model <name>` and `/cc effort <level>` answer with the result read back from the session
+  («Модель: Sonnet 5.6», «Усилие: high»), or say that it is not visible yet. The wait takes up to
+  10 seconds and holds nothing: `/stop`, `/keys` and buttons work meanwhile.
+- `/cc` types only when Claude Code is the program in front of the pane and its input box is
+  on the screen, and looks again right before Enter: the line must hold the command and nothing
+  else. On any doubt nothing is entered and the answer says so. A `/keys` tap waits its turn in
+  the same queue.
+- `/cc` no longer clears the input line first: a draft in it is neither wiped nor sent. The
+  command is then not entered, and the answer points to 🧹 clear in `/keys`.
+- `/compact`, a confirmed `/new` and the «Сжать» button go the same way as `/cc`, with the same
+  checks, and hold neither `/stop` nor buttons while they wait. A busy session is still
+  interrupted for them. When the sign that they ran is not seen, the answer says so.
+- `/stop` takes the commands that still wait in the queue off it; when the plugin stops, they are
+  not run either. The owner gets a short answer for each of them.
+- A button of a dialog card looks at the window and the cursor inside the queue of the pane, right
+  before Enter. When another window stands there, nothing is pressed and that window is shown.
+- What the screen says is shown by `/cc` only in the private chat of the verified owner (the one
+  that gets the terminal mirror); another allowed user gets a general status.
+- When the session waits on a window, `/cc` says so in plain words and brings that window with
+  its buttons or the `/keys` keypad at once, instead of «сессия не готова (dialog)».
+- A 429 answered to a typing action no longer costs a reply its retries, and a typing action is
+  skipped while a reply is on its way or the budget of the chat is spent.
+
 ## [1.7.4] — 2026-12-27
 
 ### Added

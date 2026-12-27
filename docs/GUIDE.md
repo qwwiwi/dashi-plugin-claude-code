@@ -359,6 +359,7 @@ One more case: the session works but no hook event arrives for 2 minutes – one
 | Dialog | What the owner sees | With no answer |
 |---|---|---|
 | Model picker (`/model`) | «Какую модель включить», buttons with the names, the current one marked «(сейчас)» | closed without a change after 5 minutes |
+| «Switch model?» (after `/model` in a conversation with history) | «Сменить модель на …», «Да, включить …» / «Нет, оставить как есть» | closed without a change after 5 minutes |
 | Effort picker (`/effort`) | «Насколько глубоко думать над задачами», buttons low … max | closed without a change after 5 minutes |
 | Conversation list (`/resume`) | «Какой разговор продолжить», buttons with the titles | closed without a change after 5 minutes |
 | Folder trust | «Доверять ли этой папке», the path, «Нет, выйти» / «Да, доверяю этой папке», the line «Источник: экран сессии» | nothing is pressed; reminders at 10 minutes and 1 hour |
@@ -399,7 +400,7 @@ A dialog that grants something (folder trust, bypass mode) asks for a second pre
 **Limits:**
 
 - Dialogs before the session starts (folder trust, bypass mode) are seen only when the plugin is already running. The plugin is started by the Claude Code session itself, so it is not there yet on the very first screen: these dialogs are still handled by the start script (`scripts/confirm-startup-screen.sh`) or the settings. The buttons for them work only when such a dialog comes up while the plugin is already running.
-- The menu table is tied to the look of the 2.1.354 screens. After a Claude Code update an unfamiliar menu arrives as text with the keypad, not as buttons.
+- The menu table is tied to the look of the 2.1.354 screens («Switch model?»: to the words in the program itself, 2.1.331–2.1.358). After a Claude Code update an unfamiliar menu arrives as text with the keypad, not as buttons.
 - Not checked on a live session: whether a digit alone confirms a choice (so digits are not used), the MCP server approval screen (so text and keypad only), arrow movement in the conversation list (when the cursor does not land on the option, Enter is not pressed).
 - The «More models» row of the model picker is not offered as a button.
 
@@ -475,13 +476,14 @@ The complete list is in the code: `src/commands/oob.ts` and `src/commands/keys.t
 |---|---|
 | `/help` | The list of commands. |
 | `/status` | A snapshot of the plugin and the session: `bot_id`, `state_dir`, allowed user, polling position and last error, webhook, model, context usage, uptime. |
-| `/stop` | Interrupts the current work: presses **Escape** in the session. If the terminal is unavailable, it passes a `/stop` signal that Claude reads on its next turn. |
-| `/compact` | Runs Claude Code's `/compact`, interrupting the current work if needed, and reports the real result. |
+| `/stop` | Interrupts the current work: presses **Escape** in the session. `/cc` commands that still wait in the queue are not run, each gets a short answer. If the terminal is unavailable, it passes a `/stop` signal that Claude reads on its next turn. |
+| `/compact` | Runs Claude Code's `/compact`, interrupting the current work if needed, and reports the real result, or that it is not visible yet. |
 | `/new` | Clears the conversation (Claude Code's `/clear`). First sends a card with a confirmation button that is valid for 60 seconds. |
 | `/mirror on\|off\|status` | The terminal mirror ([section 6](#6-terminal-mirror)) without a restart. `status` or a bare `/mirror` shows its state. Works when `tmux_mirror.enabled` is `true`. |
 | `/live on\|off` | The live message ([live-progress.md](../plugin/docs/live-progress.md)). Runs next to the terminal mirror when `live_progress.with_mirror` is `true` (so after `./install.sh`), otherwise replaces it. A bare `/live` shows the state. Exists only when the config has a `live_progress` block. |
 | `/keys` | A keypad of allowed keys: one tap = one key in the session. The way to answer a Claude Code dialog. The keypad stays, so you can tap several times. |
-| `/cc <command>` | Types a Claude Code command into the session: `/cc model opus`, `/cc context`, your own skills. A narrow set of characters: a shell command cannot be built. A bare `/cc` opens buttons for the common commands. `/cc clear` asks for confirmation like `/new`. If the session is busy or shows a dialog, the plugin does not type blindly and says so. |
+| `/cc <command>` | Types a Claude Code command into the session: `/cc model opus`, `/cc context`, your own skills. A narrow set of characters: a shell command cannot be built. A bare `/cc` opens buttons for the common commands. `/cc clear` asks for confirmation like `/new`. If the session is busy, the plugin does not type blindly and says so; if it waits on a window, that window comes at once with its buttons or the keypad. If the input line holds other text, the plugin neither sends nor wipes it and says so. |
+| `/cc model <name>`, `/cc effort <level>` | The answer is the result read back from the session: «Модель: Sonnet 5.6», «Усилие: high»; if it is not visible within 10 seconds, the answer says so. The wait does not hold `/stop` or buttons. If Claude Code asks «Switch model?», the question comes to you; the plugin never answers a window by itself. The command is typed only when Claude Code itself is in front of the pane and free, otherwise the answer says why not. The screen and the result are shown only in the private chat of the verified owner (see `owner_chat_ids`); other allowed users get a general status. Without a name, and from the buttons of `/cc`, the choice comes as buttons (`dialogs.relay`), otherwise as text with the keypad. |
 | `/card` | A fresh [status card](../plugin/docs/widgets.md), without the model. Needs `status_widget` in the config. |
 | `/lease <scope>` | Gives the agent a time-limited mandate to act on its own, for example `/lease staging deploy; ttl=48h`. Without an argument lists the active ones. |
 
@@ -565,6 +567,8 @@ If the session runs on a separate tmux socket and you set `pane_target` yourself
 **Which terminal.** The plugin reads the tmux pane it runs in itself. If it cannot tell which pane that is, it takes the pane of the session `channel-<agent>` only when the session has exactly one. With several panes it sends nothing until you name one in `tmux_mirror.pane_target`.
 
 ---
+
+**«печатает…»** With the [live phrase](../plugin/docs/live-phrase.md) on, Telegram also shows «печатает…» under the bot's name in the owner's private chat while the agent works; `live_phrase.typing: false` switches it off.
 
 ## 7. Media and voice
 

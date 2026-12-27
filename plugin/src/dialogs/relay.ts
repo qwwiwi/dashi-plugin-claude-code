@@ -8,11 +8,14 @@
 //      press counts once;
 //   3. the screen is captured NOW and its fingerprint must equal the card's:
 //      the same dialog, recognised again from scratch by the detector. Any
-//      difference ends in «Уже неактуально» and no key;
+//      difference ends in «Уже неактуально» and no key, and the owner is
+//      shown what stands there now;
 //   4. arrows move the cursor to the option. Arrows never confirm anything;
 //   5. the screen is captured again: the same dialog with the cursor on that
 //      option, or no Enter is sent;
 //   6. Enter, once.
+// Steps 3-6 run inside the queue every write to the pane goes through: what was
+// read stays true while other keys wait.
 // Digits are not used: whether a digit alone confirms was never checked.
 //
 // A dialog that grants something (folder trust, bypass mode) needs a second
@@ -61,8 +64,12 @@ export interface DialogRelayDeps {
   paneId: string
   /** Visible text of the pane now; '' when it cannot be read. */
   capture(): Promise<string>
-  /** Press whitelisted keys (tokens of commands/keys.ts) in the pane. */
+  /** Run `work` in the queue of the pane; no other key goes out meanwhile. */
+  onPane<T>(work: () => Promise<T>): Promise<T>
+  /** Press whitelisted keys (tokens of commands/keys.ts); only inside `onPane`. */
   pressKeys(tokens: readonly string[]): Promise<boolean>
+  /** Show the owner the dialog that stands where the pressed one was. */
+  showNow?(detection: Exclude<Detection, { kind: 'none' }>): Promise<void>
   secrets: ReadonlyArray<string>
   pickerTimeoutMs: number
   now?: () => number
@@ -70,8 +77,10 @@ export interface DialogRelayDeps {
 }
 
 export interface DialogRelay {
-  /** Send the card for a menu; one card per dialog. Returns its message id. */
-  open(dialog: MenuDialog): Promise<number | undefined>
+  /** Send the card for a menu; one card per dialog. Returns its message id.
+   *  `again`: the owner has just met the dialog, so a card far up in the chat
+   *  is replaced by a fresh one. */
+  open(dialog: MenuDialog, opts?: { again?: boolean }): Promise<number | undefined>
   /** Tell the relay what the screen shows now: closes a card whose dialog is
    *  gone and a picker nobody answered. */
   sync(detection: Detection): Promise<void>
@@ -97,6 +106,7 @@ interface Card {
 const SETTLE_MS = 500
 const STALE = 'Уже неактуально'
 const UNAUTHORIZED = 'Не авторизован'
+const NOT_PRESSED = 'Не получилось нажать, попробуй ещё раз'
 const UNREADABLE = 'Не получилось прочитать экран, попробуй ещё раз'
 // One sendKeys call takes at most this many keys (commands/keys.ts).
 const KEYS_PER_CALL = 5
@@ -132,10 +142,12 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     await edit(c, note)
   }
 
-  async function open(dialog: MenuDialog): Promise<number | undefined> {
+  async function open(dialog: MenuDialog, opts: { again?: boolean } = {}): Promise<number | undefined> {
     if (card !== undefined && card.state !== 'closed') {
-      if (card.dialog.fingerprint === dialog.fingerprint) return card.messageId
-      await close(card, `<b>${STALE}</b>`)
+      const same = card.dialog.fingerprint === dialog.fingerprint
+      // A press that is being applied is never cut short.
+      if (same && (opts.again !== true || card.state !== 'open')) return card.messageId
+      await close(card, same ? '<b>Кнопки – в новом сообщении ниже</b>' : `<b>${STALE}</b>`)
     }
     const c: Card = {
       id: generateShortId(),
@@ -167,65 +179,78 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
     return c.messageId
   }
 
-  // Steps 3-6 of the procedure. `target` is an option index or 'esc'.
-  // Returns the text for the callback toast.
-  async function apply(c: Card, target: number | 'esc', closedNote?: string): Promise<string> {
-    const first = await deps.capture()
-    if (first === '') {
-      // The pane could not be read: that says nothing about the dialog.
+  // `target` is an option index or 'esc'. Returns the text for the callback
+  // toast and, when another screen stands there, what it is.
+  async function apply(
+    c: Card,
+    target: number | 'esc',
+    closedNote = '<b>Закрыто без изменений</b>',
+  ): Promise<{ said: string; found?: Detection }> {
+    // Telegram is called only after the queue of the pane is free again.
+    const done = await deps.onPane(() => drive(c, target))
+    if ('retry' in done) {
       c.state = 'open'
-      return UNREADABLE
+      return { said: done.retry }
     }
-    const before = detectDialog(first, deps.paneId)
-    if (before.kind !== 'menu' || before.fingerprint !== c.dialog.fingerprint) {
+    if ('found' in done) {
       await close(c, `<b>${STALE}</b>`)
-      return STALE
+      return { said: STALE, found: done.found }
     }
-    if (target === 'esc') {
-      if (!(await deps.pressKeys(['esc']))) {
-        c.state = 'open'
-        return 'Не получилось нажать, попробуй ещё раз'
-      }
-      await close(c, closedNote ?? '<b>Закрыто без изменений</b>')
-      return 'Закрыто'
-    }
+    await close(c, target === 'esc' ? closedNote : chosenLine(c.dialog, target, secrets))
+    return { said: target === 'esc' ? 'Закрыто' : 'Выбрано' }
+  }
+
+  // Steps 3-6 of the procedure.
+  async function drive(
+    c: Card,
+    target: number | 'esc',
+  ): Promise<{ applied: true } | { retry: string } | { found: Detection }> {
+    const first = await deps.capture()
+    // The pane could not be read: that says nothing about the dialog.
+    if (first === '') return { retry: UNREADABLE }
+    const before = detectDialog(first, deps.paneId)
+    if (before.kind !== 'menu' || before.fingerprint !== c.dialog.fingerprint) return { found: before }
+    if (target === 'esc') return (await deps.pressKeys(['esc'])) ? { applied: true } : { retry: NOT_PRESSED }
 
     const steps = target - before.cursor
     if (steps !== 0) {
       const key = c.dialog.axis === 'vertical' ? (steps > 0 ? 'down' : 'up') : steps > 0 ? 'right' : 'left'
       const moves: string[] = Array.from({ length: Math.abs(steps) }, () => key)
       for (let i = 0; i < moves.length; i += KEYS_PER_CALL) {
-        if (!(await deps.pressKeys(moves.slice(i, i + KEYS_PER_CALL)))) {
-          c.state = 'open'
-          return 'Не получилось нажать, попробуй ещё раз'
-        }
+        if (!(await deps.pressKeys(moves.slice(i, i + KEYS_PER_CALL)))) return { retry: NOT_PRESSED }
       }
       await sleep(SETTLE_MS)
       const second = await deps.capture()
-      if (second === '') {
-        c.state = 'open'
-        return UNREADABLE
-      }
+      if (second === '') return { retry: UNREADABLE }
       const after = detectDialog(second, deps.paneId)
-      if (after.kind !== 'menu' || after.fingerprint !== c.dialog.fingerprint) {
-        await close(c, `<b>${STALE}</b>`)
-        return STALE
-      }
+      if (after.kind !== 'menu' || after.fingerprint !== c.dialog.fingerprint) return { found: after }
       if (after.cursor !== target) {
         // The cursor is somewhere else. Nothing is confirmed; the next press
         // starts from where the cursor really is.
         log.warn('dialog cursor did not land on the option', { card_id: c.id, want: target, got: after.cursor })
-        c.state = 'open'
-        return 'Не получилось выбрать, попробуй ещё раз'
+        return { retry: 'Не получилось выбрать, попробуй ещё раз' }
       }
     }
-    if (!(await deps.pressKeys(['enter']))) {
-      c.state = 'open'
-      return 'Не получилось нажать, попробуй ещё раз'
-    }
+    if (!(await deps.pressKeys(['enter']))) return { retry: NOT_PRESSED }
     log.info('dialog option applied', { card_id: c.id, signature: c.dialog.signature, option: target })
-    await close(c, chosenLine(c.dialog, target, secrets))
-    return 'Выбрано'
+    return { applied: true }
+  }
+
+  // Apply a press and answer it; what stands there instead comes to the chat.
+  async function press(c: Card, target: number | 'esc', toast: (text: string) => Promise<void>): Promise<void> {
+    c.state = 'applying'
+    const { said, found } = await apply(c, target)
+    // Nothing was chosen and the card is open again: back to the options.
+    // (apply changes the state; the compiler still sees 'applying' here)
+    if ((c.state as CardState) === 'open' && c.dialog.risk === 'grants') {
+      await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
+    }
+    await toast(said)
+    if (found !== undefined && found.kind !== 'none') {
+      // Not awaited: a slow send must not hold back the next message, /stop first of all.
+      void deps.showNow?.(found).catch(err =>
+        log.warn('dialog card after a stale press failed', { error: err instanceof Error ? err.message : String(err) }))
+    }
   }
 
   async function handleCallback(ctx: DialogCallbackContext): Promise<boolean> {
@@ -284,8 +309,7 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
         await toast(STALE)
         return true
       }
-      c.state = 'applying'
-      await toast(await apply(c, 'esc'))
+      await press(c, 'esc', toast)
       return true
     }
     if (!validIndex(action.index)) {
@@ -303,13 +327,8 @@ export function createDialogRelay(deps: DialogRelayDeps): DialogRelay {
       await toast(STALE)
       return true
     }
-    c.state = 'applying'
     c.confirm = undefined
-    const said = await apply(c, action.index)
-    // Nothing was chosen and the card is open again: back to the options.
-    // (apply changes the state; the compiler still sees 'applying' here)
-    if ((c.state as CardState) === 'open' && grants) await edit(c, null, menuKeyboard(c.dialog, c.id, secrets))
-    await toast(said)
+    await press(c, action.index, toast)
     return true
   }
 

@@ -5,7 +5,6 @@ import {
   parseKeyTokens,
   parseCcCommand,
   sendKeys,
-  sendSlashCommand,
   type KeysExec,
 } from '../../src/commands/keys.js'
 
@@ -123,32 +122,6 @@ describe('parseCcCommand', () => {
       const r = parseCcCommand(bad)
       expect('error' in r).toBe(true)
     }
-  })
-})
-
-describe('sendSlashCommand', () => {
-  test('clears line, types literal starting with /, submits Enter', async () => {
-    const calls: string[][] = []
-    const exec = async (args: readonly string[]) => {
-      calls.push([...args])
-      return { exitCode: 0, stderr: '' }
-    }
-    const r = await sendSlashCommand({ paneTarget: '%2', socketPath: '/tmp/s' }, { name: 'compact', rest: '' }, exec)
-    expect(r.ok).toBe(true)
-    expect(calls).toEqual([
-      ['-S', '/tmp/s', 'send-keys', '-t', '%2', 'C-u'],
-      ['-S', '/tmp/s', 'send-keys', '-t', '%2', '-l', '/compact'],
-      ['-S', '/tmp/s', 'send-keys', '-t', '%2', 'Enter'],
-    ])
-    // literal always begins with '/', never a leading dash → no tmux flag risk
-    expect(calls[1]![6]!.startsWith('/')).toBe(true)
-  })
-
-  test('args are appended after a space', async () => {
-    const calls: string[][] = []
-    const exec = async (args: readonly string[]) => { calls.push([...args]); return { exitCode: 0, stderr: '' } }
-    await sendSlashCommand({ paneTarget: '%2' }, { name: 'model', rest: 'opus' }, exec)
-    expect(calls[1]).toEqual(['send-keys', '-t', '%2', '-l', '/model opus'])
   })
 })
 

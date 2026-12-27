@@ -25,6 +25,7 @@ import {
 } from '../chats/policy-loader.js'
 import { escapeHtml } from '../format/html.js'
 import type { ActivityStatusEvent } from '../hooks/claude-events.js'
+import { isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import {
   buildActivityDetail,
@@ -1301,6 +1302,9 @@ export class StatusManager {
     try {
       await this.telegramApi.sendChatAction(entry.handle.chatId, action)
     } catch (err) {
+      // Skipped locally, a reply comes first: Telegram said nothing, so the
+      // edits are not parked.
+      if (isProgressBusyError(err)) return
       const cls = classifyEditError(err)
       if (cls.kind === 'forbidden') {
         entry.disabled = true

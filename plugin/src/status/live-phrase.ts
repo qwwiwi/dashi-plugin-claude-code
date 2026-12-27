@@ -23,6 +23,15 @@
 // So work after the answer and a turn nobody asked for show nothing, and an
 // event of a finished turn is ignored.
 //
+// «печатает…» under the bot's name (`typing`, on by default) has a longer life
+// than the line: from the accepted message to the end of the turn that took it.
+// An answer sent in the middle of a turn pauses it until the next tool call, so
+// it does not come back after the final answer. It is quiet while the session
+// waits for the person, and ends after `ttl_ms` without an event.
+//
+// The end of the session ends everything, also a question whose turn has not
+// started. A late hook of a session that ended or was replaced means nothing.
+//
 // Telegram side
 //   * Every public method is synchronous and never throws. Each line has its
 //     own loop, one call at a time; whether the line is still wanted is checked
@@ -50,6 +59,7 @@ import { isFloodGateError, isProgressBusyError } from '../safety/rate-limited-te
 import { classifySendError } from '../safety/reliable-telegram-api.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import { livePhraseChat } from './live-phrase-chat.js'
+import { TYPING_INTERVAL_MS, TypingLoop } from './typing-loop.js'
 
 export type PhraseState = keyof LivePhraseConfig['states']
 
@@ -101,6 +111,7 @@ const REMEMBERED_IDS = 256
 const STOP_DEADLINE_MS = 1500
 
 export type LivePhraseApi = Pick<TelegramApi, 'sendMessage' | 'editMessageText' | 'deleteMessage'>
+  & Partial<Pick<TelegramApi, 'sendChatAction'>>
 
 export interface LivePhraseDeps {
   telegramApi: LivePhraseApi
@@ -113,6 +124,9 @@ export interface LivePhraseDeps {
   // Does this process still hold the bot? Whoever does not may not write the
   // state file: the next process writes it by now. Absent = always.
   holdsBot?: () => boolean
+  // True while the session waits for the person (a question, a window on the
+  // screen): no «печатает…» then.
+  waitsForPerson?: () => boolean
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -131,6 +145,13 @@ interface Question {
   /** A prompt hook said so. Otherwise it is a guess, and the next prompt takes it. */
   taken: boolean
 }
+
+/**
+ * «печатает…»: `on` while the agent works; `answered` after an answer in the
+ * middle of a turn (the next tool call resumes it); `quiet` after a long silence
+ * or a restart of the session (any event of the turn resumes it).
+ */
+type TypingState = 'off' | 'on' | 'answered' | 'quiet'
 
 interface Line {
   messageId?: number
@@ -178,6 +199,8 @@ export class LivePhrase {
   private turn: Turn | null = null
   private lastTurn: Turn | null = null
   private readonly doneTurns = new Set<string>()
+  // The session the hooks spoke of last; `over` after its SessionEnd.
+  private session: { id: string; over: boolean } | null = null
 
   // The step: running tools in start order, and what is true between them.
   private running = new Map<string, { state: PhraseState; atMs: number }>()
@@ -187,6 +210,8 @@ export class LivePhrase {
   // Telegram side.
   private line: Line | null = null
   private ttlTimer: NodeJS.Timeout | null = null
+  private readonly typing: TypingLoop | null
+  private typingState: TypingState = 'off'
   private stopped = false
   private iconsOff = false
   private lineCalls: number[] = []
@@ -204,6 +229,22 @@ export class LivePhrase {
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
     this.chatId = livePhraseChat(deps.config, deps.policy)
+    this.typing = this.settings?.typing === true && this.api.sendChatAction !== undefined
+      ? new TypingLoop({
+          send: async (chatId) => this.api.sendChatAction?.(chatId, 'typing'),
+          maxTicks: Math.ceil(this.settings.ttl_ms / TYPING_INTERVAL_MS),
+          quiet: () => deps.waitsForPerson?.() === true,
+          onCapped: () => {
+            this.typingState = 'quiet'
+          },
+          onError: (_chatId, err) => {
+            this.log.debug('typing action failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
+          },
+          now: this.now,
+          setTimer: this.setTimer,
+          clearTimer: this.clearTimer,
+        })
+      : null
   }
 
   /** True when this chat has the live phrase; other progress surfaces then stay silent there. */
@@ -223,6 +264,7 @@ export class LivePhrase {
       if (this.line?.dead === true) this.closeLine()
       if (this.line === null) this.openLine()
       this.touch()
+      this.typingOn()
     })
   }
 
@@ -231,6 +273,7 @@ export class LivePhrase {
     this.guard('lost question', () => {
       if (!this.owns(chatId)) return
       this.takeOff((q) => q.messageId !== undefined && messageIds.includes(q.messageId))
+      this.typingAnswered()
     })
   }
 
@@ -245,7 +288,10 @@ export class LivePhrase {
     this.guard('answer', () => {
       if (this.owns(chatId)) covered = new Set(ended === undefined ? this.open : this.questionsOf(ended.turnId))
     })
-    return () => this.guard('delivery', () => this.takeOff((q) => covered.has(q)))
+    return () => this.guard('delivery', () => {
+      this.takeOff((q) => covered.has(q))
+      if (this.owns(chatId)) this.typingAnswered()
+    })
   }
 
   /**
@@ -259,6 +305,7 @@ export class LivePhrase {
       // An interrupted turn sends no Stop hook; its late events mean nothing.
       this.endTurn()
       this.takeOff(() => true)
+      this.typingPause('off')
     })
   }
 
@@ -266,10 +313,16 @@ export class LivePhrase {
   handleEvent(chatId: string, event: ActivityStatusEvent): void {
     this.guard('event', () => {
       if (!this.owns(chatId) || this.stopped) return
+      // Only a start and a prompt may bring in another session.
+      const opens = event.kind === 'session_start' || event.kind === 'reasoning'
+      if (!this.inSession(event.sessionId, opens)) return
       const turnId = 'turnId' in event ? event.turnId : undefined
       if ('subagent' in event && event.subagent === true) {
         // A helper's step is not the agent's step, but it proves the work goes on.
-        if (this.isCurrent(turnId)) this.touch()
+        if (this.isCurrent(turnId)) {
+          this.touch()
+          this.typingWork(false)
+        }
         return
       }
       switch (event.kind) {
@@ -277,9 +330,12 @@ export class LivePhrase {
           this.startTurn(turnId)
           return
         case 'session_stop':
-          this.stopTurn(turnId)
+          if (event.sessionEnd === true) this.endSession()
+          else this.stopTurn(turnId)
           return
         case 'session_start':
+          // The session was started again, or compacted in the middle of a turn.
+          if (this.typingState === 'on') this.typingPause('quiet')
           return
         case 'tool_start':
           if (!this.isCurrent(turnId) || this.endedTools.has(event.toolUseId)) return
@@ -295,17 +351,20 @@ export class LivePhrase {
           break
       }
       this.touch()
+      this.typingWork(event.kind === 'tool_start')
       this.kick()
     })
   }
 
   /** Text the model shows (the MessageDisplay hook): it is writing. The text itself is not read. */
-  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string }): void {
+  handleDisplayText(chatId: string, chunk: { subagent?: boolean; turnId?: string; sessionId?: string }): void {
     this.guard('text', () => {
-      if (!this.owns(chatId) || this.stopped || chunk.subagent === true || !this.isCurrent(chunk.turnId)) return
+      if (!this.owns(chatId) || this.stopped || chunk.subagent === true) return
+      if (!this.inSession(chunk.sessionId, false) || !this.isCurrent(chunk.turnId)) return
       this.adoptTurn(chunk.turnId)
       this.between = 'writing'
       this.touch()
+      this.typingWork(false)
       this.kick()
     })
   }
@@ -327,7 +386,10 @@ export class LivePhrase {
   /** Shutdown: remove the line. Resolves when it is gone, or after a short deadline. */
   async stop(): Promise<void> {
     this.stopped = true
-    this.guard('stop', () => this.takeOff(() => true))
+    this.guard('stop', () => {
+      this.typingPause('off')
+      this.takeOff(() => true)
+    })
     if (this.tasks.size === 0) return
     let timer: NodeJS.Timeout | undefined
     const deadline = new Promise<void>((resolve) => {
@@ -335,6 +397,35 @@ export class LivePhrase {
     })
     await Promise.race([this.settled(), deadline])
     if (timer !== undefined) this.clearTimer(timer)
+  }
+
+  // ───── the session ─────
+
+  // May an event of this session be heard? One that opens a session (`opens`)
+  // makes it the current one; any other is heard only from the current one.
+  private inSession(id: string | undefined, opens: boolean): boolean {
+    if (id === undefined) return true
+    if (this.session?.id === id) {
+      if (opens) this.session.over = false
+      return !this.session.over
+    }
+    if (this.session !== null && !opens) return false
+    // Replaced without a SessionEnd: its turn is over. A question no turn took
+    // yet may still reach the new session.
+    if (this.session !== null && !this.session.over) {
+      this.endTurn()
+      this.takeOff((q) => q.turn !== null)
+      this.typingPause(this.open.length > 0 ? 'quiet' : 'off')
+    }
+    this.session = { id, over: false }
+    return true
+  }
+
+  private endSession(): void {
+    if (this.session !== null) this.session.over = true
+    this.endTurn()
+    this.takeOff(() => true)
+    this.typingPause('off')
   }
 
   // ───── questions and turns ─────
@@ -358,6 +449,8 @@ export class LivePhrase {
     }
     // What the turn before took and never answered.
     this.takeOff((q) => q.turn !== this.turn)
+    if (this.open.length > 0) this.typingOn()
+    else this.typingPause('off')
     this.running.clear()
     this.between = 'thinking'
     this.touch()
@@ -383,6 +476,7 @@ export class LivePhrase {
     this.endTurn()
     // A question that came during the turn and got no answer waits for its own.
     this.takeOff((q) => q.turn === turn)
+    if (this.open.length === 0) this.typingPause('off')
   }
 
   private endTurn(): void {
@@ -416,6 +510,33 @@ export class LivePhrase {
     }
     this.between = 'thinking'
     this.running.set(id, { state, atMs: now })
+  }
+
+  // ───── «печатает…» ─────
+
+  private typingOn(): void {
+    if (this.typing === null || this.stopped) return
+    this.typingState = 'on'
+    this.typing.start(this.chatId)
+    this.typing.renew(this.chatId)
+  }
+
+  private typingPause(state: Exclude<TypingState, 'on'>): void {
+    this.typingState = state
+    this.typing?.stop(this.chatId)
+  }
+
+  // A sign of life of the running turn. After an answer only a new tool call
+  // proves that the work goes on: the answer's own events come after it.
+  private typingWork(toolStart: boolean): void {
+    if (this.typingState === 'off' || (this.typingState === 'answered' && !toolStart)) return
+    this.typingOn()
+  }
+
+  // Nothing is asked any more; the turn itself may still be running.
+  private typingAnswered(): void {
+    if (this.typingState === 'off' || this.open.length > 0) return
+    this.typingPause(this.turn !== null ? 'answered' : 'off')
   }
 
   // ───── the line ─────
