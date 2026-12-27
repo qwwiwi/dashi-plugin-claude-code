@@ -311,6 +311,14 @@ describe('a private message is handed over once', () => {
     expect(readUpdateOffset(paths)).toBe(4)
   })
 
+  test('a number below the offset is a new one, whatever the mark says', async () => {
+    writeFileSync(paths.updateOffset, '5')
+    writeFileSync(`${paths.updateOffset}.handed`, '5 9')
+    const { poller, handled } = await rig([[ofOwner(3), ofOwner(4), ofOwner(5), ofOwner(8), ofOwner(9)]])
+    await poller.pollOnce()
+    expect(handled).toEqual([3, 4, 9])
+  })
+
   test('a mark that cannot be written stops nobody', async () => {
     mkdirSync(`${paths.updateOffset}.handed`)
     writeFileSync(join(`${paths.updateOffset}.handed`, 'x'), '')

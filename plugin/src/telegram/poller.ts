@@ -497,8 +497,9 @@ export class TelegramPoller {
   // With the tap `offset` runs ahead of the disk until the batch is safe; this
   // is what the disk says.
   private savedOffset: number | undefined
-  // Updates below this were handed over by a process that died before it could
-  // save the offset. Only the first round can bring them again.
+  // Updates from the saved offset up to this were handed over by a process that
+  // died before it could save the offset. Only the first round can bring them
+  // again; a number below the offset is a new one (Telegram may begin anew).
   private handedTo: number | undefined
   private readonly stopCtl = new AbortController()
   private runningLoop: Promise<void> | undefined
@@ -602,7 +603,7 @@ export class TelegramPoller {
   }
 
   private wasHanded(updateId: number): boolean {
-    return this.handedTo !== undefined && updateId < this.handedTo
+    return this.handedTo !== undefined && updateId < this.handedTo && updateId >= (this.savedOffset ?? 0)
   }
 
   /** An update is handled. With the tap the offset waits for finishRound(). */
