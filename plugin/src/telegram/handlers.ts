@@ -25,6 +25,7 @@ import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { MultichatRouter } from '../router/multichat-router.js'
 import type { InboundMessage } from '../router/inbox-bridge.js'
 import { sendChannelNotification, type ChannelEvent } from '../channel/notify.js'
+import { errorForLog, mayKeepWhole } from '../safety/diagnostics.js'
 import { gateTelegramMessage, type GateInput } from './gate.js'
 import { isAddressedToBot } from './addressing.js'
 import {
@@ -683,7 +684,7 @@ async function gateAndNotify(
   }
 
   deps.log.info('inbound delivered', { kind, chat_id: decision.chatId })
-  const delivered = await sendChannelNotification(deps.server, event, deps.log)
+  const delivered = await sendChannelNotification(deps.server, event, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
     const messageId = ctx.message?.message_id
     if (messageId !== undefined) deps.livePhrase?.onQuestionLost(decision.chatId, [messageId])
@@ -852,7 +853,7 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
     chat_id: chatIdStr,
     pending: deps.guestQueries.pendingCount(),
   })
-  const delivered = await sendChannelNotification(deps.server, { content, meta }, deps.log)
+  const delivered = await sendChannelNotification(deps.server, { content, meta }, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
     throw new Error('channel notify failed — guest message dead-lettered')
   }
@@ -1034,7 +1035,7 @@ async function tryRouteToAlbumBuffer(
         kind,
         media_group_id: mgid,
         chat_id: chatIdAtPush,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorForLog(deps.config, err),
       })
     }
   }
@@ -1083,15 +1084,15 @@ async function handOverAlbum(
       kind: meta.kind,
       media_group_id: meta.mediaGroupId,
       chat_id: meta.chatId,
-      error: err instanceof Error ? err.message : String(err),
+      error: errorForLog(deps.config, err),
     })
   }
   if (!deps.statePaths?.root) return
   const files = album.messages.flatMap((m) => m.file ?? [])
-  await settlePortion(deps.statePaths.root, bufferKey, files, failure).catch((err: unknown) => {
+  await settlePortion(deps.statePaths.root, bufferKey, files, failure, mayKeepWhole(deps.config, meta.chatId)).catch((err: unknown) => {
     deps.log.warn(failure === undefined ? 'album cleanup failed (dir lingers; harmless)' : 'album dead-letter move failed', {
       key: bufferKey,
-      error: err instanceof Error ? err.message : String(err),
+      error: errorForLog(deps.config, err),
     })
   })
 }
@@ -1109,6 +1110,8 @@ export async function resumeAlbums(deps: HandlerDeps): ReturnType<typeof recover
   return await recoverPendingAlbums<AlbumEntry>({
     stateDir: deps.statePaths.root,
     log: deps.log,
+    keepWhole: (chatId) => mayKeepWhole(deps.config, chatId),
+    errorText: (err) => errorForLog(deps.config, err),
     ...(buffer !== undefined ? {
       scheduleFlush: (found: RecoveredAlbum<AlbumEntry>): void => {
         known(found)
@@ -1302,7 +1305,7 @@ export async function sendAlbumNotification(
     media_group_id: ids.mediaGroupId,
     album_size: album.messages.length,
   })
-  const delivered = await sendChannelNotification(deps.server, event, deps.log)
+  const delivered = await sendChannelNotification(deps.server, event, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
     // The items of this album only: a newer question keeps its line.
     deps.livePhrase?.onQuestionLost(

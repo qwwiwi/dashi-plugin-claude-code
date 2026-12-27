@@ -25,11 +25,12 @@
 
 import { constants as fsConstants, closeSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from 'fs'
 import type { Bot } from 'grammy'
-import { BotError, GrammyError, HttpError } from 'grammy'
+import { GrammyError, HttpError } from 'grammy'
 import type { Update } from 'grammy/types'
 
 import type { AppConfig, StatePaths } from '../config.js'
 import type { Logger } from '../log.js'
+import { errorCode, errorForLog, mayKeepWhole } from '../safety/diagnostics.js'
 import { TelegramUpdateSchema } from '../schemas.js'
 import {
   readHandedTo, readUpdateOffset, writeDeadLetter, writeHandedTo, writeUpdateOffset,
@@ -448,11 +449,10 @@ function isObj(v: unknown): v is Record<string, unknown> {
 }
 
 /**
- * With update_tap the plugin asks for more of what other people write, so only
- * the private chat of an allowed user may be kept whole; of any other update,
- * what it is and where it came from.
+ * What dead-letter may keep of an update: all of it when `whole` says so of its
+ * private chat, otherwise what it is and where it came from.
  */
-function withoutTexts(update: unknown, allowed: readonly number[]): unknown {
+function withoutTexts(update: unknown, whole: (chatId: number) => boolean): unknown {
   if (!isObj(update)) return { kind: typeof update }
   const kind = Object.keys(update).find((key) => key !== 'update_id' && isObj(update[key]))
   const event = kind === undefined ? undefined : update[kind]
@@ -460,7 +460,7 @@ function withoutTexts(update: unknown, allowed: readonly number[]): unknown {
   const message = isObj(event.message) ? event.message : event // a press carries its message
   const chat = isObj(message.chat) ? message.chat : {}
   const from = isObj(event.from) ? event.from : {}
-  if (chat.type === 'private' && allowed.some((id) => id === from.id && id === chat.id)) return update
+  if (chat.type === 'private' && typeof chat.id === 'number' && chat.id === from.id && whole(chat.id)) return update
   return { update_id: Number(update.update_id), kind, chat_id: Number(chat.id) }
 }
 
@@ -645,18 +645,14 @@ export class TelegramPoller {
     let error = err instanceof Error ? err.message : String(err)
     let kept = update
     if (config.update_tap !== undefined) {
-      kept = withoutTexts(update, config.allowed_user_ids)
-      // An error may quote what it failed on.
-      const cause = err instanceof BotError ? err.error : err
-      if (kept !== update) error = cause instanceof Error ? cause.name : 'not readable'
+      kept = withoutTexts(update, (chatId) => mayKeepWhole(config, chatId))
+      if (kept !== update) error = errorCode(err)
     }
-    log.error(message, { update_id: updateId, error })
+    log.error(message, { update_id: updateId, error: errorForLog(config, err) })
     try {
       writeDeadLetter(statePaths, 'updates', { update: kept, error: `${prefix}${error}` })
     } catch (dlErr) {
-      log.error('dead-letter write failed', {
-        error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-      })
+      log.error('dead-letter write failed', { error: errorForLog(config, dlErr) })
     }
   }
 

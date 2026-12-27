@@ -1624,6 +1624,111 @@ describe('an album whose parts are on the disk at a restart', () => {
   })
 })
 
+describe('with update_tap a failed album leaves no texts of others', () => {
+  const OWNER = 164795011
+  const ALLY = 164795012
+  const GROUP_ID = -1003784643974
+  const SECRETS = ['подпись', 'Имя', 'отчёт', 'причина']
+
+  function rig(tap = true) {
+    const clock = makeClock()
+    let printed = ''
+    const log = createLogger('test', {
+      stream: { write: (text: string) => { printed += text; return true } } as unknown as NodeJS.WritableStream,
+    })
+    const config = makeConfig({ owner_chat_ids: [OWNER], ...(tap ? { update_tap: { dir: '/none', max_files: 5 } } : {}) })
+    const fails = async (): Promise<never> => { throw new Error('причина: подпись') }
+    const { deps, statePaths } = makeDeps({
+      config, log, albumBuffer: makeBuffer(50, clock), server: { notification: fails },
+      policy: makeAlbumPolicy(), router: { dispatch: fails } as unknown as MultichatRouter,
+    })
+    const part = (chat: number, from: number): Promise<void> => {
+      const ctx = chat < 0
+        ? makeGroupAlbumCtx({ chatId: chat, fromId: from, messageId: 1, mediaGroupId: 'mg', fileId: 'отчёт', caption: '@canarybot подпись' })
+        : makeAlbumCtx({ chatId: chat, fromId: from, messageId: 1, mediaGroupId: 'mg', fileId: 'отчёт', caption: 'подпись' })
+      ctx.from!.first_name = 'Имя'
+      return handleInboundDocument(ctx, deps)
+    }
+    /** Names and texts of all that lies in dead-letter. */
+    const dead = (): string => {
+      const at = join(statePaths.root, 'albums', 'dead-letter')
+      return readdirSync(at, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+        .map((entry) => `${entry.name} ${readFileSync(join(entry.parentPath, entry.name), 'utf8')}`).join('\n')
+    }
+    const flushed = async (): Promise<void> => { await clock.tick(60); await new Promise((resolve) => setTimeout(resolve, 40)) }
+    const dirOf = (chat: number): string => join(statePaths.root, 'albums', compositeAlbumKey(String(chat), 'mg'))
+    return { deps, part, dead, flushed, dirOf, printed: () => printed, end: () => rmSync(statePaths.root, { recursive: true, force: true }) }
+  }
+
+  test.each([['a group', GROUP_ID, OWNER], ['another allowed user', ALLY, ALLY]])('%s: metadata only', async (_name, chat, from) => {
+    const r = rig()
+    await r.part(chat, from)
+    await r.flushed()
+    expect(existsSync(r.dirOf(chat))).toBe(false)
+    expect(JSON.parse(r.dead().match(/meta\.json (.*)/)![1]!)).toMatchObject({ chatId: String(chat), mediaGroupId: 'mg', kind: 'document', parts: 1 })
+    for (const secret of SECRETS) {
+      expect(r.dead()).not.toContain(secret)
+      expect(r.printed()).not.toContain(secret)
+    }
+    r.end()
+  })
+
+  test('the private chat of the owner stays whole, the log has codes', async () => {
+    const r = rig()
+    await r.part(OWNER, OWNER)
+    await r.flushed()
+    expect(r.dead()).toContain('подпись')
+    expect(r.printed()).toContain('album dispatch failed')
+    for (const secret of SECRETS) expect(r.printed()).not.toContain(secret)
+    r.end()
+  })
+
+  test('a part that came during the hand-over stays, whole', async () => {
+    const r = rig()
+    let refuse = (): void => {}
+    r.deps.router = { dispatch: () => new Promise((_, reject) => { refuse = () => reject(new Error('причина')) }) } as unknown as MultichatRouter
+    await r.part(GROUP_ID, OWNER)
+    await r.flushed()
+    await r.part(GROUP_ID, OWNER)
+    refuse()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(r.dead()).toContain('"parts":1')
+    expect(r.dead()).not.toContain('подпись')
+    expect((await readFragments<AlbumEntry>(join(r.dirOf(GROUP_ID), '..', '..'), compositeAlbumKey(String(GROUP_ID), 'mg')))[0]?.caption).toContain('подпись')
+    r.end()
+  })
+
+  test('recovery: a refused album, a broken part, no meta', async () => {
+    for (const spoil of ['refused', 'broken', 'no meta'] as const) {
+      const r = rig()
+      await r.part(GROUP_ID, OWNER)
+      r.deps.albumBuffer!.flushAll()
+      const dir = r.dirOf(GROUP_ID)
+      const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as PersistedAlbumMeta
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ ...meta, firstAt: 0 }))
+      if (spoil === 'broken') writeFileSync(join(dir, '9999999999999-ffff.json'), 'подпись')
+      if (spoil === 'no meta') rmSync(join(dir, 'meta.json'))
+      expect((await resumeAlbums(r.deps)).deadLettered).toBe(1)
+      expect(existsSync(dir)).toBe(false)
+      expect(r.dead()).toContain('"parts":')
+      for (const secret of SECRETS) {
+        expect(r.dead()).not.toContain(secret)
+        expect(r.printed()).not.toContain(secret)
+      }
+      r.end()
+    }
+  })
+
+  test('without the key all is kept and logged as before', async () => {
+    const r = rig(false)
+    await r.part(GROUP_ID, OWNER)
+    await r.flushed()
+    expect(r.dead()).toContain('подпись')
+    expect(r.printed()).toContain('причина')
+    r.end()
+  })
+})
+
 test('forwarded media group delivers one block with each persisted fragment and caption entities', async () => {
   const clock = makeClock()
   const serverSpy = makeServerSpy()

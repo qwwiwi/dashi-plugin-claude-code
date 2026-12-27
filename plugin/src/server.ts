@@ -105,6 +105,7 @@ import {
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
+import { errorForLog } from './safety/diagnostics.js'
 import { TelegramPoller, acquireTokenLock, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { botCommands } from './commands/oob.js'
@@ -1779,9 +1780,7 @@ void (async () => {
     const stats = await resumeAlbums(handlerDeps)
     log.info('album recovery completed', stats)
   } catch (err) {
-    log.warn('album recovery failed (continuing)', {
-      error: err instanceof Error ? err.message : String(err),
-    })
+    log.warn('album recovery failed (continuing)', { error: errorForLog(config, err) })
   }
 
   // Redraw the card pinned by the previous process (silent edit, never a new

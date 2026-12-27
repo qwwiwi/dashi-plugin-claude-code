@@ -409,5 +409,29 @@ describe('with the key, dead-letter and log know no texts of others', () => {
       { update: { update_id: 2, kind: 'message', chat_id: 7 }, error: 'Error' },
     ])
     expect(existsSync(paths.updateOffset)).toBe(true)
+    expect(printed).toContain('"error":"Error"')
+    expect(printed).not.toContain('причина') // the log has codes only, of the owner too
+  })
+
+  test('allowed is not enough: only the owner is kept whole, and nobody when the owner cannot be told', async () => {
+    const ally = update(2, { id: 7, type: 'private' }, { from: { id: 7, first_name: 'Имя' } })
+    const tap = { update_tap: { dir, max_files: 50 }, allowed_user_ids: [OWNER, 7] }
+    const env = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_STATE_DIR: root }
+    const kept = { update: { update_id: 2, kind: 'message', chat_id: 7 }, error: 'Error' }
+    for (const [owner, expected] of [
+      [{ owner_chat_ids: [OWNER] }, [{ update: ofOwner(1), error: 'причина' }, kept]],
+      [{}, [{ update: { update_id: 1, kind: 'message', chat_id: OWNER }, error: 'Error' }, kept]],
+    ] as const) {
+      writeFileSync(join(root, 'config.json'), JSON.stringify({ ...tap, ...owner }))
+      const { poller } = await rig([[ofOwner(1), ally]], {
+        config: loadConfig(env), onUpdate: () => { throw new Error('причина') },
+      })
+      await poller.pollOnce()
+      expect(deadLetters()).toEqual([...expected])
+      for (const tapped of running.splice(0)) tapped?.close()
+      for (const name of readdirSync(paths.deadLetterUpdates)) rmSync(join(paths.deadLetterUpdates, name))
+      for (const mark of ['', '.handed']) rmSync(`${paths.updateOffset}${mark}`, { force: true })
+    }
+    expect(printed).not.toContain('Имя')
   })
 })
