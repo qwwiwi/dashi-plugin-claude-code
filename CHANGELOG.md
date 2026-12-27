@@ -15,6 +15,22 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.4] — 2026-12-27
+
+### Added
+- `ask_user_question.yield_to_message` (off by default): an ordinary message closes the open
+  question of its chat, and the agent goes on with that message at once instead of waiting for
+  a button until the timeout (#195). Text, voice, photo, file, sticker and forwards count, only
+  from a person who may answer. The question closes on arrival, before a voice note is
+  transcribed; the message is forwarded as always, exactly once. The hook tells the agent what
+  had already been chosen. After «Другое» a text without a reply is the answer too.
+- With the same key a card does not outlive its turn: a confirmed `/new` and any Escape the
+  plugin sends into the pane (`/stop`, `/compact`, `/keys`) withdraw it. Without a pane `/stop`
+  withdraws the questions of its own chat.
+
+Without the key nothing changes. Permission cards and mandates are not affected. The guide now
+says which `settings.json` the hook belongs in.
+
 ## [1.7.3] — 2026-12-27
 
 Two new features, both off by default: the live phrase (`live_phrase`) and updates of

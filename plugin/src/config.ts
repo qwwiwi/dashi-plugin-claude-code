@@ -313,11 +313,16 @@ export const AppConfigSchema = z.object({
   // `max_preview_chars` bounds the per-option preview rendered in the
   // Telegram question card. Claude's option.preview can be long; this
   // truncates per-option content before grammy formats the message.
+  //
+  // `yield_to_message`: an ordinary message of a person who may answer closes
+  // the open question of that chat, so the agent goes on with the message at
+  // once instead of waiting for a button or for `timeout_ms`.
   ask_user_question: z.object({
     enabled: z.boolean().default(false),
     timeout_ms: z.number().int().positive().default(300_000),
     allowed_user_ids: z.array(z.number().int().positive()).optional(),
     max_preview_chars: z.number().int().positive().default(1000),
+    yield_to_message: z.boolean().default(false),
   }).default({}),
   // Permission gate (2026-06-09) — the INTERACTIVE confirm relay for the
   // owner's bypassPermissions DM session. The PreToolUse hook

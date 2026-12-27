@@ -72,12 +72,17 @@ export interface SubmitInput {
 //                   (not used by the core relay, reserved for the
 //                   webhook layer to short-circuit)
 //   idempotent    — duplicate callback after request already settled
+//   answered_by_message — the person wrote a message instead of pressing;
+//                   the message itself goes to the agent the normal way
+//   cancelled     — the turn that asked was stopped; nobody waits any more
 export type AskUserQuestionStatus =
   | 'answered'
   | 'pass_through'
   | 'timeout'
   | 'unauthorized'
   | 'idempotent'
+  | 'answered_by_message'
+  | 'cancelled'
 
 // Fired by the relay whenever a request reaches a terminal state (answered
 // / timeout / expire). The relay owns lifecycle (the internal timeout timer
@@ -119,7 +124,16 @@ export interface AskUserQuestionResult {
     questions: AskQuestion[]
     answers: Record<string, string | string[]>
   }
+  // Only on `answered_by_message`: what was chosen before the message came.
+  partial?: AskPartialAnswers
   reason?: string
+}
+
+export interface AskPartialAnswers {
+  /** Finished questions of the set, by question text. */
+  answers: Record<string, string | string[]>
+  /** Options ticked in the open multi-select question, «Готово» not pressed. */
+  unconfirmed?: { question: string; selected: string[] }
 }
 
 // Return shape of the answer-mutation methods (answerChoice / answerOther /
@@ -225,6 +239,11 @@ export interface AskUserQuestionRelay {
   done(requestId: string, questionIndex: number): AskAnswerOutcome
   // External "give up" — resolves with status='timeout' and reason.
   expire(requestId: string, reason?: string): void
+  // Close because the person sent a message instead of pressing a button.
+  // False when the request is not open: whoever came first has won.
+  closeByMessage(requestId: string): boolean
+  // Close because the turn that asked is over. Same return value.
+  cancel(requestId: string, reason: string): boolean
   isPending(requestId: string): boolean
   // For TASK-2: peek render state without consuming.
   getPending(requestId: string): Readonly<PendingAskRequest> | undefined
@@ -635,6 +654,33 @@ export function createAskUserQuestionRelay(
     })
   }
 
+  function closeByMessage(requestId: string): boolean {
+    pruneCompleted()
+    const req = pending.get(requestId)
+    if (!req) return false
+    const open = req.questions[req.currentIndex]
+    settle(req, {
+      status: 'answered_by_message',
+      requestId,
+      toolUseId: req.toolUseId,
+      partial: {
+        answers: req.answers,
+        ...(open !== undefined && req.multiSelectInFlight.length > 0
+          ? { unconfirmed: { question: open.question, selected: req.multiSelectInFlight } }
+          : {}),
+      },
+    })
+    return true
+  }
+
+  function cancel(requestId: string, reason: string): boolean {
+    pruneCompleted()
+    const req = pending.get(requestId)
+    if (!req) return false
+    settle(req, { status: 'cancelled', requestId, toolUseId: req.toolUseId, reason })
+    return true
+  }
+
   function isPending(requestId: string): boolean {
     return pending.has(requestId)
   }
@@ -664,6 +710,8 @@ export function createAskUserQuestionRelay(
     toggle,
     done,
     expire,
+    closeByMessage,
+    cancel,
     isPending,
     getPending,
     setTelegramMessageId,

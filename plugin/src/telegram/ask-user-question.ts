@@ -196,6 +196,11 @@ function formatChosenLine(rawAnswer: string): string {
 // Outcome line shown when the request times out (or is externally expired)
 // with the card still open. Static, HTML-safe literal.
 const TIMEOUT_OUTCOME_LINE = '⏰ Время истекло — спрошу заново'
+// Outcome lines of a card closed without a press (yield_to_message).
+const MESSAGE_OUTCOME_LINE = 'Ответили сообщением'
+const CANCELLED_OUTCOME_LINE = 'Вопрос снят'
+// Parts of one album arrive within seconds, so a short memory is enough.
+const MAX_SEEN_ALBUMS = 50
 // One-shot completion message sent after the LAST question is answered.
 const COMPLETION_TEXT = 'Ответы принял, продолжаю ✅'
 
@@ -321,6 +326,33 @@ export interface AskUserQuestionUi {
     text: string
     replyToMessageId?: number
   }): Promise<boolean>
+
+  /**
+   * `yield_to_message`: a text without a reply, sent after «Другое» was
+   * tapped, is the free-text answer. Same return value as above.
+   */
+  tryHandleBareOtherText(input: {
+    chatId: string
+    fromUserId: number
+    text: string
+  }): Promise<boolean>
+
+  /**
+   * `yield_to_message`: close every open question of this chat because the
+   * person sent a message. Synchronous: when it returns, the hook's wait is
+   * over; the card is edited in the background. Returns whether anything was
+   * closed. The caller still forwards the message.
+   *
+   * The parts of an album (`mediaGroupId`) are one message: only the first one
+   * closes anything.
+   */
+  closeByMessage(input: { chatId: string; fromUserId: number; mediaGroupId?: string }): boolean
+
+  /** `yield_to_message`: nobody waits for the open questions any more. With
+   *  `chatId` only those of that chat; without it all of them, for an interrupt
+   *  of the pane: its session is over with its questions wherever their cards
+   *  are. Does nothing while the key is off. */
+  cancelOpenQuestions(reason: string, chatId?: string): void
 
   /**
    * React to a terminal settle the UI did NOT drive itself — chiefly the
@@ -641,6 +673,8 @@ export function createAskUserQuestionUi(
   // Pruned on every read.
   const awaitingOther = new Map<string, AwaitingOtherEntry>()
   const otherTtlMs = config.ask_user_question.timeout_ms
+  // Albums whose first part has been seen by closeByMessage, oldest first.
+  const seenAlbums = new Set<string>()
 
   // The prompt messages themselves: deletion, what shutdown waits for, and the
   // record a restart cleans up from.
@@ -703,6 +737,18 @@ export function createAskUserQuestionUi(
   // restart or a parser change. `null` caches «known absent» (not
   // grant-capable). Entries are dropped on settle and after a grant attempt.
   const leaseIntents = new Map<string, PersistedLeaseIntent | null>()
+
+  // Closed bodies of requests that a message or a stop closed. A send or an
+  // edit of the card that was under way at that moment lands later and would
+  // leave live buttons; whoever made it puts the closed body over it. Only the
+  // latest few are kept: a render lasts seconds.
+  const CLOSED_BODIES_MAX = 20
+  const closedBodies = new Map<string, string>()
+
+  async function closeLateCard(requestId: string, chatId: string, messageId: number): Promise<void> {
+    const body = closedBodies.get(requestId)
+    if (body !== undefined) await clearKeyboard(undefined, chatId, messageId, body)
+  }
 
   // Resolve the persisted intent for a card question: cache → disk. Never
   // creates (creation happens in startQuestion only), never parses.
@@ -876,6 +922,7 @@ export function createAskUserQuestionUi(
         question_count: pending.questions.length,
         message_id: sent.message_id,
       })
+      await closeLateCard(requestId, pending.chatId, sent.message_id)
     } catch (err) {
       // FIX-T2 F1: classify send error. The original implementation
       // logged and dropped silently, leaving the relay pending until
@@ -954,6 +1001,7 @@ export function createAskUserQuestionUi(
         body,
         { parse_mode: 'HTML', reply_markup: keyboard },
       )
+      await closeLateCard(requestId, chatId, messageId)
     } catch (err) {
       // FIX-T2 F1: classify and react instead of warn-and-forget. The
       // pre-fix path swallowed all errors at warn, so a deleted-message
@@ -1013,6 +1061,7 @@ export function createAskUserQuestionUi(
               chat_id: chatId,
               message_id: sent.message_id,
             })
+            await closeLateCard(requestId, chatId, sent.message_id)
           } catch (sendErr) {
             const sendCls = classifyEditError(sendErr)
             log.warn('ask_user_question re-anchor send failed', {
@@ -1370,8 +1419,29 @@ export function createAskUserQuestionUi(
         deleteLeaseIntent(deps.autonomyPaths, event.chatId, settleKey, log)
       }
       // `answered` is fully handled by the driven callback path (per-question
-      // close + completion message); acting here would double-post. Only the
-      // timeout/expire family leaves a card open with a live keyboard.
+      // close + completion message); acting here would double-post. The other
+      // outcomes leave a card open with a live keyboard.
+      if (event.status === 'answered_by_message' || event.status === 'cancelled') {
+        const body = renderClosedQuestionBody(
+          event.questionText ?? '',
+          event.currentIndex,
+          event.totalQuestions,
+          event.status === 'cancelled' ? CANCELLED_OUTCOME_LINE : MESSAGE_OUTCOME_LINE,
+          {
+            ...(settleIntent !== null ? { leaseIntent: settleIntent } : {}),
+            intentLost: settleIntentLost,
+          },
+        )
+        closedBodies.set(event.requestId, body)
+        for (const id of closedBodies.keys()) {
+          if (closedBodies.size <= CLOSED_BODIES_MAX) break
+          closedBodies.delete(id)
+        }
+        if (event.chatId !== undefined && event.telegramMessageId !== undefined) {
+          await clearKeyboard(undefined, event.chatId, event.telegramMessageId, body)
+        }
+        return
+      }
       if (event.status !== 'timeout') return
       // Autonomy M2: auto-register the un-answered question so it survives a
       // compact/restart and surfaces in the agent's per-turn reminder block.
@@ -1700,6 +1770,26 @@ export function createAskUserQuestionUi(
       })
       return false
     }
+    await consumeOtherText(entry, input)
+    return true
+  }
+
+  async function tryHandleBareOtherText(input: {
+    chatId: string
+    fromUserId: number
+    text: string
+  }): Promise<boolean> {
+    pruneOther()
+    const entry = awaitingOther.get(input.chatId)
+    if (!entry || !isAuthorized(input.fromUserId) || input.text.trim() === '') return false
+    return await consumeOtherText(entry, input)
+  }
+
+  // Returns whether the relay took the text as the answer.
+  async function consumeOtherText(
+    entry: AwaitingOtherEntry,
+    input: { chatId: string; text: string },
+  ): Promise<boolean> {
     // Consume — even on empty text (relay drops empty internally and
     // logs at debug). We still clear the awaiting marker so the user
     // is not silently swallowed forever.
@@ -1730,7 +1820,31 @@ export function createAskUserQuestionUi(
     void dropPrompt(input.chatId)
     const outcome = relay.answerOther(entry.requestId, entry.questionIndex, input.text)
     await advanceAfterAnswer(snap, outcome)
-    return true
+    return outcome.applied
+  }
+
+  function closeByMessage(input: { chatId: string; fromUserId: number; mediaGroupId?: string }): boolean {
+    if (!isAuthorized(input.fromUserId)) return false
+    if (input.mediaGroupId !== undefined) {
+      const album = `${input.chatId}:${input.mediaGroupId}`
+      if (seenAlbums.has(album)) return false
+      seenAlbums.add(album)
+      if (seenAlbums.size > MAX_SEEN_ALBUMS) seenAlbums.delete(seenAlbums.values().next().value!)
+    }
+    const closed = relay.listPendingIds().filter(
+      (id) => relay.getPending(id)?.chatId === input.chatId && relay.closeByMessage(id),
+    )
+    if (closed.length > 0) {
+      log.info('ask_user_question closed by a message', { chat_id: input.chatId, request_ids: closed })
+    }
+    return closed.length > 0
+  }
+
+  function cancelOpenQuestions(reason: string, chatId?: string): void {
+    if (config.ask_user_question.yield_to_message !== true) return
+    for (const id of relay.listPendingIds()) {
+      if (chatId === undefined || relay.getPending(id)?.chatId === chatId) relay.cancel(id, reason)
+    }
   }
 
   function awaitingOtherCount(): number {
@@ -1742,6 +1856,9 @@ export function createAskUserQuestionUi(
     startQuestion,
     handleAskCallback,
     tryHandleOtherText,
+    tryHandleBareOtherText,
+    closeByMessage,
+    cancelOpenQuestions,
     handleSettle,
     awaitingOtherCount,
     releaseStalePrompts: pruneOther,

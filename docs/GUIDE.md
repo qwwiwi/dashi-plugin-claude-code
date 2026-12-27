@@ -445,7 +445,7 @@ Listing one detector does not relax the other, and a compound command that also 
 `AskUserQuestion` is Claude Code's tool for a question with ready answers. With the relay on, the question arrives in Telegram as buttons (`src/channel/ask-user-question.ts` + `src/telegram/ask-user-question.ts`). Off by default. To switch it on:
 
 1. Set `ask_user_question.enabled = true` in the plugin's `config.json`; `webhook.enabled` must be `true` too.
-2. Add the hook to the agent's `settings.json` by hand, following [settings.ask-user-question.example.json](../examples/settings.ask-user-question.example.json) with your own port and path: `install-hooks.sh` does not register it.
+2. Add the hook to the agent's `settings.json` by hand, following [settings.ask-user-question.example.json](../examples/settings.ask-user-question.example.json) with your own port and path: `install-hooks.sh` does not register it. It must be the file the agent's own session reads: `.claude/settings.json` in the folder Claude Code is started from, or `~/.claude/settings.json`.
 3. Restart the channel.
 
 How it works:
@@ -454,6 +454,14 @@ How it works:
 - One question = one message with buttons: one answer, several answers with a "done" button, or your own text.
 - An answer is accepted only from the chat and the people it was addressed to.
 - No answer within the wait (5 minutes by default) → the call is denied, and the agent is told to ask again if it still needs the answer. If the plugin is not running, Claude Code shows the question in the terminal as usual.
+
+**Answering with a message** (`ask_user_question.yield_to_message`, off by default; set it to `true` in `config.json` and restart the channel). Without it the agent waits for a button until the time is up, and a message sent meanwhile stays unanswered. With it:
+
+- Any ordinary message (text, voice, photo, file, sticker, a forward) from a person who may answer, in the chat of the question, closes the question at once. The buttons go away and the card says «Ответили сообщением».
+- The agent is told that you answered with a message and what you had already chosen, and then gets the message itself the usual way.
+- After «Другое» a plain text is the answer even without a reply to the prompt.
+- Bot commands, `yes <id>` / `no <id>` while a permission message waits, other people and other chats do not close a question. When a command interrupts the session (`/stop`, `/compact`, a confirmed `/new`, the esc key of `/keys`), the card is withdrawn: «Вопрос снят».
+- Permission messages are not affected, and a message never grants a mandate.
 
 The `/hooks/ask-user-question/*` addresses accept **this computer only** (loopback) and require the token.
 

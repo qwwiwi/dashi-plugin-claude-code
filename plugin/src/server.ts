@@ -109,6 +109,7 @@ import { errorForLog } from './safety/diagnostics.js'
 import { TelegramPoller, acquireTokenLock, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { botCommands } from './commands/oob.js'
+import type { TmuxKeysTarget } from './commands/keys.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
 import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
 import { handleCcmdCallback } from './telegram/cc-panel-ui.js'
@@ -1078,6 +1079,7 @@ bot.on('callback_query:data', async ctx => {
           ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
           // FIX-8: refuse a confirm from any chat that is not the owner DM.
           ownerChatIds: hudOwnerChatIds,
+          onCleared: chatId => askUserQuestionUi.cancelOpenQuestions('/new', chatId),
         },
       )
     } catch (err) {
@@ -1362,7 +1364,12 @@ function resolveTmuxKeysTarget():
   }
   return undefined
 }
-const tmuxKeysTarget = resolveTmuxKeysTarget()
+const resolvedKeysTarget = resolveTmuxKeysTarget()
+const tmuxKeysTarget: TmuxKeysTarget | undefined = resolvedKeysTarget && {
+  ...resolvedKeysTarget,
+  // No chat here: the pane's own session was interrupted, so its questions are over.
+  onInterrupt: () => askUserQuestionUi.cancelOpenQuestions('interrupted'),
+}
 if (tmuxKeysTarget === undefined) {
   log.warn('/keys disabled: no tmux pane resolvable (no config, no $TMUX env)')
 } else {
@@ -1472,6 +1479,7 @@ const handlerDeps: HandlerDeps = {
   // the permission-reply short-circuit. Always wired — feature gate lives
   // inside the relay itself (callbacks no-op when no pending request).
   askUserQuestionUi,
+  permissionCardOpen: () => pendingPermissions.size > 0 || permissionGateRelay.pendingCount() > 0,
   // Guest Mode: shared registry between the inbound handler (register) and
   // the reply tool (claim). Absent when guest_mode.enabled=false.
   ...(guestQueries !== undefined ? { guestQueries } : {}),

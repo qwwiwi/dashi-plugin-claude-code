@@ -187,6 +187,9 @@ export interface NewqCallbackDeps {
   // FIX-14: consumed-nonce guard. Injected for tests; defaults to the shared
   // process-wide guard.
   nonceGuard?: NewqNonceGuard
+  // Told after the context was cleared, with the chat of the tap: whatever the
+  // old dialogue was waiting for there is over.
+  onCleared?: (chatId: string) => void
 }
 
 // Dispatch a `newq:*` callback. Always answers the callback query and returns
@@ -269,6 +272,7 @@ export async function handleNewqCallback(
   }
   const send = deps.sendControl ?? sendControlCommand
   const result = await send(deps.tmuxKeysTarget, 'clear', { interruptIfBusy: true })
+  if (result.ok && ctx.chatId !== undefined) deps.onCleared?.(ctx.chatId)
   const text = result.ok
     ? '<b>новый диалог</b> — контекст очищен.'
     : controlFailureMessage(result.reason)
