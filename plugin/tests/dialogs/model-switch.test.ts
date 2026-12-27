@@ -113,6 +113,7 @@ test('a press on «Нет» moves the cursor, looks again and confirms once', as
     chatId: String(OWNER),
     paneId: 'p',
     capture: async () => text,
+    onPane: (work) => work(),
     pressKeys: async (tokens) => {
       keys.push(...tokens)
       if (tokens[0] === 'down') text = on(switchBlock('Sonnet 5.6', { cursor: 1 }))

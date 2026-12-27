@@ -18,8 +18,7 @@ import {
 } from '../../src/status/context-hud.js'
 import type { TaskMirrorEvent } from '../../src/hooks/claude-events.js'
 import type { TodoItem } from '../../src/schemas.js'
-import type { ControlCommandResult } from '../../src/commands/keys.js'
-import type { ControlSender } from '../../src/telegram/newq-confirm-ui.js'
+import type { runSessionCommand, SessionCommandResult } from '../../src/commands/session-command.js'
 import type { EditOpts, InlineKeyboardLike, SendMessageOpts } from '../../src/channel/tools.js'
 import type { Logger } from '../../src/log.js'
 
@@ -396,9 +395,12 @@ describe('ContextHud lifecycle', () => {
 // hud: callback handler
 // ─────────────────────────────────────────────────────────────────────
 
-function fakeSender(result: ControlCommandResult): { calls: string[]; sender: ControlSender } {
+const DONE: SessionCommandResult = { status: 'done', html: 'контекст очищен', toast: '' }
+const BUSY: SessionCommandResult = { status: 'blocked', html: 'не выполнено: агент занят', toast: '' }
+
+function fakeSender(result: SessionCommandResult): { calls: string[]; sender: typeof runSessionCommand } {
   const calls: string[] = []
-  const sender: ControlSender = async (_target, name) => {
+  const sender: typeof runSessionCommand = async ({ name }) => {
     calls.push(name)
     return result
   }
@@ -516,14 +518,14 @@ describe('parseHudCallback', () => {
 
 describe('handleHudCallback', () => {
   test('unauthorized user id → toast, NO compact, NO card', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const { cards, send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx, answers } = makeCbCtx(`${HUD_PREFIX}compact`, 999)
     await handleHudCallback(ctx, deps)
@@ -533,14 +535,14 @@ describe('handleHudCallback', () => {
   })
 
   test('missing id is unauthorized (fail-closed)', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const { send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx, answers } = makeCbCtx(`${HUD_PREFIX}compact`, undefined)
     await handleHudCallback(ctx, deps)
@@ -548,15 +550,15 @@ describe('handleHudCallback', () => {
     expect(answers[0]).toContain('не авторизовано')
   })
 
-  test('hud:compact ok → answers «Сжимаю…» and calls sendControlCommand', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+  test('hud:compact ok → answers «Сжимаю…» and calls command', async () => {
+    const { calls, sender } = fakeSender(DONE)
     const { send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx, answers } = makeCbCtx(`${HUD_PREFIX}compact`, ALLOWED[0]!)
     await handleHudCallback(ctx, deps)
@@ -568,14 +570,14 @@ describe('handleHudCallback', () => {
   // NOT via a second answerCallbackQuery (Telegram drops it → invisible). The
   // first toast stays «Сжимаю…»; the reason arrives as a message.
   test('hud:compact failure surfaces the reason as a message (not a 2nd toast)', async () => {
-    const { calls, sender } = fakeSender({ ok: false, reason: 'busy' })
+    const { calls, sender } = fakeSender(BUSY)
     const { cards, send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx, answers } = makeCbCtx(`${HUD_PREFIX}compact`, ALLOWED[0]!)
     await handleHudCallback(ctx, deps)
@@ -587,14 +589,14 @@ describe('handleHudCallback', () => {
     expect(answers).toEqual(['Сжимаю…'])
   })
 
-  test('hud:compact with no pane → toast, no sendControlCommand', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+  test('hud:compact with no pane → toast, no command', async () => {
+    const { calls, sender } = fakeSender(DONE)
     const { send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx, answers } = makeCbCtx(`${HUD_PREFIX}compact`, ALLOWED[0]!)
     await handleHudCallback(ctx, deps)
@@ -603,14 +605,14 @@ describe('handleHudCallback', () => {
   })
 
   test('hud:new → posts the /new confirm card (NOT a direct clear)', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const { cards, send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
     }
     const { ctx } = makeCbCtx(`${HUD_PREFIX}new`, ALLOWED[0]!)
     await handleHudCallback(ctx, deps)
@@ -629,14 +631,14 @@ describe('handleHudCallback', () => {
   // FIX-8: a HUD tap from a non-owner chat (a group where a stray HUD surfaced)
   // must be refused — the control buttons drive the single global DM pane.
   test('hud tap from a non-owner chat → refused, NO compact/card', async () => {
-    const { calls, sender } = fakeSender({ ok: true })
+    const { calls, sender } = fakeSender(DONE)
     const { cards, send } = makeCards()
     const deps: HudCallbackDeps = {
       allowedUserIds: ALLOWED,
-      tmuxKeysTarget: PANE,
+      pane: { target: PANE },
       log,
       sendConfirmCard: send,
-      sendControl: sender,
+      runCommand: sender,
       ownerChatIds: [164795011],
     }
     // Tap from a group chat (negative id), authorized user, but wrong chat.

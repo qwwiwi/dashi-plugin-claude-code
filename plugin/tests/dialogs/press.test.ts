@@ -73,6 +73,7 @@ function rig(startText: string, who: { allowed?: number[]; chatId?: string } = {
     chatId: who.chatId ?? CHAT,
     paneId: 'test-pane',
     capture: async () => pane.text,
+    onPane: (work) => work(),
     pressKeys: async (tokens) => {
       for (const t of tokens) {
         keys.push(t)

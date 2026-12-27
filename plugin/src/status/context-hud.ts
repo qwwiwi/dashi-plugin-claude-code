@@ -1049,20 +1049,15 @@ export class ContextHud {
 //
 // Fail-closed auth FIRST (config.allowed_user_ids — the SAME allowlist that
 // guards every other session-driving control), then parse, then act:
-//   • hud:compact → answer «Сжимаю…» and drive the reliable /compact injection
-//     (probe → interrupt-if-busy → send → confirm). On failure, best-effort
-//     toast the reason. The next Stop refreshes the HUD percentage.
+//   • hud:compact → answer «Сжимаю…» and run /compact the same
+//     way as `/cc compact`. On failure, best-effort message with the reason. The next Stop refreshes the HUD percentage.
 //   • hud:new → reuse the wave-3A /new confirm flow: post the SAME confirm card
 //     whose `newq:confirm` / `newq:cancel` buttons the existing router already
 //     handles, so a destructive clear ALWAYS confirms. Never clears directly.
 // ─────────────────────────────────────────────────────────────────────
 
-import {
-  sendControlCommand,
-  type ControlCommandResult,
-  type TmuxKeysTarget,
-} from '../commands/keys.js'
-import { buildNewConfirmCard, isOwnerDmChat, type ControlSender } from '../telegram/newq-confirm-ui.js'
+import { runSessionCommand, type SessionPane } from '../commands/session-command.js'
+import { buildNewConfirmCard, isOwnerDmChat } from '../telegram/newq-confirm-ui.js'
 
 export type HudAction = 'compact' | 'new'
 
@@ -1075,25 +1070,6 @@ export function parseHudCallback(data: string): HudAction | null {
   return action === 'compact' || action === 'new' ? action : null
 }
 
-// The failure arm of ControlCommandResult (`ok: false`) narrowed to its reason.
-type ControlFailureReason = Extract<ControlCommandResult, { ok: false }>['reason']
-
-// Short toast for a failed /compact injection. The reason is a bounded enum,
-// never user text.
-function compactFailureToast(reason: ControlFailureReason): string {
-  switch (reason) {
-    case 'busy':
-      return 'агент занят, попробуй ещё раз'
-    case 'dialog':
-      return 'сессия ждёт ответа в диалоге'
-    case 'unknown':
-      return 'не удалось определить состояние'
-    case 'not-submitted':
-    case 'tmux':
-      return 'не удалось отправить'
-  }
-}
-
 export interface HudCallbackContext {
   callbackQuery: { data: string }
   from?: { id?: number | undefined }
@@ -1104,13 +1080,13 @@ export interface HudCallbackContext {
 
 export interface HudCallbackDeps {
   allowedUserIds: readonly number[]
-  tmuxKeysTarget?: TmuxKeysTarget
+  pane?: SessionPane
   log: Logger
   // Post the /new confirm card (buildNewConfirmCard) as a FRESH message so the
   // pinned HUD is left intact. Wired in server.ts to the safe-wrapped api.
   sendConfirmCard: (chatId: string, text: string, keyboard: InlineKeyboardLike) => Promise<void>
-  // Injected for tests; defaults to the real reliable sender.
-  sendControl?: ControlSender
+  // Injected for tests.
+  runCommand?: typeof runSessionCommand
   // FIX-8 (both reviews): the OWNER DM chat ids (resolveOwnerChatIds). The HUD's
   // control buttons drive the single global tmux pane = the MAIN DM session, so
   // a tap from ANY other chat (a group where a stray HUD was somehow pinned)
@@ -1173,21 +1149,21 @@ export async function handleHudCallback(
   }
 
   // action === 'compact'
-  if (deps.tmuxKeysTarget === undefined) {
+  if (deps.pane === undefined) {
     await ctx.answerCallbackQuery({ text: 'pane недоступен' })
     return true
   }
   await ctx.answerCallbackQuery({ text: 'Сжимаю…' })
-  const send = deps.sendControl ?? sendControlCommand
-  const result = await send(deps.tmuxKeysTarget, 'compact', { interruptIfBusy: true })
-  if (!result.ok) {
+  const run = deps.runCommand ?? runSessionCommand
+  const result = await run({ name: 'compact', rest: '' }, ctx.chatId, deps.pane, deps.log)
+  if (result.status !== 'done') {
     // L10 (IT2-8): a SECOND answerCallbackQuery on the same query id is DROPPED by
     // Telegram, so the failure was invisible. Surface it VISIBLY with a fresh
     // short message (empty keyboard) instead — the owner must see that «Сжать»
     // did not fire. Best-effort: a failed send must never throw out of the HUD.
-    const notice = `🗜 <b>Сжать</b> — ${compactFailureToast(result.reason)}`
     try {
-      await deps.sendConfirmCard(ctx.chatId, notice, { inline_keyboard: [] })
+      await deps.sendConfirmCard(ctx.chatId, result.html, result.keyboard ?? { inline_keyboard: [] })
+      result.onDelivered?.()
     } catch (err) {
       deps.log.warn('hud compact failure notice send failed (ignored)', {
         chat_id: ctx.chatId,

@@ -21,15 +21,8 @@
 // FROZEN whitelist — there is no way to type arbitrary text into the pane, so
 // a pane that dropped to a shell can't be driven to run a shell command.
 
-import {
-  sendControlCommand,
-  type ControlCommandOpts,
-  type KeysCaptureExec,
-  type KeysExec,
-  type TmuxKeysTarget,
-} from '../commands/keys.js'
+import type { KeysCaptureExec, KeysExec, TmuxKeysTarget } from '../commands/keys.js'
 import { isFollowed, runSessionCommand, type SessionPane, type SessionWindows } from '../commands/session-command.js'
-import type { ControlFailureReason } from './control-result.js'
 import { buildNewConfirmCard } from './newq-confirm-ui.js'
 import type { InlineKeyboardLike } from '../channel/tools.js'
 import type { Logger } from '../log.js'
@@ -37,14 +30,11 @@ import type { Logger } from '../log.js'
 // The callback prefix. Distinct from kkey:/pgate:/ask:/perm: by construction.
 export const CCMD_PREFIX = 'ccmd:'
 
-// `compact` needs to interrupt a busy pane first, so it is routed through the
-// state-aware `sendControlCommand` (probe → interrupt-if-busy → send → confirm)
-// — but it is non-destructive, so it stays one-tap. `clear` is DESTRUCTIVE
-// (wipes the context) so FIX-7 routes it through the SAME /new confirm card as
-// /new and hud:new — never a one-tap clear from the panel. Every other panel
-// command goes through `runSessionCommand`, the same way as a typed `/cc`: only
-// into a free pane (`model` and `effort` open a picker, the rest is read-only).
-const RELIABLE_CCMD: ReadonlySet<string> = new Set(['compact'])
+// `clear` is DESTRUCTIVE (wipes the context) so FIX-7 routes it through the SAME
+// /new confirm card as /new and hud:new — never a one-tap clear from the panel.
+// Every other panel command goes through `runSessionCommand`, the same way as a
+// typed `/cc` (`model` and `effort` open a picker, `compact` interrupts a busy
+// session first, the rest is read-only).
 
 // Closed, frozen whitelist of the popular Claude Code slash commands the panel
 // exposes. name = the command typed (no leading slash, no args); label = the
@@ -128,8 +118,7 @@ export interface CcmdCallbackDeps {
   tmuxKeysTarget?: TmuxKeysTarget
   log: Logger
   exec?: KeysExec
-  // Capture-pane exec + sleep — used only by the reliable path (compact).
-  // Injected for tests; default to the real tmux exec / real timer.
+  // Capture-pane exec + sleep. Injected for tests; default to the real tmux exec / real timer.
   captureExec?: KeysCaptureExec
   sleep?: (ms: number) => Promise<void>
   // FIX-7: post the /new confirm card (buildNewConfirmCard) as a FRESH message
@@ -145,15 +134,6 @@ export interface CcmdCallbackDeps {
   now?: SessionPane['now']
   secrets?: ReadonlyArray<string>
   windows?: SessionWindows
-}
-
-// A control command that did not run, in words a person reads.
-const CONTROL_FAILURE: Readonly<Record<ControlFailureReason, string>> = {
-  busy: 'агент занят, прервать не удалось',
-  dialog: 'сессия ждёт ответа в открытом окне, ответь через /keys',
-  unknown: 'не вижу, свободна ли сессия',
-  'not-submitted': 'команда не отправилась',
-  tmux: 'терминал не ответил',
 }
 
 // The entry for the update handler: a command takes seconds, and the next update
@@ -226,32 +206,18 @@ export async function handleCcmdCallback(
     await ctx.answerCallbackQuery({ text: 'pane недоступен' })
     return true
   }
-  // compact → reliable state-aware injection (probe, interrupt-if-busy,
-  // confirm-fire) so a busy pane or an open dialog can never eat the command.
-  if (RELIABLE_CCMD.has(name)) {
-    const opts: ControlCommandOpts = { interruptIfBusy: true }
-    if (deps.exec) opts.exec = deps.exec
-    if (deps.captureExec) opts.captureExec = deps.captureExec
-    if (deps.sleep) opts.sleep = deps.sleep
-    const res = await sendControlCommand(deps.tmuxKeysTarget, name, opts)
-    if (res.ok) {
-      await ctx.answerCallbackQuery({ text: `выполнено: /${name}` })
-    } else {
-      await ctx.answerCallbackQuery({ text: `не выполнено: ${CONTROL_FAILURE[res.reason]}` })
-    }
-    return true
-  }
   // IT2-1: a trailing Enter into an OPEN dialog approves it, and into a BUSY
   // pane the command is queued: runSessionCommand types only into a free pane.
   // The answer goes only to the private chat of the person who tapped, and the
   // screen in it only to `recipient`.
   const chatId = ctx.chatId === String(fromId) ? ctx.chatId : undefined
   const reply = chatId !== undefined ? deps.sendReply : undefined
-  const followed = reply !== undefined && isFollowed(name)
+  const cc = { name, rest: '' }
+  const followed = reply !== undefined && isFollowed(cc)
   // It takes seconds: the button must not hang meanwhile.
-  if (followed) await ctx.answerCallbackQuery({ text: 'открываю выбор' })
+  if (followed) await ctx.answerCallbackQuery({ text: name === 'compact' ? 'Сжимаю…' : 'открываю выбор' })
   const res = await runSessionCommand(
-    { name, rest: '' },
+    cc,
     chatId ?? '',
     {
       target: deps.tmuxKeysTarget,
@@ -266,11 +232,15 @@ export async function handleCcmdCallback(
     },
     deps.log,
   )
-  if (!followed) await ctx.answerCallbackQuery({ text: res.toast })
-  // Of the other commands only the window in the way is worth a message.
-  if (reply !== undefined && chatId !== undefined && res.html !== '' && (followed || res.keyboard !== undefined)) {
+  const dropped = res.status === 'dropped'
+  // Of the other commands only the window in the way and «it was not run» are
+  // worth a message. It goes first: after a long wait Telegram refuses the toast.
+  const says = reply !== undefined && chatId !== undefined && res.html !== ''
+  if (says && (followed || dropped || res.keyboard !== undefined)) {
     await reply(chatId, res.html, res.keyboard)
     res.onDelivered?.()
   }
+  if (!followed) await ctx.answerCallbackQuery({ text: res.toast })
+  if (!says && dropped) res.onDelivered?.()
   return true
 }

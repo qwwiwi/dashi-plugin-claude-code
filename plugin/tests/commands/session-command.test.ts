@@ -4,13 +4,14 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { runSessionCommand, type SessionCommandResult, type SessionPane } from '../../src/commands/session-command.js'
+import { boxHolds, closeSessionCommands, runSessionCommand, type SessionCommandResult, type SessionPane } from '../../src/commands/session-command.js'
 import { parseCcCommand, sendNamedKey } from '../../src/commands/keys.js'
 import { claudeInForeground } from '../../src/commands/pane-program.js'
 import { executeOobResult, handleOobCommand, parseOobCommand, type OobContext } from '../../src/commands/oob.js'
 import { AppConfigSchema } from '../../src/config.js'
 import { createDialogWatch, type DialogWatch } from '../../src/dialogs/index.js'
 import { handleCcmdCallback, startCcmdCallback } from '../../src/telegram/cc-panel-ui.js'
+import { handleNewqCallback } from '../../src/telegram/newq-confirm-ui.js'
 import { RULE, dialogBlock, quietLog, screen, switchBlock } from '../dialogs/helpers.js'
 
 const OWNER = 164795011
@@ -165,7 +166,7 @@ describe('«Switch model?» is never answered by the plugin', () => {
     r.term.reactions.set('/model sonnet', { window: switchBlock('Sonnet 5.6') })
     const res = await r.run('model sonnet')
     expect(r.term.answered).toEqual([])
-    expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter'])
+    expect(r.term.keys).toEqual(['/model sonnet', 'Enter'])
     expect(res.status).toBe('waiting')
     expect(res.html).toContain('Switch model?')
     expect(keypad(res)).toContain('kkey:enter')
@@ -220,7 +221,7 @@ describe('typed only into a free Claude Code', () => {
       if (key === '/effort high') r.term.window = dialogBlock('permission')
     }
     const res = await r.run('effort high')
-    expect(r.term.keys).toEqual(['C-u', '/effort high'])
+    expect(r.term.keys).toEqual(['/effort high'])
     expect(res.status).toBe('blocked')
     expect(res.html).toContain('ждёт ответа в открытом окне')
   })
@@ -231,22 +232,66 @@ describe('typed only into a free Claude Code', () => {
       if (key === '/effort high') r.term.processes = 'Ss+  -zsh\n'
     }
     const res = await r.run('effort high')
-    expect(r.term.keys).toEqual(['C-u', '/effort high'])
+    expect(r.term.keys).toEqual(['/effort high'])
     expect(res.html).toContain('мог остаться')
   })
 
-  test('the session starts to work, or the box holds other text: the draft is wiped, no Enter', async () => {
+  test('the session starts to work: what was typed is wiped, no Enter', async () => {
     const busy = rig()
     busy.term.onKey = (key) => {
       if (key === '/effort high') busy.term.above.push('✳ Working… (esc to interrupt)')
     }
     expect((await busy.run('effort high')).html).toContain('она работает')
-    const foreign = rig()
-    foreign.term.onKey = (key) => {
-      if (key === '/effort high') foreign.term.draft = 'words of a person /effort high'
-    }
-    expect((await foreign.run('effort high')).status).toBe('blocked')
-    for (const r of [busy, foreign]) expect(r.term.keys).toEqual(['C-u', '/effort high', 'C-u'])
+    expect(busy.term.keys).toEqual(['/effort high', 'C-u'])
+  })
+
+  // What a person did to the line between the text and Enter.
+  for (const [what, line] of [
+    ['appended to it', '/effort highest'],
+    ['put a word before it', 'words of a person /effort high'],
+    ['took a blank out', '/efforthigh'],
+    ['wrote something else', 'words of a person'],
+  ] as const) {
+    test(`a person ${what}: no key at all, the text stays, the answer says so`, async () => {
+      const r = rig()
+      r.term.onKey = (key) => {
+        if (key === '/effort high') r.term.draft = line
+      }
+      const res = await r.run('effort high')
+      expect(r.term.keys).toEqual(['/effort high'])
+      expect(r.term.draft).toBe(line)
+      expect(res.status).toBe('blocked')
+      expect(res.html).toContain('в строке ввода не только эта команда')
+    })
+  }
+
+  test('a draft that was there before is neither wiped nor sent', async () => {
+    const r = rig()
+    r.term.draft = 'half a thought '
+    const res = await r.run('effort high')
+    expect(r.term.keys).toEqual(['/effort high'])
+    expect(r.term.draft).toContain('half a thought')
+    expect(res.status).toBe('blocked')
+  })
+
+  test('the list of suggested commands stands under the box and is no part of the line', async () => {
+    const r = rig()
+    const text = r.term.text.bind(r.term)
+    r.term.text = () =>
+      r.term.draft === ''
+        ? text()
+        : [RULE, `❯\u00a0${r.term.draft}`, RULE, '  /effort        Set the effort', '  /effort-high   A skill'].join('\n')
+    await r.run('effort high')
+    expect(r.term.keys).toEqual(['/effort high', 'Enter'])
+  })
+
+  test('a line broken by a narrow pane is read whole, and only when it is whole', () => {
+    expect(boxHolds(['❯\u00a0/model', '  sonnet'], '/model sonnet')).toBe(true)
+    expect(boxHolds(['❯ /model son', '  net'], '/model sonnet')).toBe(true)
+    expect(boxHolds(['❯ /model', '  sonnets'], '/model sonnet')).toBe(false)
+    expect(boxHolds(['❯ /model son net'], '/model sonnet')).toBe(false)
+    expect(boxHolds(['❯ /model sonnet', ''], '/model sonnet')).toBe(false)
+    expect(boxHolds(['❯'], '/model sonnet')).toBe(false)
   })
 
   test('a key from elsewhere waits until Enter is in', async () => {
@@ -258,7 +303,7 @@ describe('typed only into a free Claude Code', () => {
     }
     await r.run('effort high')
     await esc
-    expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter', 'Escape'])
+    expect(r.term.keys).toEqual(['/effort high', 'Enter', 'Escape'])
   })
 
   test('which process lists show Claude Code in front', () => {
@@ -294,7 +339,7 @@ describe('the wait for the result holds nobody', () => {
     )
     await Bun.sleep(20)
     // The second command waits for the first one's result.
-    expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter'])
+    expect(r.term.keys).toEqual(['/effort high', 'Enter'])
     await sendNamedKey(target, 'Escape', r.term.exec)
     expect(r.term.keys.at(-1)).toBe('Escape')
     expect(sent).toEqual([])
@@ -420,7 +465,7 @@ describe('the answer states the result read back from the session', () => {
     const [model, effort] = await Promise.all([r.run('model sonnet'), r.run('effort high')])
     expect(model.html).toContain('Модель: Sonnet 5.6')
     expect(effort.html).toContain('Усилие: high')
-    expect(r.term.keys).toEqual(['C-u', '/model sonnet', 'Enter', 'C-u', '/effort high', 'Enter'])
+    expect(r.term.keys).toEqual(['/model sonnet', 'Enter', '/effort high', 'Enter'])
   })
 
   test('nothing on the screen: a status of its own, no claim of success', async () => {
@@ -601,5 +646,153 @@ test('the fixture of a free session is taken as free', async () => {
   const r = rig()
   r.term.text = () => screen('idle').replace(/^❯[ \u00a0]*$/m, `❯\u00a0${r.term.draft}`)
   await r.run('effort high')
-  expect(r.term.keys).toEqual(['C-u', '/effort high', 'Enter'])
+  expect(r.term.keys).toEqual(['/effort high', 'Enter'])
+})
+
+describe('/compact and /clear go the way of every other command', () => {
+  test('a shell in front of the pane: /cc compact and /compact type nothing', async () => {
+    for (const line of ['/cc compact', '/compact']) {
+      const r = rig()
+      r.term.processes = 'Ss+  -zsh\n'
+      const res = await handleOobCommand(parseOobCommand(line)!, ctxFor(r))
+      expect(r.term.keys).toEqual([])
+      expect((await res.later)?.html).toContain('не вижу, что в терминале сейчас работает Claude Code')
+      expect(r.term.keys).toEqual([])
+    }
+  })
+
+  test('the update is given back while /cc compact still waits for its sign', async () => {
+    const r = rig()
+    let release = (): void => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    r.pane.sleep = async (ms) => {
+      if (ms === 300 || ms === 400) await gate
+      r.clock.now += ms
+    }
+    // The sign that it ran is not on the screen yet.
+    r.term.onKey = (key) => {
+      if (key === 'Enter') r.term.above.pop()
+    }
+    const back = handleOobCommand(parseOobCommand('/cc compact')!, ctxFor(r)).then(() => 'given back')
+    expect(await Promise.race([back, Bun.sleep(100).then(() => 'held')])).toBe('given back')
+    release()
+  })
+
+  test('a busy session is interrupted, then the command runs; the result is read back', async () => {
+    const r = rig()
+    let interrupted = 0
+    const pane = { ...r.pane, target: { ...r.pane.target, onInterrupt: () => interrupted++ } }
+    r.term.above.push('✳ Working… (esc to interrupt)')
+    r.term.onKey = (key) => {
+      if (key === 'Escape') r.term.above.pop()
+    }
+    const res = await runSessionCommand({ name: 'compact', rest: '' }, CHAT, pane, quietLog())
+    expect(r.term.keys).toEqual(['Escape', '/compact', 'Enter'])
+    expect(interrupted).toBe(1)
+    expect(res).toMatchObject({ status: 'done', toast: 'выполнено: /compact' })
+  })
+
+  test('the confirmed /cc clear: the same check of the program, the same queue', async () => {
+    const card = async (r: Rig): Promise<string[]> => {
+      const edits: string[] = []
+      await handleNewqCallback(
+        {
+          callbackQuery: { data: 'newq:confirm' },
+          from: { id: OWNER },
+          chatId: CHAT,
+          answerCallbackQuery: async () => {},
+          editMessageText: async (text) => {
+            edits.push(text)
+          },
+        },
+        { allowedUserIds: [OWNER], pane: r.pane, log: quietLog() },
+      )
+      return edits
+    }
+    const shell = rig()
+    shell.term.processes = 'Ss+  -zsh\n'
+    expect((await card(shell)).at(-1)).toContain('не вижу, что в терминале сейчас работает Claude Code')
+    expect(shell.term.keys).toEqual([])
+    const r = rig()
+    r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
+    const [, edits] = await Promise.all([r.run('effort high'), card(r)])
+    expect(r.term.keys).toEqual(['/effort high', 'Enter', '/clear', 'Enter'])
+    expect(edits.at(-1)).toContain('контекст очищен')
+  })
+})
+
+describe('commands that wait for their turn', () => {
+  // The first command waits for its result until `release`.
+  async function queued(...lines: string[]) {
+    const r = rig()
+    let release = (): void => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    r.pane.sleep = async (ms) => {
+      if (ms === 300) await gate
+      r.clock.now += ms
+    }
+    r.term.reactions.set('/effort high', { answer: EFFORT_HIGH })
+    const sent: string[] = []
+    const telegram = { away: false }
+    const ctx = ctxFor(r, (text) => {
+      sent.push(text)
+      if (telegram.away) throw new Error('telegram is away')
+    })
+    const say = async (line: string): Promise<void> =>
+      executeOobResult(await handleOobCommand(parseOobCommand(line)!, ctx), ctx, undefined as never)
+    for (const line of ['/cc effort high', ...lines]) await say(line)
+    await Bun.sleep(20)
+    expect(r.term.keys).toEqual(['/effort high', 'Enter'])
+    return { r, sent, say, release, telegram }
+  }
+
+  test('/stop takes them off; each gets its answer at once, the running one goes on', async () => {
+    const { r, sent, say, release } = await queued('/cc context', '/cc compact')
+    await say('/stop')
+    await Bun.sleep(5)
+    for (const name of ['context', 'compact']) {
+      expect(sent.filter((t) => t.includes(`/${name}</code> не выполнена: снята командой /stop`))).toHaveLength(1)
+    }
+    release()
+    await Bun.sleep(20)
+    expect(r.term.keys).toEqual(['/effort high', 'Enter', 'Escape'])
+    expect(sent.join()).toContain('Усилие: high')
+    // The queue is not closed: the next command runs.
+    await say('/cc cost')
+    await Bun.sleep(20)
+    expect(r.term.keys.slice(-2)).toEqual(['/cost', 'Enter'])
+  })
+
+  test('a button that waits gets its answer as a message too', async () => {
+    const { r, say, release } = await queued()
+    const tapped = tap(r, 'context', CHAT)
+    await say('/stop')
+    const { toasts, replies } = await tapped
+    expect(toasts[0]).toContain('не выполнена')
+    expect(replies).toHaveLength(1)
+    release()
+  })
+
+  test('the plugin stops: the answer is out before the wait ends, later commands are not run either', async () => {
+    const { r, sent, say, release } = await queued('/cc context')
+    await closeSessionCommands(r.pane.target, 1000)
+    expect(sent).toEqual([expect.stringContaining('/context</code> не выполнена, канал перезапускается')])
+    await say('/cc cost')
+    await closeSessionCommands(r.pane.target, 1000)
+    expect(sent.at(-1)).toContain('/cost</code> не выполнена, канал перезапускается')
+    release()
+    await Bun.sleep(20)
+    expect(r.term.keys).toEqual(['/effort high', 'Enter'])
+  })
+
+  test('Telegram does not take the answer: the stop waits no longer than its limit', async () => {
+    const { r, telegram, release } = await queued('/cc context')
+    telegram.away = true
+    const start = performance.now()
+    await closeSessionCommands(r.pane.target, 60)
+    const took = performance.now() - start
+    expect(took).toBeGreaterThanOrEqual(50)
+    expect(took).toBeLessThan(1000)
+    release()
+  })
 })

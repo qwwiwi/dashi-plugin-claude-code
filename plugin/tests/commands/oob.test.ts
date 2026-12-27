@@ -256,75 +256,7 @@ describe('handleOobCommand', () => {
   })
 })
 
-// ─────────────────────────────────────────────────────────────────────
-// /compact — reliable control-command injection via sendControlCommand.
-// We drive it with a scripted capture-pane + send-keys fake (same shapes as
-// keys-control.test.ts) and assert the REAL-result → message mapping.
-// ─────────────────────────────────────────────────────────────────────
-
-const IDLE_PANE = [
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-  '  ? for shortcuts',
-].join('\n')
-
-const BUSY_PANE = [
-  '✳ Working… (esc to interrupt)',
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-].join('\n')
-
-const DIALOG_PANE = [
-  '│ Do you want to proceed?        │',
-  '│ ❯ 1. Yes                       │',
-  '│   2. No                        │',
-].join('\n')
-
-const COMPACTING_PANE = [
-  '❯ /compact',
-  'Compacting conversation…',
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-].join('\n')
-
-const NOT_SUBMITTED_PANE = [
-  '╭────────────────────────────────╮',
-  '│ > /compact                     │',
-  '╰────────────────────────────────╯',
-  '  ? for shortcuts',
-].join('\n')
-
-// Idle pane with a typed '/cmd' draft — the pre-Enter TOCTOU snapshot (FIX-3).
-function typedPane(cmd: string): string {
-  return [
-    '╭────────────────────────────────╮',
-    `│ > /${cmd}                        │`,
-    '╰────────────────────────────────╯',
-    '  ? for shortcuts',
-  ].join('\n')
-}
-
-const noSleep = async (_ms: number): Promise<void> => {}
-
-function compactCtx(panes: string[]): OobContext {
-  let i = 0
-  return makeCtx({
-    tmuxKeys: {
-      target: { paneTarget: '%1', socketPath: '/tmp/s' },
-      exec: async () => ({ exitCode: 0, stderr: '' }),
-      captureExec: async () => {
-        const out = i < panes.length ? panes[i]! : (panes[panes.length - 1] ?? '')
-        i++
-        return { exitCode: 0, stdout: out, stderr: '' }
-      },
-      sleep: noSleep,
-    },
-  })
-}
-
+// How /compact is typed and followed: session-command.test.ts.
 describe('/compact', () => {
   test('no tmux pane → «недоступно»', async () => {
     const parsed = parseOobCommand('/compact')!
@@ -332,37 +264,6 @@ describe('/compact', () => {
     expect(result.command).toBe('compact')
     expect(result.replyToTelegram!.text).toContain('недоступно')
     expect(result.notifyChannel).toBeUndefined()
-  })
-
-  test('ok → «контекст сжимается»', async () => {
-    const parsed = parseOobCommand('/compact')!
-    const result = await handleOobCommand(
-      parsed,
-      compactCtx([IDLE_PANE, typedPane('compact'), COMPACTING_PANE]),
-    )
-    expect(result.replyToTelegram!.text).toContain('контекст сжимается')
-  })
-
-  test('busy (stays busy after interrupt) → busy message', async () => {
-    const parsed = parseOobCommand('/compact')!
-    const result = await handleOobCommand(parsed, compactCtx([BUSY_PANE, BUSY_PANE]))
-    expect(result.replyToTelegram!.text).toContain('агент занят')
-  })
-
-  test('dialog → «ждёт ответа в диалоге»', async () => {
-    const parsed = parseOobCommand('/compact')!
-    const result = await handleOobCommand(parsed, compactCtx([DIALOG_PANE]))
-    expect(result.replyToTelegram!.text).toContain('ждёт ответа в диалоге')
-  })
-
-  test('not-submitted → «не удалось отправить»', async () => {
-    const parsed = parseOobCommand('/compact')!
-    const result = await handleOobCommand(
-      parsed,
-      compactCtx([IDLE_PANE, NOT_SUBMITTED_PANE, NOT_SUBMITTED_PANE, NOT_SUBMITTED_PANE]),
-    )
-    expect(result.replyToTelegram!.text).toContain('не удалось отправить')
-    expect(result.replyToTelegram!.text).toContain('not-submitted')
   })
 })
 
@@ -810,8 +711,6 @@ describe('/cc panel', () => {
         calls.push([...args])
         return { exitCode: 0, stderr: '' }
       },
-      captureExec: async () => ({ exitCode: 0, stdout: IDLE_PANE, stderr: '' }),
-      sleep: noSleep,
     }
     const res = await handleOobCommand(parsed, ctx)
     expect(res.command).toBe('cc')
@@ -824,55 +723,6 @@ describe('/cc panel', () => {
     expect(datas).toContain('newq:cancel')
     // Nothing typed into the pane at command time.
     expect(calls.length).toBe(0)
-  })
-
-  // FIX-6: typed `/cc compact` (argless control) routes through the RELIABLE
-  // state-aware sender (probe → confirm), exactly like the ccmd: button.
-  test('/cc compact routes through the reliable sender (probe + confirm)', async () => {
-    const parsed = parseOobCommand('/cc compact')
-    if (!parsed) throw new Error('parse failed')
-    const calls: string[][] = []
-    let i = 0
-    const panes = [IDLE_PANE, typedPane('compact'), COMPACTING_PANE]
-    const ctx = makeCtx()
-    ctx.tmuxKeys = {
-      target: { paneTarget: '%1', socketPath: '/tmp/s' },
-      exec: async (args) => {
-        calls.push([...args])
-        return { exitCode: 0, stderr: '' }
-      },
-      captureExec: async () => {
-        const out = i < panes.length ? panes[i]! : (panes[panes.length - 1] ?? '')
-        i++
-        return { exitCode: 0, stdout: out, stderr: '' }
-      },
-      sleep: noSleep,
-    }
-    const res = await handleOobCommand(parsed, ctx)
-    expect(res.command).toBe('cc')
-    expect(calls.some((c) => c.includes('/compact'))).toBe(true)
-    expect(res.replyToTelegram!.text).toContain('отправлено в сессию')
-  })
-
-  // FIX-6: typed `/cc compact` into a DIALOG pane must NOT blind-fire — the
-  // reliable sender refuses (a trailing Enter would approve the dialog).
-  test('/cc compact into a dialog pane refuses, types NOTHING', async () => {
-    const parsed = parseOobCommand('/cc compact')
-    if (!parsed) throw new Error('parse failed')
-    const calls: string[][] = []
-    const ctx = makeCtx()
-    ctx.tmuxKeys = {
-      target: { paneTarget: '%1', socketPath: '/tmp/s' },
-      exec: async (args) => {
-        calls.push([...args])
-        return { exitCode: 0, stderr: '' }
-      },
-      captureExec: async () => ({ exitCode: 0, stdout: DIALOG_PANE, stderr: '' }),
-      sleep: noSleep,
-    }
-    const res = await handleOobCommand(parsed, ctx)
-    expect(calls.length).toBe(0) // never typed into an open dialog
-    expect(res.replyToTelegram!.text).toContain('ждёт ответа в диалоге')
   })
 
   // An argful `/cc <cmd>` is typed only into a free pane; its answer comes later.
@@ -889,6 +739,6 @@ describe('/cc panel', () => {
     const ctx = makeCtx({ tmuxKeys: { target: { paneTarget: '%1' }, ...pane } })
     const res = await handleOobCommand(parseOobCommand('/cc context')!, ctx)
     expect((await res.later!).html).toContain('отправлено в сессию')
-    expect(calls.map((c) => c[c.length - 1])).toEqual(['C-u', '/context', 'Enter'])
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['/context', 'Enter'])
   })
 })

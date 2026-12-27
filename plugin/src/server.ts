@@ -113,6 +113,7 @@ import { botCommands } from './commands/oob.js'
 import type { TmuxKeysTarget } from './commands/keys.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
 import { createDialogWatch, deadManTurnActive, dlgContextOf, type DialogWatch } from './dialogs/index.js'
+import { closeSessionCommands, type SessionPane } from './commands/session-command.js'
 import { startCcmdCallback } from './telegram/cc-panel-ui.js'
 import { handleNewqCallback } from './telegram/newq-confirm-ui.js'
 import { registerOwnerScopedCommands } from './telegram/command-scope.js'
@@ -1058,36 +1059,35 @@ bot.on('callback_query:data', async ctx => {
   // result; cancel → edit «Отменено». Never drives the pane for a non-allowed
   // user id. Dispatched on its own prefix so it never collides with the others.
   if (data.startsWith('newq:')) {
-    try {
-      await handleNewqCallback(
-        {
-          callbackQuery: { data },
-          from: { id: ctx.from?.id },
-          ...(ctx.chat?.id !== undefined ? { chatId: String(ctx.chat.id) } : {}),
-          answerCallbackQuery: async arg => {
-            if (arg) await ctx.answerCallbackQuery(arg)
-            else await ctx.answerCallbackQuery()
-          },
-          editMessageText: async (text, opts) => {
-            // Adapt to grammY's stricter Other<> shape (our InlineKeyboardLike
-            // has optional callback_data). reply_markup is passed through to
-            // strip the buttons on first tap (FIX-14).
-            const other: Record<string, unknown> = {}
-            if (opts?.parse_mode) other.parse_mode = opts.parse_mode
-            if (opts?.reply_markup) other.reply_markup = opts.reply_markup
-            await ctx.editMessageText(text, other)
-          },
+    // Not awaited: it takes seconds, and /stop must get through meanwhile.
+    void handleNewqCallback(
+      {
+        callbackQuery: { data },
+        from: { id: ctx.from?.id },
+        ...(ctx.chat?.id !== undefined ? { chatId: String(ctx.chat.id) } : {}),
+        answerCallbackQuery: async arg => {
+          if (arg) await ctx.answerCallbackQuery(arg)
+          else await ctx.answerCallbackQuery()
         },
-        {
-          allowedUserIds: config.allowed_user_ids,
-          log,
-          ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
-          // FIX-8: refuse a confirm from any chat that is not the owner DM.
-          ownerChatIds: hudOwnerChatIds,
-          onCleared: chatId => askUserQuestionUi.cancelOpenQuestions('/new', chatId),
+        editMessageText: async (text, opts) => {
+          // Adapt to grammY's stricter Other<> shape (our InlineKeyboardLike
+          // has optional callback_data). reply_markup is passed through to
+          // strip the buttons on first tap (FIX-14).
+          const other: Record<string, unknown> = {}
+          if (opts?.parse_mode) other.parse_mode = opts.parse_mode
+          if (opts?.reply_markup) other.reply_markup = opts.reply_markup
+          await ctx.editMessageText(text, other)
         },
-      )
-    } catch (err) {
+      },
+      {
+        allowedUserIds: config.allowed_user_ids,
+        log,
+        ...(sessionPane !== undefined ? { pane: sessionPane } : {}),
+        // FIX-8: refuse a confirm from any chat that is not the owner DM.
+        ownerChatIds: hudOwnerChatIds,
+        onCleared: chatId => askUserQuestionUi.cancelOpenQuestions('/new', chatId),
+      },
+    ).catch(async (err: unknown) => {
       log.error('newq callback_query handler threw', {
         error: err instanceof Error ? err.message : String(err),
       })
@@ -1098,7 +1098,7 @@ bot.on('callback_query:data', async ctx => {
           error: ackErr instanceof Error ? ackErr.message : String(ackErr),
         })
       }
-    }
+    })
     return
   }
   // Context HUD panel (hud:*) — callbacks of the pinned HUD message («Сжать»
@@ -1109,34 +1109,33 @@ bot.on('callback_query:data', async ctx => {
   // above handles (so a destructive clear always confirms — never a blind
   // clear). Dispatched on its own prefix so it never collides with the others.
   if (data.startsWith('hud:')) {
-    try {
-      await handleHudCallback(
-        {
-          callbackQuery: { data },
-          from: { id: ctx.from?.id },
-          chatId: ctx.chat?.id !== undefined ? String(ctx.chat.id) : String(ctx.from?.id ?? ''),
-          answerCallbackQuery: async arg => {
-            if (arg) await ctx.answerCallbackQuery(arg)
-            else await ctx.answerCallbackQuery()
-          },
+    // Not awaited: it takes seconds, and /stop must get through meanwhile.
+    void handleHudCallback(
+      {
+        callbackQuery: { data },
+        from: { id: ctx.from?.id },
+        chatId: ctx.chat?.id !== undefined ? String(ctx.chat.id) : String(ctx.from?.id ?? ''),
+        answerCallbackQuery: async arg => {
+          if (arg) await ctx.answerCallbackQuery(arg)
+          else await ctx.answerCallbackQuery()
         },
-        {
-          allowedUserIds: config.allowed_user_ids,
-          log,
-          ...(tmuxKeysTarget !== undefined ? { tmuxKeysTarget } : {}),
-          // FIX-8: refuse a HUD tap from any chat that is not the owner DM.
-          ownerChatIds: hudOwnerChatIds,
-          // Post the confirm card as a fresh message through the safe-wrapped
-          // api so the pinned HUD is left intact.
-          sendConfirmCard: async (chatId, text, keyboard) => {
-            await telegramApi.sendMessage(chatId, text, {
-              parse_mode: 'HTML',
-              reply_markup: keyboard,
-            })
-          },
+      },
+      {
+        allowedUserIds: config.allowed_user_ids,
+        log,
+        ...(sessionPane !== undefined ? { pane: sessionPane } : {}),
+        // FIX-8: refuse a HUD tap from any chat that is not the owner DM.
+        ownerChatIds: hudOwnerChatIds,
+        // Post the confirm card as a fresh message through the safe-wrapped
+        // api so the pinned HUD is left intact.
+        sendConfirmCard: async (chatId, text, keyboard) => {
+          await telegramApi.sendMessage(chatId, text, {
+            parse_mode: 'HTML',
+            reply_markup: keyboard,
+          })
         },
-      )
-    } catch (err) {
+      },
+    ).catch(async (err: unknown) => {
       log.error('hud callback_query handler threw', {
         error: err instanceof Error ? err.message : String(err),
       })
@@ -1147,7 +1146,7 @@ bot.on('callback_query:data', async ctx => {
           error: ackErr instanceof Error ? ackErr.message : String(ackErr),
         })
       }
-    }
+    })
     return
   }
   // Dialog cards (dlg:*): a press on a menu from the session's screen. All
@@ -1403,6 +1402,13 @@ dialogWatch = createDialogWatch({
   secrets: apiSecrets,
   pendingCards: () => permissionGateRelay.pendingCount() > 0 || askUserQuestionRelay.pendingCount() > 0,
 })
+// The pane as every command typed into it needs it.
+const sessionPane: SessionPane | undefined = tmuxKeysTarget && {
+  target: tmuxKeysTarget,
+  recipient: displayRecipient,
+  secrets: apiSecrets,
+  ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
+}
 if (dialogWatch !== undefined) {
   const watch = dialogWatch
   watch.start()
@@ -1470,16 +1476,7 @@ const handlerDeps: HandlerDeps = {
   contextHud,
   // /keys — deterministic keystrokes into the agent pane (DM allowlist only).
   // /cc types there too and shows the windows it meets.
-  ...(tmuxKeysTarget !== undefined
-    ? {
-        tmuxKeys: {
-          target: tmuxKeysTarget,
-          recipient: displayRecipient,
-          secrets: apiSecrets,
-          ...(dialogWatch !== undefined ? { windows: dialogWatch } : {}),
-        },
-      }
-    : {}),
+  ...(sessionPane !== undefined ? { tmuxKeys: sessionPane } : {}),
   // Session facts (transcript_path + model) for /status context usage.
   sessionInfo: sessionInfoStore,
   // Launch `--model` flag — lets /status resolve a 1M window for models the
@@ -1612,8 +1609,15 @@ function shutdown(): void {
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
   // Pending questions die with the process; take their reply prompts along.
   const dropPrompts = askUserQuestionUi.releaseAllPrompts()
+  // Commands still in the queue are not run, and the owner hears it before the
+  // exit. Once more after the poller: its last update may have brought another.
+  const closeCommands = async (): Promise<void> => {
+    if (sessionPane !== undefined) await closeSessionCommands(sessionPane.target, 1500)
+  }
+  const dropCommands = closeCommands()
+  const dropLateCommands = stopPoller.catch(() => {}).then(closeCommands)
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts],
+    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts, dropCommands, dropLateCommands],
     stopBot: () => bot.stop(),
     exit,
   })

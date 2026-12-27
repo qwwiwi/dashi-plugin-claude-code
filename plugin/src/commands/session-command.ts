@@ -3,11 +3,14 @@
 //
 //   1. Keys go out only when Claude Code is the program that reads them, its
 //      input box is on the screen and it is free. All of it is read again right
-//      before Enter, inside the queue every write to the pane goes through. On
-//      any doubt nothing is entered and the answer says so.
+//      before Enter, inside the queue every write to the pane goes through, and
+//      the box must hold the command and nothing else. On any doubt nothing is
+//      entered, no text of a person is wiped, and the answer says so.
 //   2. `/model` and `/effort` are followed to their result: the line Claude
 //      Code prints under the command is read back from the screen. Without it
 //      the answer says that the result is not visible, never that it worked.
+//      `/compact` and `/clear` are followed to the sign that they ran; a busy
+//      session is interrupted for them first.
 //   3. A window is never answered here. It is brought to the owner as option
 //      buttons or as its text with the /keys keypad.
 //   4. What the screen says goes only to `recipient`; anybody else who may run
@@ -26,6 +29,7 @@ import { redactSecrets } from '../safety/redact.js'
 import {
   capturePane,
   classifyPane,
+  controlFired,
   defaultKeysExec,
   runOnPaneChain,
   tmuxSocketArgs,
@@ -65,8 +69,9 @@ export interface SessionPane {
 // waiting      entered, and the session opened a window that waits for an answer;
 // unconfirmed  entered, but no result was seen;
 // blocked      not entered;
-// failed       tmux refused or did not answer in the middle of it.
-export type SessionCommandStatus = 'done' | 'sent' | 'waiting' | 'unconfirmed' | 'blocked' | 'failed'
+// failed       tmux refused or did not answer in the middle of it;
+// dropped      taken off the queue before anything was typed.
+export type SessionCommandStatus = 'done' | 'sent' | 'waiting' | 'unconfirmed' | 'blocked' | 'failed' | 'dropped'
 
 export interface SessionCommandResult {
   status: SessionCommandStatus
@@ -75,7 +80,8 @@ export interface SessionCommandResult {
   keyboard?: InlineKeyboardLike
   // One plain line for a button's toast.
   toast: string
-  // Call once Telegram took the answer: the window in it needs no second message.
+  // Call once Telegram took the answer: the window in it needs no second message,
+  // and a stopping plugin waits for the answers to dropped commands.
   onDelivered?: () => void
 }
 
@@ -91,17 +97,32 @@ const STABLE_POLLS = 3
 const DRAFT_POLLS_MS = [120, 250, 250] as const
 // How far above the visible screen the result is looked for.
 const HISTORY_LINES = 200
+// What an interrupted session needs to come to rest.
+const INTERRUPT_MS = 350
 
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
+// The commands that run even while the session works: it is interrupted first.
+const isControl = (cc: ParsedCc): boolean => cc.rest === '' && (cc.name === 'compact' || cc.name === 'clear')
+
 // Commands whose result is read back from the screen.
-export function isFollowed(name: string): boolean {
-  return name === 'model' || name === 'effort'
+export function isFollowed(cc: ParsedCc): boolean {
+  return cc.name === 'model' || cc.name === 'effort' || isControl(cc)
 }
 
 // One command at a time per pane, up to its result: the window or the answer
 // one command waits for must not be taken for another's.
 const chains = new Map<string, Promise<void>>()
+
+// A command nothing was typed for yet. `drop` answers its caller at once and
+// resolves when that answer was delivered.
+interface Waiting {
+  drop(why: 'stop' | 'restart'): Promise<void>
+}
+const waiting = new Map<string, Set<Waiting>>()
+
+// Panes whose plugin is stopping, with the answers still on their way.
+const closing = new Map<string, Set<Promise<void>>>()
 
 export function runSessionCommand(
   cc: ParsedCc,
@@ -110,21 +131,82 @@ export function runSessionCommand(
   log: Logger,
 ): Promise<SessionCommandResult> {
   const key = paneIdOf(pane.target)
-  const work = (): Promise<SessionCommandResult> => run(cc, chatId, pane, log)
-  const result = (chains.get(key) ?? Promise.resolve()).then(() =>
-    pane.windows !== undefined ? pane.windows.hold(work) : work(),
-  )
-  const tail = result.then(
-    () => undefined,
-    () => undefined,
-  )
-  chains.set(key, tail)
-  void tail.then(() => {
-    if (chains.get(key) === tail) chains.delete(key)
+  const queue = waiting.get(key) ?? new Set<Waiting>()
+  waiting.set(key, queue)
+  return new Promise((resolve, reject) => {
+    const entry: Waiting = {
+      drop: (why) => {
+        queue.delete(entry)
+        return new Promise((delivered) => resolve(droppedResult(cc, why, delivered)))
+      },
+    }
+    queue.add(entry)
+    const left = closing.get(key)
+    if (left !== undefined) return track(left, entry.drop('restart'))
+
+    // False when the command was dropped. From here on it can no longer be.
+    const begin = (): boolean => queue.delete(entry)
+    const work = (): Promise<SessionCommandResult | null> => run(cc, chatId, pane, log, begin)
+    const tail = (chains.get(key) ?? Promise.resolve())
+      .then(() => (!queue.has(entry) ? null : pane.windows !== undefined ? pane.windows.hold(work) : work()))
+      .then(
+        (res) => {
+          if (res !== null) resolve(res)
+        },
+        reject,
+      )
+      .then(() => {
+        queue.delete(entry)
+        if (chains.get(key) === tail) chains.delete(key)
+      })
+    chains.set(key, tail)
   })
-  return result
 }
 
+// `/stop`: whatever still waits for its turn is not run.
+export function dropWaitingCommands(target: TmuxKeysTarget): void {
+  for (const entry of [...(waiting.get(paneIdOf(target)) ?? [])]) void entry.drop('stop')
+}
+
+// The plugin stops: commands that wait, and those that still come, are not run.
+// Resolves when their answers are delivered, or after `limitMs`.
+export async function closeSessionCommands(target: TmuxKeysTarget, limitMs: number): Promise<void> {
+  const key = paneIdOf(target)
+  const left = closing.get(key) ?? new Set<Promise<void>>()
+  closing.set(key, left)
+  for (const entry of [...(waiting.get(key) ?? [])]) track(left, entry.drop('restart'))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, limitMs)
+  })
+  await Promise.race([Promise.all(left), limit])
+  clearTimeout(timer)
+}
+
+function track(left: Set<Promise<void>>, answer: Promise<void>): void {
+  left.add(answer)
+  void answer.then(() => left.delete(answer))
+}
+
+function commandOf(cc: ParsedCc): string {
+  return cc.rest !== '' ? `/${cc.name} ${cc.rest}` : `/${cc.name}`
+}
+
+function droppedResult(cc: ParsedCc, why: 'stop' | 'restart', onDelivered: () => void): SessionCommandResult {
+  const command = commandOf(cc)
+  const [html, toast] =
+    why === 'stop'
+      ? [' не выполнена: снята командой /stop.', 'не выполнена: снята командой /stop']
+      : [' не выполнена, канал перезапускается. Повтори после перезапуска.', 'не выполнена, канал перезапускается']
+  return {
+    status: 'dropped',
+    html: `<code>${escapeHtml(command)}</code>${html}`,
+    toast: `${command.slice(0, 100)} ${toast}`,
+    onDelivered,
+  }
+}
+
+// The same name of the pane as in dialogs/index.ts: it is a part of every fingerprint.
 function paneIdOf(t: TmuxKeysTarget): string {
   return `${t.socketPath ?? ''} ${t.socketName ?? ''} ${t.paneTarget}`
 }
@@ -136,12 +218,15 @@ type Window = Exclude<Detection, { kind: 'none' }>
 // What a look at the pane says about typing into it.
 type Look =
   | { kind: 'window'; window: Window }
-  | { kind: 'free' | 'busy' | 'unsure'; draft: string }
+  | { kind: 'free' | 'busy' | 'unsure'; draft: string[]; text: string }
   | { kind: 'no-box' | 'not-claude' }
 
 type Typed =
-  | { ok: true; before: string }
-  | { ok: false; look: Look; draftLeft: boolean }
+  // `before`: the screen with its history, `screen`: the visible part alone.
+  | { ok: true; before: string; screen: string }
+  // `left`: the text of the command may have stayed in the terminal;
+  // `foreign`: the box held something else than the command.
+  | { ok: false; look: Look; left: boolean; foreign?: boolean }
   | { ok: false; error: string }
 
 interface Tools {
@@ -177,6 +262,7 @@ function toolsOf(pane: SessionPane): Tools {
       const res = await exec([...tmuxSocketArgs(target), 'send-keys', '-t', target.paneTarget, ...args], {
         timeoutMs: callMs(),
       })
+      if (res.exitCode === 0 && args[0] === 'Escape') target.onInterrupt?.()
       return res.exitCode === 0 ? null : res.stderr.slice(0, 200) || `tmux exited ${res.exitCode}`
     },
     look: async () => {
@@ -192,27 +278,47 @@ function toolsOf(pane: SessionPane): Tools {
       if (box === null) return { kind: 'no-box' }
       return {
         kind: state === 'busy' ? 'busy' : state === 'idle' ? 'free' : 'unsure',
-        draft: squeeze(box.draft.join('')),
+        draft: box.draft,
+        text,
       }
     },
   }
 }
 
-// A narrow pane breaks the draft anywhere, so blanks do not count.
-function squeeze(s: string): string {
-  return s.replace(/[\s\u00a0]+/g, '')
+// Whether the input box holds `command` and nothing else. The list of commands
+// Claude Code suggests is drawn under the box, so it is not a part of `draft`.
+// A narrow pane breaks the line; the blank it breaks at is not on the screen.
+export function boxHolds(draft: readonly string[], command: string): boolean {
+  let rest = command
+  for (const [i, line] of draft.entries()) {
+    // The prompt sign and its blank, or the indent of a line that goes on.
+    const row = line.replace(/\u00a0/g, ' ').replace(i === 0 ? /^[❯>] ?/ : /^ {1,2}/, '')
+    if (i > 0 && !rest.startsWith(row)) rest = rest.replace(/^ /, '')
+    if (row === '' || !rest.startsWith(row)) return false
+    rest = rest.slice(row.length)
+  }
+  return rest === ''
 }
 
 // Runs inside the queue of the pane: no other write of the plugin comes between
 // the last look and Enter.
-async function typeCommand(command: string, t: Tools): Promise<Typed> {
-  const start = await t.look()
-  if (start.kind !== 'free') return { ok: false, look: start, draftLeft: false }
+async function typeCommand(command: string, interrupt: boolean, t: Tools): Promise<Typed> {
+  let start = await t.look()
+  if (start.kind === 'busy' && interrupt) {
+    const refused = await t.key('Escape')
+    if (refused !== null) return { ok: false, error: refused }
+    await t.sleep(INTERRUPT_MS)
+    start = await t.look()
+  }
+  if (start.kind !== 'free') return { ok: false, look: start, left: false }
   const before = await t.capture(HISTORY_LINES)
-  if (before === '') return { ok: false, look: { kind: 'no-box' }, draftLeft: false }
+  if (before === '') return { ok: false, look: { kind: 'no-box' }, left: false }
 
-  // `command` starts with a slash, so tmux cannot take it for a flag.
-  const error = (await t.key('C-u')) ?? (await t.key('-l', command))
+  // The box is not cleared first: a draft in it is somebody's text. What looks
+  // like one may also be a suggestion of Claude Code, which typing replaces, so
+  // the look after typing decides. `command` starts with a slash, so tmux cannot
+  // take it for a flag.
+  const error = await t.key('-l', command)
   if (error !== null) return { ok: false, error }
 
   let last: Look = start
@@ -222,15 +328,15 @@ async function typeCommand(command: string, t: Tools): Promise<Typed> {
     // The list of commands under the box may hide the footer: «unsure» is fine
     // here as long as the box holds what was typed.
     if (last.kind !== 'free' && last.kind !== 'unsure') break
-    // The first character is the prompt sign.
-    if (last.draft.slice(1).startsWith(squeeze(command))) {
+    if (boxHolds(last.draft, command)) {
       const refused = await t.key('Enter')
-      return refused === null ? { ok: true, before } : { ok: false, error: refused }
+      return refused === null ? { ok: true, before, screen: start.text } : { ok: false, error: refused }
     }
   }
-  // Wiped only while the input box is there: a window or a shell gets no more keys.
-  const wiped = 'draft' in last && (await t.key('C-u')) === null
-  return { ok: false, look: last, draftLeft: !wiped }
+  // Wiped only when the box holds what was typed here and nothing else.
+  const ours = 'draft' in last && boxHolds(last.draft, command)
+  const wiped = ours && (await t.key('C-u')) === null
+  return { ok: false, look: last, left: !wiped, foreign: 'draft' in last && !ours }
 }
 
 // ── The command and its answer ───────────────────────────────────────────
@@ -242,9 +348,16 @@ interface Shown {
   card: boolean
 }
 
-async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger): Promise<SessionCommandResult> {
+// Null when the command was dropped before its turn (`begin` says so).
+async function run(
+  cc: ParsedCc,
+  chatId: string,
+  pane: SessionPane,
+  log: Logger,
+  begin: () => boolean,
+): Promise<SessionCommandResult | null> {
   const t = toolsOf(pane)
-  const command = cc.rest !== '' ? `/${cc.name} ${cc.rest}` : `/${cc.name}`
+  const command = commandOf(cc)
   const shown = `<code>${escapeHtml(command)}</code>`
   const mayShow = typeof pane.recipient === 'string' && chatId === pane.recipient
 
@@ -269,19 +382,22 @@ async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger)
     ...(w.onDelivered !== undefined ? { onDelivered: w.onDelivered } : {}),
   })
 
-  const typed = await runOnPaneChain(pane.target, () => typeCommand(command, t))
+  const typed = await runOnPaneChain(pane.target, async () =>
+    begin() ? typeCommand(command, isControl(cc), t) : null,
+  )
+  if (typed === null) return null
   if (!typed.ok) {
     if ('error' in typed) {
       return {
         status: 'failed',
-        html: `<b>/cc</b> – tmux ошибка: <code>${escapeHtml(typed.error)}</code>\nНе знаю, дошла ли команда ${shown}.`,
+        html: `<b>не выполнено</b> – tmux ошибка: <code>${escapeHtml(typed.error)}</code>\nНе знаю, дошла ли команда ${shown}.`,
         toast: `ошибка: ${typed.error.slice(0, 180)}`,
       }
     }
     const { look } = typed
     log.info('cc: not entered', { name: cc.name, look: look.kind })
-    const notReady = '<b>/cc</b> – сессия не готова:'
-    const rest = typed.draftLeft ? ' Текст команды мог остаться в терминале.' : ''
+    const notReady = '<b>не выполнено</b> – сессия не готова:'
+    const rest = typed.left ? ' Текст команды мог остаться в терминале.' : ''
     if (look.kind === 'window') {
       const w = await show(look.window)
       return withWindow(
@@ -292,7 +408,9 @@ async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger)
       )
     }
     const [why, hint] =
-      look.kind === 'busy'
+      typed.foreign === true && look.kind !== 'busy'
+        ? ['в строке ввода не только эта команда', 'Ничего не стёр. Проверь строку; очистить её – 🧹 clear в /keys.']
+        : look.kind === 'busy'
         ? ['она работает', 'Повтори, когда закончит, или прерви через /stop.']
         : look.kind === 'not-claude'
           ? ['не вижу, что в терминале сейчас работает Claude Code', 'Проверь терминал сессии.']
@@ -305,7 +423,7 @@ async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger)
   }
 
   const sentLine = `<b>отправлено в сессию:</b> ${shown}`
-  if (!isFollowed(cc.name)) return { status: 'sent', html: sentLine, toast: `отправлено: ${command}` }
+  if (!isFollowed(cc)) return { status: 'sent', html: sentLine, toast: `отправлено: ${command}` }
 
   let last: Detection = { kind: 'none' }
   let stable = 0
@@ -316,6 +434,17 @@ async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger)
     const det = detectDialog(text, paneIdOf(pane.target))
     stable = det.kind !== 'none' && last.kind !== 'none' && det.fingerprint === last.fingerprint ? stable + 1 : 1
     last = det
+    if (det.kind === 'none' && isControl(cc)) {
+      if (!controlFired(cc.name, text, typed.screen)) continue
+      return {
+        status: 'done',
+        html:
+          cc.name === 'compact'
+            ? '<b>контекст сжимается</b> – команда принята сессией.'
+            : '<b>новый диалог</b> – контекст очищен.',
+        toast: `выполнено: ${command}`,
+      }
+    }
     if (det.kind === 'none') {
       const answer = readAnswer(await t.capture(HISTORY_LINES), typed.before, command)
       if (answer === null) continue
@@ -343,7 +472,7 @@ async function run(cc: ParsedCc, chatId: string, pane: SessionPane, log: Logger)
   }
   return {
     status: 'unconfirmed',
-    html: cc.rest !== ''
+    html: cc.rest !== '' || isControl(cc)
       ? `${sentLine}\nРезультата пока не видно: не могу подтвердить, что сработало. Повтори команду или посмотри на экран сессии.`
       : `${sentLine}\nОкна с выбором пока не видно. Попробуй ещё раз или открой /keys.`,
     toast: `отправлено, результата не видно: ${command}`,

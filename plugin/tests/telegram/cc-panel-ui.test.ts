@@ -90,7 +90,7 @@ describe('handleCcmdCallback', () => {
     const { calls, deps } = capturingExec()
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}context`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
-    expect(calls.map((c) => c[c.length - 1])).toEqual(['C-u', '/context', 'Enter'])
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['/context', 'Enter'])
     // Entered, but nobody looked at what came of it.
     expect(answers[0]).toBe('отправлено: /context')
   })
@@ -120,88 +120,21 @@ describe('handleCcmdCallback', () => {
   })
 })
 
-// ─────────────────────────────────────────────────────────────────────
-// Control-command routing (task 6): `clear` and `compact` go through the
-// state-aware sendControlCommand (probe → interrupt → confirm), while every
-// other panel command goes through runSessionCommand. We prove the split by
-// scripting capture-pane snapshots for the control path and asserting the
-// send-keys / capture-pane calls.
-// ─────────────────────────────────────────────────────────────────────
-
-const IDLE = [
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-  '  ? for shortcuts',
-].join('\n')
-
-const COMPACTING = [
-  '❯ /compact',
-  'Compacting conversation…',
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-].join('\n')
-
-const BUSY = [
-  '✳ Working… (esc to interrupt)',
-  '╭────────────────────────────────╮',
-  '│ >                              │',
-  '╰────────────────────────────────╯',
-].join('\n')
-
-// Idle pane with a typed '/cmd' draft — the pre-Enter TOCTOU snapshot (FIX-3).
-function typed(cmd: string): string {
-  return [
-    '╭────────────────────────────────╮',
-    `│ > /${cmd}                        │`,
-    '╰────────────────────────────────╯',
-    '  ? for shortcuts',
-  ].join('\n')
-}
-
-const noSleep = async (_ms: number): Promise<void> => {}
-
-// Builds deps whose capture-pane fake replays the scripted panes and whose
-// send-keys fake records every call. sleep is a no-op so confirm polls are instant.
-function controlDeps(panes: string[]): {
-  sends: string[][]
-  captures: string[][]
-  deps: CcmdCallbackDeps
-} {
-  const sends: string[][] = []
-  const captures: string[][] = []
-  let i = 0
-  const deps: CcmdCallbackDeps = {
-    allowedUserIds: ALLOWED,
-    tmuxKeysTarget: PANE,
-    log,
-    exec: async (args) => {
-      sends.push([...args])
-      return { exitCode: 0, stderr: '' }
-    },
-    captureExec: async (args) => {
-      captures.push([...args])
-      const out = i < panes.length ? panes[i]! : (panes[panes.length - 1] ?? '')
-      i++
-      return { exitCode: 0, stdout: out, stderr: '' }
-    },
-    sleep: noSleep,
-  }
-  return { sends, captures, deps }
-}
-
 describe('handleCcmdCallback control routing', () => {
-  test('compact → reliable path: probes pane (capture-pane) then confirms fire', async () => {
-    // probe → pre-Enter re-check (FIX-3) → confirm.
-    const { sends, captures, deps } = controlDeps([IDLE, typed('compact'), COMPACTING])
+  test('compact in a group: runs like any other command, the toast says what came of it', async () => {
+    let ran = false
+    const { calls, deps } = capturingExec((draft) => `${ran ? '❯ /compact\n' : ''}${idleBox(draft)}`)
+    const { exec } = deps
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}compact`, ALLOWED[0]!)
-    await handleCcmdCallback(ctx, deps)
-    // capture-pane was used (state-aware), and /compact typed + Enter submitted.
-    expect(captures.some((c) => c.includes('capture-pane'))).toBe(true)
-    expect(sends.some((c) => c.includes('/compact'))).toBe(true)
-    expect(sends.some((c) => c.includes('Enter'))).toBe(true)
-    expect(answers[0]).toContain('выполнено: /compact')
+    await handleCcmdCallback(ctx, {
+      ...deps,
+      exec: async (args) => {
+        ran ||= args.includes('Enter')
+        return exec!(args)
+      },
+    })
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['/compact', 'Enter'])
+    expect(answers).toEqual(['выполнено: /compact'])
   })
 
   // FIX-7: the destructive `clear` button posts the /new confirm card — it is
@@ -254,12 +187,12 @@ describe('handleCcmdCallback control routing', () => {
     expect(answers[0]).toContain('недоступно')
   })
 
-  test('compact busy → reports «не выполнено: агент занят» (state-aware refusal)', async () => {
-    // busy then still busy after Escape → busy verdict.
-    const { deps } = controlDeps([BUSY, BUSY])
+  test('compact on a session that does not stop working: one Escape, then a refusal', async () => {
+    const { calls, deps } = capturingExec(busyBox)
     const { ctx, answers } = makeCtx(`${CCMD_PREFIX}compact`, ALLOWED[0]!)
     await handleCcmdCallback(ctx, deps)
-    expect(answers[0]).toContain('не выполнено: агент занят')
+    expect(calls.map((c) => c[c.length - 1])).toEqual(['Escape'])
+    expect(answers[0]).toContain('она работает')
   })
 
   // IT2-1: a non-control button tapped while a permission dialog is OPEN must NOT

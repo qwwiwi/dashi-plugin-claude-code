@@ -448,9 +448,9 @@ describe('a confirmed /new', () => {
     },
     {
       allowedUserIds: [OWNER],
-      tmuxKeysTarget: { paneTarget: '%test' },
+      pane: { target: { paneTarget: '%test' } },
       log,
-      sendControl: async () => (ok ? { ok: true } : { ok: false, reason: 'dialog' }),
+      runCommand: async () => ({ status: ok ? 'done' : 'blocked', html: 'x', toast: '' }),
       nonceGuard: createNewqNonceGuard(),
       // As server.ts wires it.
       onCleared: (chatId) => h.ui.cancelOpenQuestions('/new', chatId),
