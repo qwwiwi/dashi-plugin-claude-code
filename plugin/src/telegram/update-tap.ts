@@ -14,7 +14,8 @@
 // There is only one job on the disk at a time, and a new epoch waits until the
 // last one is through. So a file of an old epoch that comes late is still
 // earlier than file 0 of the next one, and it cannot replace anything: no name
-// is used twice.
+// is used twice. The folder may be replaced under a running tap; it is looked at
+// around every file, and another one is checked and locked like at the start.
 
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'crypto'
@@ -27,6 +28,7 @@ import { resolveVerifiedOwnerIds, type AppConfig } from '../config.js'
 import type { Logger } from '../log.js'
 
 const VERSION = 3
+const LOCK = '.lock'
 // The longest the poller waits for the disk after one batch. Disks that hang
 // cost it once: until the late job is through, no other one is begun.
 const LIMIT_MS = 1_000
@@ -99,21 +101,42 @@ async function within<T>(ms: number, work: Promise<T>): Promise<T | undefined> {
   }
 }
 
+/** A folder that was checked, and its lock. */
+interface Held {
+  readonly lock: Database
+  /** Which folder and which lock file: another one at the same path is not ours. */
+  readonly id: string
+}
+
+async function folderId(dir: string): Promise<string> {
+  const folder = await lstat(dir).catch(() => undefined)
+  if (!folder?.isDirectory()) throw new Reason('not a folder')
+  if (folder.uid !== process.getuid?.() || (folder.mode & 0o777) !== 0o700) throw new Reason('not ours alone: mode 0700 is needed')
+  return `${folder.dev}:${folder.ino}`
+}
+
+async function isHeld(dir: string, held: Held): Promise<boolean> {
+  try {
+    const folder = await folderId(dir)
+    const lock = await lstat(join(dir, LOCK))
+    return held.id === `${folder} ${lock.dev}:${lock.ino}`
+  } catch {
+    return false
+  }
+}
+
 /**
  * Checks the folder, locks it and clears it of old files. The lock is one of
  * the kernel, by way of an empty database that nobody writes to: it ends with
  * the process, however that dies.
  */
-async function prepare(dir: string): Promise<Database> {
+async function prepare(dir: string): Promise<Held> {
   if (!isAbsolute(dir)) throw new Reason('no absolute path')
-  const uid = process.getuid?.()
-  const folder = await lstat(resolve(dir)).catch(() => undefined) // resolve: a slash at the end would follow a link
-  if (!folder?.isDirectory()) throw new Reason('not a folder')
-  if (folder.uid !== uid || (folder.mode & 0o777) !== 0o700) throw new Reason('not ours alone: mode 0700 is needed')
-  const path = join(dir, '.lock')
+  const folder = await folderId(resolve(dir)) // resolve: a slash at the end would follow a link
+  const path = join(dir, LOCK)
   const file = await open(path, constants.O_RDONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
   const found = await file.stat().finally(() => file.close())
-  if (!found.isFile() || found.uid !== uid) throw new Reason('its lock is not a file of ours')
+  if (!found.isFile() || found.uid !== process.getuid?.()) throw new Reason('its lock is not a file of ours')
   const lock = new Database(path)
   try {
     lock.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE') // no second file
@@ -121,10 +144,15 @@ async function prepare(dir: string): Promise<Database> {
     lock.close()
     throw codeOf(err) === 'SQLITE_BUSY' ? new Reason('in use by another process') : err
   }
+  const held = { lock, id: `${folder} ${found.dev}:${found.ino}` }
+  if (!(await isHeld(resolve(dir), held))) {
+    lock.close()
+    throw new Reason('replaced')
+  }
   // A file that stays is of no known form to the reader, which is a doubt too.
   const old = (await readdir(dir)).filter((name) => OLD.test(name))
   await Promise.all(old.map((name) => rm(join(dir, name), { force: true }).catch(() => undefined)))
-  return lock
+  return held
 }
 
 /** The tap, or undefined when it is not configured or its folder cannot be used. */
@@ -140,10 +168,10 @@ export async function startUpdateTap(
   const owners = new Set(resolveVerifiedOwnerIds(config))
   if (owners.size === 0) return off('who the owner is cannot be told: owner_chat_ids is missing')
   const ready = prepare(dir).catch((err: unknown) => (err instanceof Reason ? err.message : 'its files cannot be made'))
-  const lock = await within(START_LIMIT_MS, ready)
-  if (lock === undefined) void ready.then((late) => typeof late !== 'string' && late.close())
-  if (lock === undefined || typeof lock === 'string') return off(lock ?? 'no answer from the disk')
-  const tap = new UpdateTap(resolve(dir), max_files, config.bot_id, owners, lock, log, options)
+  const held = await within(START_LIMIT_MS, ready)
+  if (held === undefined) void ready.then((late) => typeof late !== 'string' && late.lock.close())
+  if (held === undefined || typeof held === 'string') return off(held ?? 'no answer from the disk')
+  const tap = new UpdateTap(resolve(dir), max_files, config.bot_id, owners, held, log, options)
   tap.take([]) // file 0, before anything is confirmed to Telegram
   await tap.done()
   return tap
@@ -159,6 +187,7 @@ export class UpdateTap {
   private job: Promise<void> | undefined
   private waiting: Promise<void> | undefined
   private lastRound: number
+  private closed = false
   /** What was logged since the last batch that went well: said only once. */
   private said: string | undefined
 
@@ -168,7 +197,7 @@ export class UpdateTap {
     private readonly bot: number,
     private readonly owners: ReadonlySet<number>,
     // Must stay referenced: the lock ends when this is collected.
-    private readonly lock: Database,
+    private held: Held | undefined,
     private readonly log: Logger,
     options: UpdateTapOptions,
   ) {
@@ -231,7 +260,9 @@ export class UpdateTap {
   /** Frees the folder; a process that ends does the same. */
   close(): void {
     if (this.epoch !== undefined) this.epoch.over = true
-    this.lock.close()
+    this.closed = true
+    this.held?.lock.close()
+    this.held = undefined
   }
 
   /** What the reader gets of an update; undefined when it is not for the reader. */
@@ -248,12 +279,29 @@ export class UpdateTap {
   }
 
   private async write(epoch: Epoch, texts: readonly string[]): Promise<void> {
-    if (epoch.n === 0) await this.put(epoch, [])
+    if (epoch.n === 0) {
+      if (!(await this.holds())) await this.holdAnew()
+      await this.put(epoch, [])
+    }
     if (texts.length > 0) await this.put(epoch, texts)
     this.said = undefined
   }
 
+  private async holds(): Promise<boolean> {
+    return this.held !== undefined && (await isHeld(this.dir, this.held))
+  }
+
+  /** The folder is another one than before: all that the start does to one. */
+  private async holdAnew(): Promise<void> {
+    this.held?.lock.close()
+    this.held = undefined
+    const held = await prepare(this.dir)
+    if (this.closed) held.lock.close()
+    else this.held = held
+  }
+
   private async put(epoch: Epoch, texts: readonly string[]): Promise<void> {
+    if (!(await this.holds())) throw new Reason('its folder was replaced')
     // Drafts count too: what cannot be removed takes a place.
     const there = (await this.disk.readdir(this.dir)).filter((name) => name.endsWith('.json'))
     if (there.length >= this.maxFiles) throw new Reason('max_files')
@@ -270,6 +318,7 @@ export class UpdateTap {
       } finally {
         await file.close()
       }
+      if (!(await this.holds())) throw new Reason('its folder was replaced')
       if (epoch.over) throw new Reason('too late')
       await this.disk.rename(draft, join(this.dir, name))
       epoch.n++

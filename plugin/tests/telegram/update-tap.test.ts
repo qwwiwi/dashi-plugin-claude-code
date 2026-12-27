@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -248,6 +248,101 @@ describe('any loss is a new epoch', () => {
   })
 })
 
+/** Another process that locks the folder as the tap does; the result ends it. */
+async function heldByAnother(): Promise<() => Promise<void>> {
+  const child = Bun.spawn([process.execPath, '-e', `
+    const { Database } = require('bun:sqlite')
+    const lock = new Database(${JSON.stringify(join(dir, '.lock'))})
+    lock.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE')
+    console.log('held')
+    setInterval(() => lock, 1000)
+  `], { stdout: 'pipe' })
+  await child.stdout.getReader().read()
+  return async () => {
+    child.kill('SIGKILL')
+    await child.exited
+  }
+}
+const visible = (): string[] => readdirSync(dir).filter((name) => name !== '.lock')
+
+describe('a folder that is replaced while the tap runs', () => {
+  const anew = {
+    'deleted and made anew': () => rmSync(dir, { recursive: true }),
+    'moved away': () => renameSync(dir, join(root, 'old')),
+  }
+  test.each(Object.entries(anew))('%s: the epoch ends, the new one is locked before a file is in it', async (_name, take) => {
+    const tap = await start()
+    await round(tap, said(1, GROUP))
+    take()
+    mkdirSync(dir, { mode: 0o700 })
+    await round(tap, said(2, GROUP))
+    expect(visible()).toEqual([])
+    await round(tap, said(3, GROUP))
+    expect(inEpochs()).toEqual([[[], [3]]])
+    await round(tap, said(4, GROUP))
+    expect(inEpochs()).toEqual([[[], [3], [4]]])
+    expect(lines().length).toBe(1)
+    // Ours alone: a second tap is refused.
+    expect(await tryStart()).toBeUndefined()
+    expect(printed).toContain('in use by another process')
+  })
+
+  test('nothing is written into one that another process holds', async () => {
+    const tap = await start()
+    rmSync(dir, { recursive: true })
+    mkdirSync(dir, { mode: 0o700 })
+    const release = await heldByAnother()
+    try {
+      for (const id of [1, 2, 3]) await round(tap, said(id, GROUP))
+      expect(visible()).toEqual([])
+      expect(printed).toContain('in use by another process')
+    } finally {
+      await release()
+    }
+    await round(tap, said(4, GROUP))
+    expect(inEpochs()).toEqual([[[], [4]]])
+  })
+
+  test('nor into one that is not ours alone, or behind a link', async () => {
+    const tap = await start()
+    chmodSync(dir, 0o755)
+    for (const id of [1, 2]) await round(tap, said(id, GROUP))
+    expect(inEpochs()).toEqual([[[]]])
+    renameSync(dir, join(root, 'elsewhere'))
+    chmodSync(join(root, 'elsewhere'), 0o700)
+    symlinkSync(join(root, 'elsewhere'), dir)
+    for (const id of [3, 4]) await round(tap, said(id, GROUP))
+    expect(inEpochs()).toEqual([[[]]])
+  })
+
+  test('its lock alone was replaced: the same', async () => {
+    const tap = await start()
+    rmSync(join(dir, '.lock'))
+    await round(tap, said(1, GROUP))
+    expect(inEpochs()).toEqual([[[]]])
+    await round(tap, said(2, GROUP))
+    expect(inEpochs()).toEqual([[[]], [[], [2]]])
+    expect(await tryStart()).toBeUndefined()
+  })
+
+  test('also in the middle of a file', async () => {
+    let replace = false
+    const tap = await start({ disk: diskThat((step) => {
+      if (!replace || step !== 'close') return
+      replace = false
+      const draft = readdirSync(dir).find((name) => name.endsWith('-1.json'))!
+      renameSync(dir, join(root, 'old'))
+      mkdirSync(dir, { mode: 0o700 })
+      renameSync(join(root, 'old', draft), join(dir, draft))
+    }) })
+    replace = true
+    await round(tap, said(1, GROUP))
+    expect(visible()).toEqual([])
+    await round(tap, said(2, GROUP))
+    expect(inEpochs()).toEqual([[[], [2]]])
+  })
+})
+
 describe('the start', () => {
   const off = async (reason: string, config: Record<string, unknown> = {}): Promise<void> => {
     expect(await tryStart({}, config)).toBeUndefined()
@@ -278,20 +373,12 @@ describe('the start', () => {
   })
 
   test('a folder that another process holds: off, and free when that one dies', async () => {
-    const child = Bun.spawn([process.execPath, '-e', `
-      const { Database } = require('bun:sqlite')
-      const lock = new Database(${JSON.stringify(join(dir, '.lock'))})
-      lock.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE')
-      console.log('held')
-      setInterval(() => lock, 1000)
-    `], { stdout: 'pipe' })
+    const release = await heldByAnother()
     try {
-      await child.stdout.getReader().read()
       chmodSync(join(dir, '.lock'), 0o600)
       await off('in use by another process')
     } finally {
-      child.kill('SIGKILL')
-      await child.exited
+      await release()
     }
     await start()
   })
