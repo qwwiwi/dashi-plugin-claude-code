@@ -125,7 +125,7 @@ import {
   handleInboundVideo,
   handleInboundVideoNote,
   handleInboundVoice,
-  sendAlbumNotification,
+  resumeAlbums,
   type AlbumEntry,
   type HandlerDeps,
 } from './telegram/handlers.js'
@@ -133,10 +133,7 @@ import { pickVoiceEnv, voiceSecrets } from './telegram/media.js'
 import { GuestQueryRegistry } from './telegram/guest-queries.js'
 import { AlbumBuffer } from './telegram/album-buffer.js'
 import { startUpdateTap } from './telegram/update-tap.js'
-import {
-  ensureAlbumsDir,
-  recoverPendingAlbums,
-} from './telegram/album-persistence.js'
+import { ensureAlbumsDir } from './telegram/album-persistence.js'
 import type { BotIdentity } from './prompt/build.js'
 
 const INSTRUCTIONS_TEMPLATE = [
@@ -1779,42 +1776,7 @@ void (async () => {
   }
 
   try {
-    const stats = await recoverPendingAlbums<AlbumEntry>({
-      stateDir: statePaths.root,
-      log,
-      flush: async ({ meta, fragments }) => {
-        // Synthesize an in-memory Album from disk fragments and run it
-        // through the same dispatch path live flushes use. The shape
-        // matches AlbumBuffer's Album<TMessage> contract.
-        const albumPayload = {
-          mediaGroupId: meta.mediaGroupId,
-          messages: fragments,
-          firstAt: meta.firstAt,
-          lastAt: meta.firstAt,
-        }
-        await sendAlbumNotification(
-          albumPayload,
-          {
-            chatId: meta.chatId,
-            senderId: meta.senderId,
-            user: meta.user,
-            mediaGroupId: meta.mediaGroupId,
-            kind: meta.kind,
-          },
-          {
-            server: mcp,
-            config,
-            log,
-            bot: botIdentity,
-            telegramApi,
-            botToken: env.TELEGRAM_BOT_TOKEN,
-            statusManager,
-            ...(multichatRouter !== undefined ? { router: multichatRouter } : {}),
-            ...(multichatPolicy !== undefined ? { policy: multichatPolicy } : {}),
-          },
-        )
-      },
-    })
+    const stats = await resumeAlbums(handlerDeps)
     log.info('album recovery completed', stats)
   } catch (err) {
     log.warn('album recovery failed (continuing)', {

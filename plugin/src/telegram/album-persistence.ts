@@ -95,6 +95,8 @@ export interface RecoveredAlbum<TFragment> {
   key: string
   meta: PersistedAlbumMeta
   fragments: TFragment[]
+  /** The file name of each fragment. */
+  files: string[]
 }
 
 function albumsRoot(stateDir: string): string {
@@ -736,7 +738,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       })
       continue
     }
-    const fragments = readResult.fragments
+    const { fragments, files } = readResult
     if (fragments.length === 0) {
       // Meta present but no fragments (race: persistFragment crashed
       // between meta write and first fragment). Move to dead-letter to
@@ -757,7 +759,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       const window = opts.flushMs ?? graceMs
       const delayMs = Math.max(0, window - age)
       opts.scheduleFlush(
-        { key: entry.key, meta: entry.meta, fragments },
+        { key: entry.key, meta: entry.meta, fragments, files },
         delayMs,
       )
       scheduled++
@@ -771,7 +773,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       continue
     }
     try {
-      await opts.flush({ key: entry.key, meta: entry.meta, fragments })
+      await opts.flush({ key: entry.key, meta: entry.meta, fragments, files })
       await dropAlbumDir(stateDir, entry.key)
       recovered++
       opts.log?.info?.('album.recovery.flushed', {

@@ -30,6 +30,7 @@ import type { Context } from 'grammy'
 
 import {
   handleInboundDocument,
+  resumeAlbums,
   sendAlbumNotification,
   type AlbumEntry,
   type HandlerDeps,
@@ -1529,6 +1530,97 @@ describe('FIX-D M2 — recovery schedules fresh albums for delayed flush', () =>
     expect(existsSync(join(statePaths.root, 'albums', key))).toBe(false)
 
     rmSync(statePaths.root, { recursive: true, force: true })
+  })
+})
+
+describe('an album whose parts are on the disk at a restart', () => {
+  const CHAT = 164795011
+  const part = (deps: HandlerDeps, messageId: number): Promise<void> => handleInboundDocument(makeAlbumCtx({
+    chatId: CHAT, fromId: CHAT, messageId, mediaGroupId: 'mg', fileId: `doc${messageId}`,
+  }), deps)
+  const settled = (): Promise<unknown> => new Promise((resolve) => setTimeout(resolve, 30))
+  /** The parts of every album the session got. */
+  const albums = (spy: ServerSpy): number[][] => spy.calls.map((call) =>
+    [...JSON.stringify(call.params).matchAll(/file_id=\\*"doc(\d+)/g)].map((found) => Number(found[1])))
+
+  /** A process took the parts, died, and `after` has started on the same folder. */
+  async function restarted(parts: number[], ageMs = 0) {
+    const before = makeDeps({ albumBuffer: makeBuffer(2_000, makeClock()) })
+    for (const id of parts) await part(before.deps, id)
+    const root = before.statePaths.root
+    const dir = join(root, 'albums', compositeAlbumKey(String(CHAT), 'mg'))
+    if (ageMs > 0) {
+      const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as PersistedAlbumMeta
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ ...meta, firstAt: meta.firstAt - ageMs }))
+    }
+    const clock = makeClock()
+    const spy = makeServerSpy()
+    const { deps } = makeDeps({ albumBuffer: makeBuffer(2_000, clock), server: spy.server })
+    deps.statePaths = before.statePaths
+    const stats = await resumeAlbums(deps)
+    return { deps, clock, spy, stats, dir, end: () => rmSync(root, { recursive: true, force: true }) }
+  }
+
+  test('a fresh one gets its timer again and is delivered once', async () => {
+    const after = await restarted([1, 2])
+    expect(after.stats).toEqual({ recovered: 0, deadLettered: 0, skipped: 0, scheduled: 1 })
+    expect(albums(after.spy)).toEqual([])
+    await after.clock.tick(2_000)
+    await settled()
+    expect(albums(after.spy)).toEqual([[1, 2]])
+    expect(existsSync(after.dir)).toBe(false)
+    await after.clock.tick(60_000)
+    expect(after.spy.calls).toHaveLength(1)
+    after.end()
+  })
+
+  test('parts that Telegram repeats are not doubled, a part that is new joins', async () => {
+    const after = await restarted([1, 2])
+    await part(after.deps, 2)
+    await part(after.deps, 3)
+    await after.clock.tick(2_000)
+    await settled()
+    expect(albums(after.spy)).toEqual([[1, 2, 3]])
+    await part(after.deps, 1) // a slow answer of Telegram: the album is through
+    await after.clock.tick(2_000)
+    await settled()
+    expect(albums(after.spy)).toHaveLength(1)
+    expect(existsSync(after.dir)).toBe(false)
+    after.end()
+  })
+
+  test('an old one goes out at once, and a repeated part does not come after it', async () => {
+    const after = await restarted([1, 2], 60_000)
+    expect(after.stats.recovered).toBe(1)
+    await part(after.deps, 2)
+    await after.clock.tick(2_000)
+    await settled()
+    expect(albums(after.spy)).toEqual([[1, 2]])
+    after.end()
+  })
+
+  test('a part of another chat with the same numbers is not a repeat', async () => {
+    const after = await restarted([1])
+    await handleInboundDocument(makeAlbumCtx({ chatId: 164795012, fromId: 164795012, messageId: 1, mediaGroupId: 'mg', fileId: 'doc1' }), after.deps)
+    await after.clock.tick(2_000)
+    await settled()
+    expect(albums(after.spy)).toEqual([[1], [1]])
+    after.end()
+  })
+
+  test('a fresh one that the session refuses goes to dead-letter', async () => {
+    const after = await restarted([1, 2])
+    after.deps.server = { notification: async () => { throw new Error('gone') } } as unknown as HandlerDeps['server']
+    // The deps were read at the start: begin once more with the refusing session.
+    const again = makeDeps({ albumBuffer: makeBuffer(2_000, after.clock), server: after.deps.server })
+    again.deps.statePaths = after.deps.statePaths
+    after.deps.albumBuffer!.flushAll()
+    await resumeAlbums(again.deps)
+    await after.clock.tick(2_000)
+    await settled()
+    expect(existsSync(after.dir)).toBe(false)
+    expect(readdirSync(join(after.dir, '..', 'dead-letter')).filter((name) => !name.endsWith('.reason'))).toHaveLength(1)
+    after.end()
   })
 })
 

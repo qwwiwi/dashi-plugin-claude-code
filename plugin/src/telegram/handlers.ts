@@ -73,8 +73,10 @@ import { AlbumBuffer, type Album } from './album-buffer.js'
 import {
   compositeAlbumKey,
   persistFragment,
+  recoverPendingAlbums,
   settlePortion,
   type PersistedAlbumMeta,
+  type RecoveredAlbum,
 } from './album-persistence.js'
 import type { InboundWatcher } from './watcher.js'
 import {
@@ -929,6 +931,14 @@ async function tryRouteToAlbumBuffer(
     return true
   }
 
+  const messageId = ctx.message?.message_id
+  if (messageId !== undefined && deps.albumBuffer.resumed.has(`${compositeAlbumKey(decision.chatId, mgid)}/${messageId}`)) {
+    deps.log.info('album part repeated by Telegram after a restart, already taken', {
+      kind, media_group_id: mgid, chat_id: decision.chatId,
+    })
+    return true
+  }
+
   // FIX-D B1 (2026-05-27) — album aggregate addressing.
   //
   // Pre-FIX-D: a group fragment that wasn't itself addressed was dropped
@@ -986,18 +996,6 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
-  const dispatchDeps: AlbumDispatchDeps = {
-    server: deps.server,
-    config: deps.config,
-    log: deps.log,
-    bot: deps.bot,
-    telegramApi: deps.telegramApi,
-    botToken: deps.botToken,
-    ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
-    ...(deps.livePhrase !== undefined ? { livePhrase: deps.livePhrase } : {}),
-    ...(deps.router !== undefined ? { router: deps.router } : {}),
-    ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
-  }
   const chatIdAtPush = decision.chatId
   const senderIdAtPush = decision.senderId
   // Capture sender's display handle at push time — by the time the album
@@ -1041,64 +1039,7 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
-  deps.albumBuffer.push(bufferKey, entry, (album) => {
-    // Flush callback — dispatch once, then either drop the on-disk dir
-    // (success) or move it to dead-letter (failure inside dispatch).
-    // We fire-and-forget here because the buffer's timer is sync; the
-    // actual delivery / cleanup races the next inbound but cannot
-    // double-fire (the buffer entry is already deleted by the time
-    // this callback runs).
-    void (async () => {
-      // `flushOk` is true for either real dispatch OR intentional
-      // silent-drop (FIX-D B1: unaddressed group album, FIX-D M1:
-      // wiring misconfig). Both are non-errors → drop the on-disk
-      // dir. Only a thrown exception escalates to dead-letter.
-      let flushOk = true
-      try {
-        await sendAlbumNotification(
-          album,
-          {
-            chatId: chatIdAtPush,
-            senderId: senderIdAtPush,
-            user: userAtPush,
-            mediaGroupId: mgid,
-            kind,
-          },
-          dispatchDeps,
-        )
-      } catch (err) {
-        flushOk = false
-        deps.log.warn('album dispatch failed — moving to dead-letter', {
-          kind,
-          media_group_id: mgid,
-          chat_id: chatIdAtPush,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-      if (!deps.statePaths?.root) return
-      const files = album.messages.flatMap((m) => m.file ?? [])
-      if (flushOk) {
-        await settlePortion(deps.statePaths.root, bufferKey, files).catch((rmErr: unknown) => {
-          deps.log.warn('album cleanup failed (dir lingers; harmless)', {
-            key: bufferKey,
-            error: rmErr instanceof Error ? rmErr.message : String(rmErr),
-          })
-        })
-      } else {
-        await settlePortion(
-          deps.statePaths.root,
-          bufferKey,
-          files,
-          'sendAlbumNotification threw during flush',
-        ).catch((dlErr: unknown) => {
-          deps.log.warn('album dead-letter move failed', {
-            key: bufferKey,
-            error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-          })
-        })
-      }
-    })()
-  })
+  deps.albumBuffer.push(bufferKey, entry, (album) => void handOverAlbum(album, bufferKey, meta, deps))
   deps.log.debug('album buffered', {
     kind,
     media_group_id: mgid,
@@ -1106,6 +1047,88 @@ async function tryRouteToAlbumBuffer(
     buffer_key: bufferKey,
   })
   return true
+}
+
+function albumDispatchDeps(deps: HandlerDeps): AlbumDispatchDeps {
+  return {
+    server: deps.server,
+    config: deps.config,
+    log: deps.log,
+    bot: deps.bot,
+    telegramApi: deps.telegramApi,
+    botToken: deps.botToken,
+    ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
+    ...(deps.livePhrase !== undefined ? { livePhrase: deps.livePhrase } : {}),
+    ...(deps.router !== undefined ? { router: deps.router } : {}),
+    ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
+  }
+}
+
+// Flush callback of the buffer: dispatch once, then either drop the files of
+// the portion (success) or move them to dead-letter (failure inside dispatch).
+// Nobody waits for it, the buffer's timer is sync; it cannot double-fire, the
+// buffer entry is already deleted by the time it runs.
+async function handOverAlbum(
+  album: Album<AlbumEntry>, bufferKey: string, meta: PersistedAlbumMeta, deps: HandlerDeps,
+): Promise<void> {
+  // No failure covers both a real dispatch and an intentional silent drop
+  // (FIX-D B1: unaddressed group album, FIX-D M1: wiring misconfig). Only a
+  // thrown exception escalates to dead-letter.
+  let failure: string | undefined
+  try {
+    await sendAlbumNotification(album, meta, albumDispatchDeps(deps))
+  } catch (err) {
+    failure = 'sendAlbumNotification threw during flush'
+    deps.log.warn('album dispatch failed — moving to dead-letter', {
+      kind: meta.kind,
+      media_group_id: meta.mediaGroupId,
+      chat_id: meta.chatId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+  if (!deps.statePaths?.root) return
+  const files = album.messages.flatMap((m) => m.file ?? [])
+  await settlePortion(deps.statePaths.root, bufferKey, files, failure).catch((err: unknown) => {
+    deps.log.warn(failure === undefined ? 'album cleanup failed (dir lingers; harmless)' : 'album dead-letter move failed', {
+      key: bufferKey,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  })
+}
+
+/**
+ * The albums an earlier process left on the disk. Runs before the poller starts.
+ * An old one goes out now. A fresh one goes back to the buffer with a whole
+ * silence window: Telegram may still have parts of it.
+ */
+export async function resumeAlbums(deps: HandlerDeps): ReturnType<typeof recoverPendingAlbums> {
+  const buffer = deps.albumBuffer
+  const known = ({ key, fragments }: RecoveredAlbum<AlbumEntry>): void => {
+    for (const { messageId } of fragments) if (messageId !== undefined) buffer?.resumed.add(`${key}/${messageId}`)
+  }
+  return await recoverPendingAlbums<AlbumEntry>({
+    stateDir: deps.statePaths.root,
+    log: deps.log,
+    ...(buffer !== undefined ? {
+      scheduleFlush: (found: RecoveredAlbum<AlbumEntry>): void => {
+        known(found)
+        const { key, meta, fragments, files } = found
+        fragments.forEach((fragment, i) => {
+          const file = files[i]
+          const entry = file !== undefined ? { ...fragment, file } : fragment
+          buffer.push(key, entry, (album) => void handOverAlbum(album, key, meta, deps))
+        })
+      },
+    } : {}),
+    flush: async (found) => {
+      known(found)
+      const { meta, fragments } = found
+      await sendAlbumNotification(
+        { mediaGroupId: meta.mediaGroupId, messages: fragments, firstAt: meta.firstAt, lastAt: meta.firstAt },
+        meta, albumDispatchDeps(deps),
+      )
+    },
+  })
 }
 
 /** Outcome of {@link sendAlbumNotification}. The flush wrapper uses it

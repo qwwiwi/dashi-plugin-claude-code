@@ -155,6 +155,13 @@ describe('live phrase recovery at channel startup', () => {
   })
 })
 
+test('album recovery in server.ts is that of the handlers, before the poller starts', () => {
+  const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+  const at = source.indexOf('await resumeAlbums(handlerDeps)')
+  expect(at).toBeGreaterThan(0)
+  expect(at).toBeLessThan(source.indexOf('await poller!.start()'))
+})
+
 describe('update tap in server.ts', () => {
   const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
 
