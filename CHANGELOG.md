@@ -15,6 +15,13 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.7.3] — 2026-12-27
+
+Two new features, both off by default: the live phrase (`live_phrase`) and updates of
+groups and channels as files (`update_tap`). Without their keys messages and answers are
+delivered as in 1.7.2; what changes for everybody are the album fixes and the path of the
+config file, see «Fixed».
+
 ### Added
 - Live phrase (`live_phrase`, off by default): while an answer is prepared, the owner's
   private chat shows one line «icon + phrase» («Думаю», «Читаю файл», «Ищу в интернете»,
@@ -24,7 +31,8 @@ retroactively marks the state of `main` on 2026-06-14.
   (`reply`, `edit_message`, a widget, a component, the Stop-hook fallback), when the turn
   ends, on `/stop` and on `/compact` from the chat or the terminal, after a TTL and after a
   restart. A late hook, a repeated answer or an old album's error does not touch the line of
-  another question. The delete is repeated until Telegram confirms it. When the answer to
+  another question, and the fallback answer of a turn ends only the questions that turn
+  took. The delete is repeated until Telegram confirms it. When the answer to
   the very first send is lost, the line has no known id and stays; the log says so.
   The icon is a custom emoji per state; when Telegram refuses or strips it (the bot owner
   has no Premium), the phrase goes on alone.
@@ -38,16 +46,24 @@ retroactively marks the state of `main` on 2026-06-14.
   as files for another program on this machine, one file per batch of `getUpdates`.
   Any loss or doubt begins a new epoch, which tells the reader to ask for consent anew.
   Of a private chat with a stranger only id, name and login are written, of the owner's
-  nothing. Without the key the calls, files and offset are those of 1.7.2.
-- With the key only: what was handed to the session is noted apart from the offset
-  (`update-offset.handed`), so it does not come twice after a crash; `bot.pid` is kept
-  until the process ends and the next one waits up to 5 s for it; dead-letter and log
-  have no texts or names, except for the private chat of an allowed user.
+  nothing. A folder that is replaced while the plugin runs is checked and locked anew before
+  anything is written into it. Without the key the calls, files and offset are those of 1.7.2.
+- With `update_tap` only: what was handed to the session is noted apart from the offset
+  (`update-offset.handed`), so it does not come twice after a crash. In dead-letter only the
+  private chat of the owner is kept whole; of any other update or album that failed, what it
+  was and where it came from. The log gets codes for these failures, not the texts of errors.
+- With either key: `bot.pid` is kept until the process ends, and the next one waits up to 5 s
+  for it.
 
 ### Fixed
+- An album that a restart caught before it was handed over (parts on the disk, younger than
+  30 s) gets its timer again. It used to stay on the disk until one more restart. Parts that
+  Telegram repeats after the restart are not doubled.
 - Clearing away an album that was handed over (or refused) no longer takes the files of
   parts that came during the hand-over.
 - Album fragments written within the same millisecond keep their order on disk.
+- `install-hooks.sh` and the reminder hook find the config file as the server does, also when
+  `TELEGRAM_CONFIG_FILE` is set only in `<state>/.env`.
 
 ## [1.7.2] — 2026-12-26
 
