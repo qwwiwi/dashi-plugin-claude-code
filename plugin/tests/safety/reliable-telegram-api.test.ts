@@ -351,6 +351,21 @@ describe('idempotent editMessageText policy', () => {
   })
 })
 
+describe('once: one attempt, no dead letter', () => {
+  test('neither a send nor an edit is repeated, whatever the error', async () => {
+    for (const err of [sysError('ECONNREFUSED'), sysError('ECONNRESET'), grammyError(502)]) {
+      const stub = makeStub({ sendMessageSeq: [err], editMessageTextSeq: [err] })
+      const h = harness()
+      const api = createReliableTelegramApi(stub.api, silentLog, h.opts)
+      await expect(api.sendMessage('1', 'x', { once: true })).rejects.toBe(err)
+      await expect(api.editMessageText('1', 5, 'x', { once: true })).rejects.toBe(err)
+      expect([stub.sendMessageCalls, stub.editCalls]).toEqual([1, 1])
+      expect(h.waits).toEqual([])
+      expect(h.deadLetters).toEqual([])
+    }
+  })
+})
+
 describe('outbound recording rules', () => {
   test('skipOutboundStamp: send succeeds without stamping; flag stripped downstream', async () => {
     const stub = makeStub({ sendMessage: () => ({ message_id: 9 }) })

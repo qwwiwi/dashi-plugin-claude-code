@@ -95,6 +95,8 @@ export interface RecoveredAlbum<TFragment> {
   key: string
   meta: PersistedAlbumMeta
   fragments: TFragment[]
+  /** The file name of each fragment. */
+  files: string[]
 }
 
 function albumsRoot(stateDir: string): string {
@@ -170,6 +172,21 @@ export async function readMeta(
   }
 }
 
+let lastStamp = 0
+
+// What is done to the directory of one album, one after another: a portion that
+// is cleared away must not take the directory from under a fragment that comes.
+const turns = new Map<string, Promise<unknown>>()
+
+function inTurn<T>(dir: string, work: () => Promise<T>): Promise<T> {
+  const result = (turns.get(dir) ?? Promise.resolve()).then(work)
+  const turn: Promise<unknown> = result.catch(() => undefined).then(() => {
+    if (turns.get(dir) === turn) turns.delete(dir)
+  })
+  turns.set(dir, turn)
+  return result
+}
+
 /**
  * Persist one album fragment to disk atomically.
  *
@@ -189,7 +206,16 @@ export async function readMeta(
  *   `JSON.stringify`-able works; the recovery path returns the parsed
  *   object back to the caller without re-shaping.
  */
-export async function persistFragment(
+export function persistFragment(
+  stateDir: string,
+  key: string,
+  meta: PersistedAlbumMeta,
+  fragment: unknown,
+): Promise<string> {
+  return inTurn(albumDir(stateDir, key), () => writeFragment(stateDir, key, meta, fragment))
+}
+
+async function writeFragment(
   stateDir: string,
   key: string,
   meta: PersistedAlbumMeta,
@@ -207,11 +233,11 @@ export async function persistFragment(
     await writeMeta(stateDir, key, meta)
   }
 
-  // Filename layout: monotonic-counter via Date.now() prefix + rand
-  // suffix. The Telegram side delivers fragments in milliseconds-spread
-  // order (typical album is <100ms total), so the Date.now() prefix is
-  // sufficient for insertion-order recovery; rand breaks ties.
-  const stamp = String(Date.now()).padStart(13, '0')
+  // Filename layout: Date.now() prefix + rand suffix. Two fragments within the
+  // same millisecond get consecutive stamps, so the order of the names is the
+  // order of insertion.
+  lastStamp = Math.max(Date.now(), lastStamp + 1)
+  const stamp = String(lastStamp).padStart(13, '0')
   const rand = randomBytes(2).toString('hex')
   const filename = `${stamp}-${rand}.json`
   const finalPath = join(dir, filename)
@@ -223,8 +249,10 @@ export async function persistFragment(
   })
   try {
     await chmod(tmpPath, STATE_FILE_MODE).catch(() => {})
+    written.add(finalPath) // before the file is there to be seen
     await rename(tmpPath, finalPath)
   } catch (err) {
+    written.delete(finalPath)
     await unlink(tmpPath).catch(() => {})
     throw err
   }
@@ -435,6 +463,36 @@ async function copyDirRecursive(src: string, dest: string): Promise<void> {
   await chmod(dest, STATE_DIR_MODE).catch(() => {})
 }
 
+/** The parts of an album among the names in its directory. */
+function partsOf(names: readonly string[]): string[] {
+  return names.filter((name) => name.endsWith('.json') && name !== META_FILENAME)
+}
+
+/** In dead-letter instead of an album that may not be kept: what it was, without
+ *  texts, captions, file names or the name of the sender. */
+async function writeMetadataOnly(stateDir: string, key: string, dest: string, parts: number): Promise<void> {
+  const meta = await readMeta(stateDir, key)
+  await mkdir(dest, { recursive: true, mode: STATE_DIR_MODE })
+  await writeFile(join(dest, META_FILENAME), JSON.stringify({
+    chatId: chatOf(key),
+    ...(meta !== null ? { senderId: meta.senderId, mediaGroupId: meta.mediaGroupId, kind: meta.kind, firstAt: meta.firstAt } : {}),
+    parts,
+  }), { encoding: 'utf8', mode: STATE_FILE_MODE })
+}
+
+/** The chat of a composite key. */
+function chatOf(key: string): string {
+  return key.slice(0, Math.max(0, key.indexOf(':')))
+}
+
+/** Moves the directory of an album to `dest`; not `whole`: only its metadata. */
+async function buryAlbum(stateDir: string, key: string, dest: string, whole: boolean): Promise<void> {
+  const src = albumDir(stateDir, key)
+  if (whole) return await moveDirSafely(src, dest)
+  await writeMetadataOnly(stateDir, key, dest, partsOf(await readdir(src)).length)
+  await dropAlbumDir(stateDir, key)
+}
+
 /**
  * Move a failed album's directory into `albums/dead-letter/{key}-{ts}/`.
  * Called when the flush callback errors. The operator can inspect or
@@ -449,6 +507,7 @@ export async function moveToAlbumDeadLetter(
   stateDir: string,
   key: string,
   reason: string,
+  whole = true,
 ): Promise<string | null> {
   const src = albumDir(stateDir, key)
   const dest = join(deadLetterDir(stateDir), `${basename(src)}-${Date.now()}`)
@@ -457,7 +516,7 @@ export async function moveToAlbumDeadLetter(
     mode: STATE_DIR_MODE,
   })
   try {
-    await moveDirSafely(src, dest)
+    await buryAlbum(stateDir, key, dest, whole)
     // Drop a `.reason` sidecar so operators can grep failure causes.
     const reasonPath = `${dest}.reason`
     await writeFile(reasonPath, reason, {
@@ -470,6 +529,47 @@ export async function moveToAlbumDeadLetter(
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
   }
+}
+
+/** Files of parts that this process wrote and has not cleared away yet. */
+const written = new Set<string>()
+
+/**
+ * After a flush: takes away the files of the portion that was handed over. A
+ * part that came during the hand-over belongs to the next portion and stays.
+ * What an earlier process left of the same album goes too: Telegram has sent
+ * those parts again, and the next start would hand them over once more. With `failure` the files go to dead-letter; not `whole`:
+ * only the metadata of the album does.
+ */
+export function settlePortion(
+  stateDir: string, key: string, files: readonly string[], failure?: string, whole = true,
+): Promise<void> {
+  const dir = albumDir(stateDir, key)
+  return inTurn(dir, async () => {
+    const mine = new Set(files.map((file) => basename(file)))
+    const names = await readdir(dir).catch((err: NodeJS.ErrnoException): string[] => {
+      if (err.code === 'ENOENT') return []
+      throw err // what is there cannot be told: nothing may be removed
+    })
+    const parts = partsOf(names)
+    if (mine.size > 0) for (const name of parts) if (!written.has(join(dir, name))) mine.add(name)
+    for (const name of mine) written.delete(join(dir, name))
+    if (parts.every((name) => mine.has(name))) {
+      if (failure === undefined) await dropAlbumDir(stateDir, key)
+      else await moveToAlbumDeadLetter(stateDir, key, failure, whole)
+      return
+    }
+    const dest = join(deadLetterDir(stateDir), `${key}-${Date.now()}`)
+    if (failure !== undefined && whole) {
+      await mkdir(dest, { recursive: true, mode: STATE_DIR_MODE })
+      await copyFile(join(dir, META_FILENAME), join(dest, META_FILENAME))
+      for (const name of mine) await rename(join(dir, name), join(dest, name))
+    } else {
+      if (failure !== undefined) await writeMetadataOnly(stateDir, key, dest, mine.size)
+      for (const name of mine) await rm(join(dir, name), { force: true })
+    }
+    if (failure !== undefined) await writeFile(`${dest}.reason`, failure, { encoding: 'utf8', mode: STATE_FILE_MODE })
+  })
 }
 
 /** Structured payload written alongside the dead-lettered album dir as
@@ -514,6 +614,7 @@ export async function moveToAlbumDeadLetterWithSidecar(
   stateDir: string,
   key: string,
   sidecar: RecoveryFailureSidecar,
+  whole = true,
 ): Promise<string | null> {
   const src = albumDir(stateDir, key)
   const dest = join(deadLetterDir(stateDir), `${basename(src)}-${Date.now()}`)
@@ -522,7 +623,7 @@ export async function moveToAlbumDeadLetterWithSidecar(
     mode: STATE_DIR_MODE,
   })
   try {
-    await moveDirSafely(src, dest)
+    await buryAlbum(stateDir, key, dest, whole)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
@@ -605,6 +706,10 @@ export async function recoverPendingAlbums<TFragment>(opts: {
    *  or an equivalent dispatch path). When omitted, fresh albums are
    *  skipped — the legacy behaviour, kept for tests/backwards-compat. */
   scheduleFlush?: (album: RecoveredAlbum<TFragment>, delayMs: number) => void
+  /** May this chat's album be kept whole in dead-letter? Default: any may. */
+  keepWhole?: (chatId: string) => boolean
+  /** What the log and the sidecars get of an error. Default: its text. */
+  errorText?: (err: unknown) => string
   /** Optional log surface for observability. */
   log?: {
     info?: (msg: string, ctx?: Record<string, unknown>) => void
@@ -619,6 +724,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
   const stateDir = opts.stateDir
   const graceMs = opts.graceMs ?? 30_000
   const now = opts.now ?? Date.now
+  const errorText = opts.errorText ?? ((err: unknown): string => (err instanceof Error ? err.message : String(err)))
   const pending = await listPendingAlbums(stateDir)
   let recovered = 0
   let deadLettered = 0
@@ -626,6 +732,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
   let scheduled = 0
 
   for (const entry of pending) {
+    const whole = opts.keepWhole?.(chatOf(entry.key)) ?? true
     if (entry.meta === null) {
       // Orphan dir with no meta — move to dead-letter so it doesn't
       // pile up forever. Operator can decide what to do.
@@ -633,6 +740,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
         stateDir,
         entry.key,
         'album dir lacks meta.json',
+        whole,
       ).catch(() => {})
       deadLettered++
       opts.log?.warn?.('album.recovery.orphan_dead_lettered', { key: entry.key })
@@ -663,12 +771,14 @@ export async function recoverPendingAlbums<TFragment>(opts: {
         fragmentCount: readResult.filesSeen.length,
         corruptFile: readResult.failure.file,
         errorType: readResult.failure.kind,
-        errorMessage: readResult.failure.error,
+        // The message of a parser quotes the file.
+        errorMessage: whole ? readResult.failure.error : readResult.failure.kind,
       }
       await moveToAlbumDeadLetterWithSidecar(
         stateDir,
         entry.key,
         sidecar,
+        whole,
       ).catch(() => {})
       deadLettered++
       opts.log?.warn?.('album.recovery.dead_letter', {
@@ -680,7 +790,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       })
       continue
     }
-    const fragments = readResult.fragments
+    const { fragments, files } = readResult
     if (fragments.length === 0) {
       // Meta present but no fragments (race: persistFragment crashed
       // between meta write and first fragment). Move to dead-letter to
@@ -689,6 +799,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
         stateDir,
         entry.key,
         'meta present but zero fragments',
+        whole,
       ).catch(() => {})
       deadLettered++
       opts.log?.warn?.('album.recovery.empty_dead_lettered', { key: entry.key })
@@ -701,7 +812,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       const window = opts.flushMs ?? graceMs
       const delayMs = Math.max(0, window - age)
       opts.scheduleFlush(
-        { key: entry.key, meta: entry.meta, fragments },
+        { key: entry.key, meta: entry.meta, fragments, files },
         delayMs,
       )
       scheduled++
@@ -715,7 +826,7 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       continue
     }
     try {
-      await opts.flush({ key: entry.key, meta: entry.meta, fragments })
+      await opts.flush({ key: entry.key, meta: entry.meta, fragments, files })
       await dropAlbumDir(stateDir, entry.key)
       recovered++
       opts.log?.info?.('album.recovery.flushed', {
@@ -728,12 +839,13 @@ export async function recoverPendingAlbums<TFragment>(opts: {
       await moveToAlbumDeadLetter(
         stateDir,
         entry.key,
-        err instanceof Error ? err.message : String(err),
+        errorText(err),
+        whole,
       ).catch(() => {})
       deadLettered++
       opts.log?.warn?.('album.recovery.flush_failed', {
         key: entry.key,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText(err),
       })
     }
   }

@@ -1114,3 +1114,56 @@ describe('live progress segment and OOB commands', () => {
     })
   }
 })
+
+// The live phrase opens with a question for the agent and with nothing else.
+describe('live phrase signals', () => {
+  const owner = 164795011
+  function rig(server?: ServerSpy['server']): { deps: HandlerDeps; statePaths: StatePaths; seen: string[] } {
+    const config = makeConfig({ allowed_user_ids: [owner], allowed_chat_ids: [owner] })
+    const { deps, statePaths } = makeDeps({ config, ...(server !== undefined ? { server } : {}) })
+    const seen: string[] = []
+    deps.livePhrase = {
+      onQuestion: (id, messageId) => { seen.push(`question ${id} ${messageId}`) },
+      onQuestionLost: (id, messageIds) => { seen.push(`lost ${id} ${messageIds.join()}`) },
+      finish: (id, reason) => { seen.push(`finish ${id} ${reason}`) },
+    }
+    return { deps, statePaths, seen }
+  }
+  const say = (text: string, from = owner): Context =>
+    makeCtx({ text, chatId: from, chatType: 'private', fromId: from })
+
+  test('text and media of the owner are questions, each with its message id', async () => {
+    const { deps, statePaths, seen } = rig()
+    try {
+      await handleInboundText(say('Что в отчёте?'), deps)
+      const media = makeMediaCtx({ kind: 'document', chatId: owner, chatType: 'private', fromId: owner })
+      Object.assign(media.message as object, { media_group_id: 'album-1', message_id: 43 })
+      await handleInboundDocument(media, deps)
+      expect(seen).toEqual([`question ${owner} 42`, `question ${owner} 43`])
+    } finally {
+      rmSync(statePaths.root, { recursive: true, force: true })
+    }
+  })
+
+  test('a stranger and a control command open nothing; /stop and /compact remove the line', async () => {
+    const { deps, statePaths, seen } = rig()
+    try {
+      await handleInboundText(say('привет', 999), deps)
+      for (const text of ['/help', '/status', '/stop', '/compact']) await handleInboundText(say(text), deps)
+      expect(seen).toEqual([`finish ${owner} stop`, `finish ${owner} compact`])
+    } finally {
+      rmSync(statePaths.root, { recursive: true, force: true })
+    }
+  })
+
+  test('a question the agent never got takes its line back', async () => {
+    const server = { notification: async () => { throw new Error('transport closed') } } as unknown as ServerSpy['server']
+    const { deps, statePaths, seen } = rig(server)
+    try {
+      await expect(handleInboundText(say('Что в отчёте?'), deps)).rejects.toThrow('channel notify failed')
+      expect(seen).toEqual([`question ${owner} 42`, `lost ${owner} 42`])
+    } finally {
+      rmSync(statePaths.root, { recursive: true, force: true })
+    }
+  })
+})

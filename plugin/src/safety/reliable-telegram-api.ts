@@ -52,6 +52,10 @@
 // try/catch: a delivered message must NEVER turn into a tool error because a
 // callback threw (fix-loop-1 #5).
 //
+// `once` (the live phrase): the call is made exactly one time and its error is
+// the caller's business. A repeat hidden in here could show the line after the
+// answer it was waiting for.
+//
 // ISOLATION: pass-through methods that never carry an owner reply
 // (setMessageReaction / sendChatAction / deleteMessage / downloadFile /
 // answerGuestQuery) are forwarded verbatim — no retry, no dead-letter — so
@@ -424,10 +428,11 @@ export function createReliableTelegramApi(
     async sendMessage(chatId, text, sendOpts: SendMessageOpts): Promise<{ message_id: number }> {
       // Strip the wrapper-only flag so it never travels downstream (the safe
       // wrapper spreads opts; grammY must never see a foreign field).
-      const { skipOutboundStamp, ...rest } = sendOpts
-      const res = await withRetry(
+      const { skipOutboundStamp, once, ...rest } = sendOpts
+      const send = (): Promise<{ message_id: number }> => raw.sendMessage(chatId, text, rest)
+      const res = once === true ? await send() : await withRetry(
         false,
-        () => raw.sendMessage(chatId, text, rest),
+        send,
         () => ({ method: 'sendMessage', chatId, body: text }),
         rest.background === true,
       )
@@ -496,12 +501,15 @@ export function createReliableTelegramApi(
       // a retry follows a delivered-but-unanswered first attempt — IS success.
       // NOT stamped as outbound: an edit does not ping and the pins re-edit
       // every tick — counting them would starve the heartbeat window forever.
+      const { once, ...rest } = editOpts
+      const edit = (): Promise<void> => raw.editMessageText(chatId, messageId, text, rest)
       try {
-        await withRetry(
+        if (once === true) await edit()
+        else await withRetry(
           true,
-          () => raw.editMessageText(chatId, messageId, text, editOpts),
+          edit,
           () => ({ method: 'editMessageText', chatId, body: text }),
-          editOpts.background === true,
+          rest.background === true,
         )
       } catch (err) {
         if (isNotModifiedError(err)) return

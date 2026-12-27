@@ -30,6 +30,7 @@ import type { Context } from 'grammy'
 
 import {
   handleInboundDocument,
+  resumeAlbums,
   sendAlbumNotification,
   type AlbumEntry,
   type HandlerDeps,
@@ -44,6 +45,7 @@ import {
   ensureAlbumsDir,
   persistFragment,
   readFragments,
+  readMeta,
   recoverPendingAlbums,
   type PersistedAlbumMeta,
   type RecoveredAlbum,
@@ -489,6 +491,26 @@ describe('Album fragment persistence (Bug #2)', () => {
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 
+  test('an album that failed names its own messages to the live phrase', async () => {
+    const clock = makeClock()
+    const { deps, statePaths } = makeDeps({
+      albumBuffer: makeBuffer(50, clock),
+      server: { notification: async (): Promise<void> => { throw new Error('mcp transport blew up') } },
+    })
+    const lost: Array<ReadonlyArray<number>> = []
+    deps.livePhrase = { onQuestion: () => {}, onQuestionLost: (_chat, ids) => { lost.push(ids) }, finish: () => {} }
+    for (const messageId of [1, 2]) {
+      await handleInboundDocument(
+        makeAlbumCtx({ chatId: 164795011, fromId: 164795011, messageId, mediaGroupId: 'late', fileId: `doc-${messageId}` }),
+        deps,
+      )
+    }
+    await clock.tick(60)
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(lost).toEqual([[1, 2]])
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
   test('router/flush failure moves the album dir to dead-letter', async () => {
     const clock = makeClock()
     const buffer = makeBuffer(50, clock)
@@ -529,6 +551,64 @@ describe('Album fragment persistence (Bug #2)', () => {
     const dl = readdirSync(join(statePaths.root, 'albums', 'dead-letter'))
     expect(dl.some((n) => n.startsWith(`${key}-`))).toBe(true)
 
+    rmSync(statePaths.root, { recursive: true, force: true })
+  })
+
+  test.each([['handed over', false], ['refused by the session', true]])(
+    'a portion that is %s takes away its own files only, not a part that came meanwhile', async (_name, fails) => {
+      const clock = makeClock()
+      const ends: Array<() => void> = []
+      const { deps, statePaths } = makeDeps({
+        albumBuffer: makeBuffer(50, clock),
+        server: {
+          notification: () => new Promise<void>((resolve, reject) => {
+            ends.push(fails ? () => reject(new Error('refused')) : resolve)
+          }),
+        },
+      })
+      const part = (messageId: number): Promise<void> => handleInboundDocument(makeAlbumCtx({
+        chatId: 164795011, fromId: 164795011, messageId, mediaGroupId: 'mg', fileId: `d${messageId}`,
+      }), deps)
+      const key = compositeAlbumKey('164795011', 'mg')
+      const settled = (): Promise<unknown> => new Promise((r) => setTimeout(r, 30))
+      const kept = async (at = key): Promise<unknown[]> =>
+        (await readFragments<AlbumEntry>(statePaths.root, at)).map((m) => m.messageId)
+      await part(1)
+      await part(2)
+      await clock.tick(60)
+      await part(3) // while the session still takes the first two
+      ends[0]!()
+      await settled()
+      expect(await kept()).toEqual([3])
+      expect(await readMeta(statePaths.root, key)).toMatchObject({ chatId: '164795011', mediaGroupId: 'mg' })
+      const dead = (): string[] => (fails ? readdirSync(join(statePaths.root, 'albums', 'dead-letter')) : [])
+        .filter((name) => !name.endsWith('.reason'))
+      expect(await Promise.all(dead().map((name) => kept(join('dead-letter', name))))).toEqual(fails ? [[1, 2]] : [])
+      await clock.tick(60)
+      ends[1]!()
+      await settled()
+      expect(existsSync(join(statePaths.root, 'albums', key))).toBe(false)
+      expect(dead().length).toBe(fails ? 2 : 0)
+      rmSync(statePaths.root, { recursive: true, force: true })
+    },
+  )
+
+  test('fragments written within one millisecond keep their order', async () => {
+    const statePaths = makeStatePaths()
+    const meta: PersistedAlbumMeta = {
+      chatId: '1', senderId: '1', user: 'u', mediaGroupId: 'mg', kind: 'document', firstAt: 0,
+    }
+    const now = Date.now
+    const frozen = now() + 60_000
+    Date.now = () => frozen
+    try {
+      for (let n = 0; n < 12; n++) await persistFragment(statePaths.root, 'k', meta, n)
+      // Asked for at once and never waited for: still one after another.
+      await Promise.all([12, 13, 14].map((n) => persistFragment(statePaths.root, 'k', meta, n)))
+    } finally {
+      Date.now = now
+    }
+    expect(await readFragments<number>(statePaths.root, 'k')).toEqual(Array.from({ length: 15 }, (_, n) => n))
     rmSync(statePaths.root, { recursive: true, force: true })
   })
 
@@ -1450,6 +1530,131 @@ describe('FIX-D M2 — recovery schedules fresh albums for delayed flush', () =>
     expect(existsSync(join(statePaths.root, 'albums', key))).toBe(false)
 
     rmSync(statePaths.root, { recursive: true, force: true })
+  })
+})
+
+test('an album that Telegram repeats after a restart leaves nothing of the earlier process', async () => {
+  const clock = makeClock()
+  const spy = makeServerSpy()
+  const { deps, statePaths } = makeDeps({ albumBuffer: makeBuffer(50, clock), server: spy.server })
+  const chat = 164795011
+  const part = (messageId: number): Promise<void> => handleInboundDocument(makeAlbumCtx({
+    chatId: chat, fromId: chat, messageId, mediaGroupId: 'mg', fileId: `doc${messageId}`,
+  }), deps)
+  await part(1)
+  const dir = join(statePaths.root, 'albums', compositeAlbumKey(String(chat), 'mg'))
+  const [mine] = readdirSync(dir).filter((name) => name !== 'meta.json')
+  writeFileSync(join(dir, '9999999999999-aaaa.json'), readFileSync(join(dir, mine!), 'utf8'))
+  await part(2)
+  await clock.tick(60)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  expect(spy.calls).toHaveLength(1)
+  expect(existsSync(dir)).toBe(false)
+  rmSync(statePaths.root, { recursive: true, force: true })
+})
+
+describe('with update_tap a failed album leaves no texts of others', () => {
+  const OWNER = 164795011
+  const ALLY = 164795012
+  const GROUP_ID = -1003784643974
+  const SECRETS = ['подпись', 'Имя', 'отчёт', 'причина']
+
+  function rig(tap = true) {
+    const clock = makeClock()
+    let printed = ''
+    const log = createLogger('test', {
+      stream: { write: (text: string) => { printed += text; return true } } as unknown as NodeJS.WritableStream,
+    })
+    const config = makeConfig({ owner_chat_ids: [OWNER], ...(tap ? { update_tap: { dir: '/none', max_files: 5 } } : {}) })
+    const fails = async (): Promise<never> => { throw new Error('причина: подпись') }
+    const { deps, statePaths } = makeDeps({
+      config, log, albumBuffer: makeBuffer(50, clock), server: { notification: fails },
+      policy: makeAlbumPolicy(), router: { dispatch: fails } as unknown as MultichatRouter,
+    })
+    const part = (chat: number, from: number): Promise<void> => {
+      const ctx = chat < 0
+        ? makeGroupAlbumCtx({ chatId: chat, fromId: from, messageId: 1, mediaGroupId: 'mg', fileId: 'отчёт', caption: '@canarybot подпись' })
+        : makeAlbumCtx({ chatId: chat, fromId: from, messageId: 1, mediaGroupId: 'mg', fileId: 'отчёт', caption: 'подпись' })
+      ctx.from!.first_name = 'Имя'
+      return handleInboundDocument(ctx, deps)
+    }
+    /** Names and texts of all that lies in dead-letter. */
+    const dead = (): string => {
+      const at = join(statePaths.root, 'albums', 'dead-letter')
+      return readdirSync(at, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+        .map((entry) => `${entry.name} ${readFileSync(join(entry.parentPath, entry.name), 'utf8')}`).join('\n')
+    }
+    const flushed = async (): Promise<void> => { await clock.tick(60); await new Promise((resolve) => setTimeout(resolve, 40)) }
+    const dirOf = (chat: number): string => join(statePaths.root, 'albums', compositeAlbumKey(String(chat), 'mg'))
+    return { deps, part, dead, flushed, dirOf, printed: () => printed, end: () => rmSync(statePaths.root, { recursive: true, force: true }) }
+  }
+
+  test.each([['a group', GROUP_ID, OWNER], ['another allowed user', ALLY, ALLY]])('%s: metadata only', async (_name, chat, from) => {
+    const r = rig()
+    await r.part(chat, from)
+    await r.flushed()
+    expect(existsSync(r.dirOf(chat))).toBe(false)
+    expect(JSON.parse(r.dead().match(/meta\.json (.*)/)![1]!)).toMatchObject({ chatId: String(chat), mediaGroupId: 'mg', kind: 'document', parts: 1 })
+    for (const secret of SECRETS) {
+      expect(r.dead()).not.toContain(secret)
+      expect(r.printed()).not.toContain(secret)
+    }
+    r.end()
+  })
+
+  test('the private chat of the owner stays whole, the log has codes', async () => {
+    const r = rig()
+    await r.part(OWNER, OWNER)
+    await r.flushed()
+    expect(r.dead()).toContain('подпись')
+    expect(r.printed()).toContain('album dispatch failed')
+    for (const secret of SECRETS) expect(r.printed()).not.toContain(secret)
+    r.end()
+  })
+
+  test('a part that came during the hand-over stays, whole', async () => {
+    const r = rig()
+    let refuse = (): void => {}
+    r.deps.router = { dispatch: () => new Promise((_, reject) => { refuse = () => reject(new Error('причина')) }) } as unknown as MultichatRouter
+    await r.part(GROUP_ID, OWNER)
+    await r.flushed()
+    await r.part(GROUP_ID, OWNER)
+    refuse()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(r.dead()).toContain('"parts":1')
+    expect(r.dead()).not.toContain('подпись')
+    expect((await readFragments<AlbumEntry>(join(r.dirOf(GROUP_ID), '..', '..'), compositeAlbumKey(String(GROUP_ID), 'mg')))[0]?.caption).toContain('подпись')
+    r.end()
+  })
+
+  test('recovery: a refused album, a broken part, no meta', async () => {
+    for (const spoil of ['refused', 'broken', 'no meta'] as const) {
+      const r = rig()
+      await r.part(GROUP_ID, OWNER)
+      r.deps.albumBuffer!.flushAll()
+      const dir = r.dirOf(GROUP_ID)
+      const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as PersistedAlbumMeta
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ ...meta, firstAt: 0 }))
+      if (spoil === 'broken') writeFileSync(join(dir, '9999999999999-ffff.json'), 'подпись')
+      if (spoil === 'no meta') rmSync(join(dir, 'meta.json'))
+      expect((await resumeAlbums(r.deps)).deadLettered).toBe(1)
+      expect(existsSync(dir)).toBe(false)
+      expect(r.dead()).toContain('"parts":')
+      for (const secret of SECRETS) {
+        expect(r.dead()).not.toContain(secret)
+        expect(r.printed()).not.toContain(secret)
+      }
+      r.end()
+    }
+  })
+
+  test('without the key all is kept and logged as before', async () => {
+    const r = rig(false)
+    await r.part(GROUP_ID, OWNER)
+    await r.flushed()
+    expect(r.dead()).toContain('подпись')
+    expect(r.printed()).toContain('причина')
+    r.end()
   })
 })
 

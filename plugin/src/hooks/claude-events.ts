@@ -6,7 +6,7 @@
 // from here — those are intentionally dropped before any string reaches
 // Telegram or our logs.
 
-import type { ClaudeHookPayload } from '../schemas.js'
+import type { ClaudeHookPayload, ClaudeLookupHook } from '../schemas.js'
 import {
   TodoWriteInputSchema,
   TaskCreateInputSchema,
@@ -238,6 +238,19 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
       return { kind: 'reasoning', ...chatIdProp, ...turnProp }
     case 'SessionStart':
       return { kind: 'session_start', ...chatIdProp }
+  }
+}
+
+/** The same event for a lookup, whose feeder sends no input and no result. */
+export function toLookupEvent(hook: ClaudeLookupHook): ToolStartEvent | ToolEndEvent {
+  return {
+    kind: hook.hook_event_name === 'PreToolUse' ? 'tool_start' : 'tool_end',
+    toolName: hook.tool_name,
+    toolInput: {},
+    toolUseId: hook.tool_use_id,
+    chatId: hook.chatId,
+    ...(hook.agent_id !== undefined && hook.agent_id !== '' ? { subagent: true as const } : {}),
+    ...(hook.prompt_id !== undefined && hook.prompt_id !== '' ? { turnId: hook.prompt_id } : {}),
   }
 }
 

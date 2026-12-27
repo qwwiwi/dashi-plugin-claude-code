@@ -118,6 +118,11 @@ export function truncateForTelegram(text: string): string {
 // How much of the cut-off part travels with the request.
 const CUT_TAIL_MAX = 2048
 
+// The route refuses a longer body (webhook/routes/fallback-reply.ts) and does
+// not look at a longer id (schemas.ts).
+const ROUTE_BODY_MAX_BYTES = 32 * 1024
+const PROMPT_ID_MAX = 256
+
 export interface FallbackBody {
   readonly text: string
   /** The start of what was cut off, for the server's masking. */
@@ -126,6 +131,17 @@ export interface FallbackBody {
   readonly cut_more?: boolean
   /** Names the turn, so a repeat of the same answer can be told from a new one. */
   readonly turn?: string
+}
+
+/**
+ * The body of the request. The id of the turn only serves the live phrase: it
+ * stays out when it is too long or when the answer would not fit with it.
+ */
+function requestBody(chatId: string, payload: FallbackBody, promptId: unknown): string {
+  const plain = JSON.stringify({ chat_id: chatId, ...payload })
+  if (typeof promptId !== 'string' || promptId === '' || promptId.length > PROMPT_ID_MAX) return plain
+  const named = JSON.stringify({ chat_id: chatId, ...payload, prompt_id: promptId })
+  return Buffer.byteLength(named) <= ROUTE_BODY_MAX_BYTES ? named : plain
 }
 
 /**
@@ -643,7 +659,7 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  * unparseable body, or any non-200 → return false (dedup NOT written → a repeat
  * Stop fire retries the send).
  */
-async function postFallback(config: FallbackConfig, chatId: string, payload: FallbackBody): Promise<boolean> {
+async function postFallback(config: FallbackConfig, body: string): Promise<boolean> {
   try {
     const response = await fetch(config.url, {
       method: 'POST',
@@ -651,22 +667,22 @@ async function postFallback(config: FallbackConfig, chatId: string, payload: Fal
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.token}`,
       },
-      body: JSON.stringify({ chat_id: chatId, ...payload }),
+      body,
       // Bound the wait: the route awaits a rate-limited sendMessage whose 429
       // backoff can otherwise hold the connection open, and a Stop hook must
       // not linger and delay session teardown.
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     })
     if (!response.ok) return false
-    let body: unknown
+    let answer: unknown
     try {
-      body = await response.json()
+      answer = await response.json()
     } catch {
       // Unparseable body on a 200 — cannot confirm the send → do NOT dedup.
       return false
     }
-    if (body === null || typeof body !== 'object') return false
-    return (body as Record<string, unknown>).status === 'sent'
+    if (answer === null || typeof answer !== 'object') return false
+    return (answer as Record<string, unknown>).status === 'sent'
   } catch {
     return false
   }
@@ -774,7 +790,8 @@ async function main(): Promise<void> {
   // rather than 400-dropping at the route's schema cap. The server masks the
   // text (it knows the configured secrets); see fallbackBody.
   const body = fallbackBody(text, [env.TELEGRAM_BOT_TOKEN ?? '', env.TELEGRAM_WEBHOOK_TOKEN ?? ''])
-  const ok = await postFallback(config as FallbackConfig, chatId, { ...body, turn: token })
+  // The turn as the other hooks name it: the live phrase removes its line only.
+  const ok = await postFallback(config as FallbackConfig, requestBody(chatId, { ...body, turn: token }, fields.prompt_id))
   if (ok && statePath) persistDedupState(statePath, next)
 }
 

@@ -25,6 +25,7 @@ import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { MultichatRouter } from '../router/multichat-router.js'
 import type { InboundMessage } from '../router/inbox-bridge.js'
 import { sendChannelNotification, type ChannelEvent } from '../channel/notify.js'
+import { errorForLog, mayKeepWhole } from '../safety/diagnostics.js'
 import { gateTelegramMessage, type GateInput } from './gate.js'
 import { isAddressedToBot } from './addressing.js'
 import {
@@ -72,9 +73,9 @@ import type { AskUserQuestionUi } from './ask-user-question.js'
 import { AlbumBuffer, type Album } from './album-buffer.js'
 import {
   compositeAlbumKey,
-  dropAlbumDir,
-  moveToAlbumDeadLetter,
   persistFragment,
+  recoverPendingAlbums,
+  settlePortion,
   type PersistedAlbumMeta,
 } from './album-persistence.js'
 import type { InboundWatcher } from './watcher.js'
@@ -115,6 +116,8 @@ export interface AlbumEntry {
    *  (those builds dropped unaddressed fragments at the gate, so anything
    *  on disk was addressed at the time). */
   addressedAtPush?: boolean
+  /** Where this fragment is kept until the album is handed over. Never on disk. */
+  file?: string
 }
 
 // Album-level dispatch deps. Subset of HandlerDeps used by sendAlbumNotification.
@@ -126,11 +129,19 @@ export interface AlbumDispatchDeps {
   telegramApi: TelegramApi
   botToken?: string
   statusManager?: StatusManager
+  livePhrase?: LivePhraseControl
   // Multichat router + policy. When both present, album flushes are
   // dispatched as a single InboundMessage (captions merged, media_paths
   // concatenated). Otherwise the legacy MCP notify path runs.
   router?: MultichatRouter
   policy?: MultichatPolicy
+}
+
+// What the inbound handlers need of the live phrase (status/live-phrase.ts).
+export interface LivePhraseControl {
+  onQuestion(chatId: string, messageId?: number): void
+  onQuestionLost(chatId: string, messageIds: ReadonlyArray<number>): void
+  finish(chatId: string, reason: string): void
 }
 
 export interface HandlerDeps {
@@ -177,6 +188,9 @@ export interface HandlerDeps {
   // Live message: told about every owner message (it closes the current
   // segment and arms the next one) and driven by the /live OOB command.
   liveProgress?: LiveProgressControl
+  // Live phrase: opened by an owner question; removed on /stop, /compact and
+  // when the question could not be delivered. Synchronous, never throws.
+  livePhrase?: LivePhraseControl
   // /card — the model-free status card service (undefined when the feature is
   // off). Structural, so handlers stay decoupled from the service module.
   statusWidget?: OobContext['statusWidget']
@@ -369,11 +383,12 @@ function noteOwnerMessageForLive(deps: HandlerDeps, chatId: string): void {
 function maybeBumpMirror(ctx: Context, deps: HandlerDeps): void {
   const hasMirror = deps.tmuxMirror?.bump !== undefined
   const hasHud = deps.contextHud !== undefined
-  if (!hasMirror && !hasHud && deps.liveProgress === undefined) return
+  if (!hasMirror && !hasHud && deps.liveProgress === undefined && deps.livePhrase === undefined) return
   if (!isSideEffectAllowed(ctx, deps.config, deps.policy)) return
   const chatNum = ctx.chat?.id
   if (chatNum === undefined) return
   const chatId = String(chatNum)
+  deps.livePhrase?.onQuestion(chatId, ctx.message?.message_id)
   noteOwnerMessageForLive(deps, chatId)
   if (!hasMirror && !hasHud) return
   // Sequence matters (status-pin wave, 2026-07-04): the pinned status card
@@ -668,8 +683,10 @@ async function gateAndNotify(
   }
 
   deps.log.info('inbound delivered', { kind, chat_id: decision.chatId })
-  const delivered = await sendChannelNotification(deps.server, event, deps.log)
+  const delivered = await sendChannelNotification(deps.server, event, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
+    const messageId = ctx.message?.message_id
+    if (messageId !== undefined) deps.livePhrase?.onQuestionLost(decision.chatId, [messageId])
     // Throw so the poller dead-letters this update AND advances offset (it
     // does that on every handler throw). We never want infinite redelivery
     // for a notify-transport failure — the channel may be torn down.
@@ -835,7 +852,7 @@ export async function handleGuestMessage(ctx: Context, deps: HandlerDeps): Promi
     chat_id: chatIdStr,
     pending: deps.guestQueries.pendingCount(),
   })
-  const delivered = await sendChannelNotification(deps.server, { content, meta }, deps.log)
+  const delivered = await sendChannelNotification(deps.server, { content, meta }, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
     throw new Error('channel notify failed — guest message dead-lettered')
   }
@@ -971,17 +988,6 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
-  const dispatchDeps: AlbumDispatchDeps = {
-    server: deps.server,
-    config: deps.config,
-    log: deps.log,
-    bot: deps.bot,
-    telegramApi: deps.telegramApi,
-    botToken: deps.botToken,
-    ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
-    ...(deps.router !== undefined ? { router: deps.router } : {}),
-    ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
-  }
   const chatIdAtPush = decision.chatId
   const senderIdAtPush = decision.senderId
   // Capture sender's display handle at push time — by the time the album
@@ -1014,73 +1020,18 @@ async function tryRouteToAlbumBuffer(
   }
   if (deps.statePaths?.root) {
     try {
-      await persistFragment(deps.statePaths.root, bufferKey, meta, entry)
+      entry.file = await persistFragment(deps.statePaths.root, bufferKey, meta, entry)
     } catch (err) {
       deps.log.warn('album persist failed (continuing in-memory only)', {
         kind,
         media_group_id: mgid,
         chat_id: chatIdAtPush,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorForLog(deps.config, err),
       })
     }
   }
 
-  deps.albumBuffer.push(bufferKey, entry, (album) => {
-    // Flush callback — dispatch once, then either drop the on-disk dir
-    // (success) or move it to dead-letter (failure inside dispatch).
-    // We fire-and-forget here because the buffer's timer is sync; the
-    // actual delivery / cleanup races the next inbound but cannot
-    // double-fire (the buffer entry is already deleted by the time
-    // this callback runs).
-    void (async () => {
-      // `flushOk` is true for either real dispatch OR intentional
-      // silent-drop (FIX-D B1: unaddressed group album, FIX-D M1:
-      // wiring misconfig). Both are non-errors → drop the on-disk
-      // dir. Only a thrown exception escalates to dead-letter.
-      let flushOk = true
-      try {
-        await sendAlbumNotification(
-          album,
-          {
-            chatId: chatIdAtPush,
-            senderId: senderIdAtPush,
-            user: userAtPush,
-            mediaGroupId: mgid,
-            kind,
-          },
-          dispatchDeps,
-        )
-      } catch (err) {
-        flushOk = false
-        deps.log.warn('album dispatch failed — moving to dead-letter', {
-          kind,
-          media_group_id: mgid,
-          chat_id: chatIdAtPush,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-      if (!deps.statePaths?.root) return
-      if (flushOk) {
-        await dropAlbumDir(deps.statePaths.root, bufferKey).catch((rmErr: unknown) => {
-          deps.log.warn('album cleanup failed (dir lingers; harmless)', {
-            key: bufferKey,
-            error: rmErr instanceof Error ? rmErr.message : String(rmErr),
-          })
-        })
-      } else {
-        await moveToAlbumDeadLetter(
-          deps.statePaths.root,
-          bufferKey,
-          'sendAlbumNotification threw during flush',
-        ).catch((dlErr: unknown) => {
-          deps.log.warn('album dead-letter move failed', {
-            key: bufferKey,
-            error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-          })
-        })
-      }
-    })()
-  })
+  deps.albumBuffer.push(bufferKey, entry, (album) => void handOverAlbum(album, bufferKey, meta, deps))
   deps.log.debug('album buffered', {
     kind,
     media_group_id: mgid,
@@ -1088,6 +1039,73 @@ async function tryRouteToAlbumBuffer(
     buffer_key: bufferKey,
   })
   return true
+}
+
+function albumDispatchDeps(deps: HandlerDeps): AlbumDispatchDeps {
+  return {
+    server: deps.server,
+    config: deps.config,
+    log: deps.log,
+    bot: deps.bot,
+    telegramApi: deps.telegramApi,
+    botToken: deps.botToken,
+    ...(deps.statusManager !== undefined ? { statusManager: deps.statusManager } : {}),
+    ...(deps.livePhrase !== undefined ? { livePhrase: deps.livePhrase } : {}),
+    ...(deps.router !== undefined ? { router: deps.router } : {}),
+    ...(deps.policy !== undefined ? { policy: deps.policy } : {}),
+  }
+}
+
+// Flush callback of the buffer: dispatch once, then either drop the files of
+// the portion (success) or move them to dead-letter (failure inside dispatch).
+// Nobody waits for it, the buffer's timer is sync; it cannot double-fire, the
+// buffer entry is already deleted by the time it runs.
+async function handOverAlbum(
+  album: Album<AlbumEntry>, bufferKey: string, meta: PersistedAlbumMeta, deps: HandlerDeps,
+): Promise<void> {
+  // No failure covers both a real dispatch and an intentional silent drop
+  // (FIX-D B1: unaddressed group album, FIX-D M1: wiring misconfig). Only a
+  // thrown exception escalates to dead-letter.
+  let failure: string | undefined
+  try {
+    await sendAlbumNotification(album, meta, albumDispatchDeps(deps))
+  } catch (err) {
+    failure = 'sendAlbumNotification threw during flush'
+    deps.log.warn('album dispatch failed — moving to dead-letter', {
+      kind: meta.kind,
+      media_group_id: meta.mediaGroupId,
+      chat_id: meta.chatId,
+      error: errorForLog(deps.config, err),
+    })
+  }
+  if (!deps.statePaths?.root) return
+  const files = album.messages.flatMap((m) => m.file ?? [])
+  await settlePortion(deps.statePaths.root, bufferKey, files, failure, mayKeepWhole(deps.config, meta.chatId)).catch((err: unknown) => {
+    deps.log.warn(failure === undefined ? 'album cleanup failed (dir lingers; harmless)' : 'album dead-letter move failed', {
+      key: bufferKey,
+      error: errorForLog(deps.config, err),
+    })
+  })
+}
+
+/**
+ * The albums an earlier process left on the disk. Runs before the poller starts.
+ * Those older than the grace period go out now, a fresh one waits for the next
+ * start: to send it here safely one has to know which parts were handed over.
+ */
+export async function resumeAlbums(deps: HandlerDeps): ReturnType<typeof recoverPendingAlbums> {
+  return await recoverPendingAlbums<AlbumEntry>({
+    stateDir: deps.statePaths.root,
+    log: deps.log,
+    keepWhole: (chatId) => mayKeepWhole(deps.config, chatId),
+    errorText: (err) => errorForLog(deps.config, err),
+    flush: async ({ meta, fragments }) => {
+      await sendAlbumNotification(
+        { mediaGroupId: meta.mediaGroupId, messages: fragments, firstAt: meta.firstAt, lastAt: meta.firstAt },
+        meta, albumDispatchDeps(deps),
+      )
+    },
+  })
 }
 
 /** Outcome of {@link sendAlbumNotification}. The flush wrapper uses it
@@ -1261,8 +1279,13 @@ export async function sendAlbumNotification(
     media_group_id: ids.mediaGroupId,
     album_size: album.messages.length,
   })
-  const delivered = await sendChannelNotification(deps.server, event, deps.log)
+  const delivered = await sendChannelNotification(deps.server, event, deps.log, (err) => errorForLog(deps.config, err))
   if (!delivered) {
+    // The items of this album only: a newer question keeps its line.
+    deps.livePhrase?.onQuestionLost(
+      ids.chatId,
+      album.messages.flatMap((m) => (m.messageId !== undefined ? [m.messageId] : [])),
+    )
     // Bug #2 (TASK-4): throw so the caller dead-letters the on-disk
     // album dir. Pre-fix this logged "content lost"; now persistence
     // gives us a recovery path.
@@ -1427,6 +1450,8 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       if (!displayControl || deps.config.live_progress?.with_mirror !== true) {
         noteOwnerMessageForLive(deps, chatId)
       }
+      // Both interrupt the running turn, and an interrupted turn sends no Stop hook.
+      if (parsed.name === 'stop' || parsed.name === 'compact') deps.livePhrase?.finish(chatId, parsed.name)
       const result = await handleOobCommand(parsed, oobCtx)
       await executeOobResult(result, oobCtx, deps.server)
       return

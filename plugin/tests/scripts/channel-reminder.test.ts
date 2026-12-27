@@ -263,7 +263,7 @@ describe('autonomyReminder (registry injection)', () => {
     const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
     writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }), 'utf8')
     const env = { CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir, TOV_REMINDER_ENABLED: 'no' }
-    const line = liveStepsReminder(env)
+    const line = await liveStepsReminder(env)
     expect(line).toContain('description')
     expect(line).toContain('«Проверить состояние сервера»')
     expect(line!.split('\n')).toHaveLength(1)
@@ -271,21 +271,108 @@ describe('autonomyReminder (registry injection)', () => {
 
     // Switched off at runtime by /live off: the line goes away.
     writeFileSyncNode(joinNode(dir, 'live-progress.json'), JSON.stringify({ switched_off: true }), 'utf8')
-    expect(liveStepsReminder(env)).toBeUndefined()
+    expect(await liveStepsReminder(env)).toBeUndefined()
     rmSyncNode(dir, { recursive: true, force: true })
   })
 
-  test('live message off, a group chat, no state dir or a broken config → no line, no throw', () => {
+  // The live phrase stands instead of the live message: nobody sees the steps.
+  describe('next to the live phrase', () => {
+    const OWNER = 164795011
+    const on = {
+      live_progress: { enabled: true },
+      live_phrase: { enabled: true },
+      allowed_user_ids: [OWNER],
+      allowed_chat_ids: [OWNER],
+    }
+    async function lineWith(
+      config: Record<string, unknown>,
+      opts: { file?: string; dotenv?: string; policy?: string } = {},
+    ): Promise<string | undefined> {
+      const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-phrase-'))
+      const file = joinNode(dir, opts.file ?? 'config.json')
+      writeFileSyncNode(file, JSON.stringify(config), 'utf8')
+      if (opts.dotenv !== undefined) writeFileSyncNode(joinNode(dir, '.env'), opts.dotenv, 'utf8')
+      if (opts.policy !== undefined) writeFileSyncNode(joinNode(dir, 'policy.yaml'), opts.policy, 'utf8')
+      try {
+        return await liveStepsReminder({
+          CHAT_ID: String(OWNER),
+          TELEGRAM_STATE_DIR: dir,
+          CLAUDE_PROJECT_DIR: dir,
+          CLAUDE_WORKSPACE_DIR: dir,
+          ...(opts.file !== undefined ? { TELEGRAM_CONFIG_FILE: file } : {}),
+        })
+      } finally {
+        rmSyncNode(dir, { recursive: true, force: true })
+      }
+    }
+
+    test('the chat has the phrase → no line about the steps', async () => {
+      expect(await lineWith(on)).toBeUndefined()
+    })
+
+    test('the config file the plugin was told to read counts', async () => {
+      expect(await lineWith(on, { file: 'other.json' })).toBeUndefined()
+    })
+
+    test('a config file named only in the .env of the plugin counts, for both switches', async () => {
+      const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-dotenv-'))
+      const env = { CHAT_ID: String(OWNER), TELEGRAM_STATE_DIR: dir, CLAUDE_PROJECT_DIR: dir, CLAUDE_WORKSPACE_DIR: dir }
+      const named = (config: unknown): void => writeFileSyncNode(joinNode(dir, 'other.json'), JSON.stringify(config), 'utf8')
+      try {
+        writeFileSyncNode(joinNode(dir, '.env'), 'TELEGRAM_CONFIG_FILE=other.json\n', 'utf8')
+        named({ ...on, live_phrase: { enabled: false } })
+        expect(await liveStepsReminder(env)).toContain('description')
+        writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ ...on, live_phrase: { enabled: false } }), 'utf8')
+        named(on)
+        expect(await liveStepsReminder(env)).toBeUndefined()
+      } finally {
+        rmSyncNode(dir, { recursive: true, force: true })
+      }
+    })
+
+    test('the owner named in the .env of the plugin counts', async () => {
+      const { allowed_user_ids: _u, allowed_chat_ids: _c, ...rest } = on
+      expect(await lineWith(rest, { dotenv: `TELEGRAM_ALLOWED_USER_IDS=${OWNER}\n` })).toBeUndefined()
+    })
+
+    test('switched on, but not for this chat → the steps are visible, the line stays', async () => {
+      // Two people and no named owner: the plugin gives the phrase to nobody.
+      expect(await lineWith({ ...on, allowed_user_ids: [OWNER, 702], allowed_chat_ids: [OWNER, 702] })).toContain('description')
+      // The phrase belongs to another chat.
+      expect(await lineWith({ ...on, allowed_user_ids: [702, OWNER], owner_chat_ids: [702], allowed_chat_ids: [OWNER, 702] }))
+        .toContain('description')
+    })
+
+    test('a chat policy with streaming off gives the chat no phrase', async () => {
+      // JSON is YAML too.
+      const policy = (streaming: string): string => JSON.stringify({
+        version: 1,
+        allowlist: { chats: [String(OWNER)], users: [String(OWNER)] },
+        mention_allowlist: [],
+        chats: {
+          [OWNER]: {
+            mode: 'private', streaming, tmux_mirror: false, edit_message_progress: false, delivery: 'final_only',
+            persona_file: 'p.md', handoff_file: 'h.md', system_reminder: '',
+          },
+        },
+      })
+      const multichat = { ...on, multichat: { enabled: true, policy_path: 'policy.yaml' } }
+      expect(await lineWith(multichat, { policy: policy('off') })).toContain('description')
+      expect(await lineWith(multichat, { policy: policy('progress') })).toBeUndefined()
+    })
+  })
+
+  test('live message off, a group chat, no state dir or a broken config → no line, no throw', async () => {
     const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-live-'))
-    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
     writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: false } }), 'utf8')
-    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
     writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }), 'utf8')
-    expect(liveStepsReminder({ CHAT_ID: '-100123', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
-    expect(liveStepsReminder({ CHAT_ID: '164795011' })).toBeUndefined()
-    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir, TELEGRAM_LIVE_PROGRESS: '0' })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '-100123', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '164795011' })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir, TELEGRAM_LIVE_PROGRESS: '0' })).toBeUndefined()
     writeFileSyncNode(joinNode(dir, 'config.json'), '{broken', 'utf8')
-    expect(liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
+    expect(await liveStepsReminder({ CHAT_ID: '164795011', TELEGRAM_STATE_DIR: dir })).toBeUndefined()
     rmSyncNode(dir, { recursive: true, force: true })
   })
 

@@ -8,6 +8,7 @@ import { join } from 'path'
 import { z } from 'zod'
 
 import { DEFAULT_GUEST_COLLAPSE_THRESHOLD } from './format/guest-layout.js'
+import { configFilePath } from './preboot-env.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // AppConfig — the merged, validated runtime config.
@@ -34,6 +35,23 @@ export const MultichatConfigSchema = z.object({
   workspace_dir: z.string().optional(),
 })
 export type MultichatConfig = z.infer<typeof MultichatConfigSchema>
+
+// One character on screen that is a picture: an emoji, a flag or a keycap.
+function isOneEmoji(text: string): boolean {
+  const characters = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)]
+  return characters.length === 1
+    && /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u.test(text)
+}
+
+// One state of the live phrase line. Everything is optional: a missing phrase
+// is the Russian default, a missing id means the phrase stands without an icon.
+// The id has 19 digits, more than a JSON number holds, hence a string.
+const LivePhraseStateSchema = z.object({
+  phrase: z.string().trim().min(1).max(64).regex(/^[^\r\n]*$/, 'live_phrase: a phrase is one line').optional(),
+  custom_emoji_id: z.string().regex(/^\d{1,32}$/, 'live_phrase: custom_emoji_id is a string of digits, in quotes').optional(),
+  // The ordinary emoji the icon is attached to (the Bot API wants one).
+  fallback: z.string().max(32).refine(isOneEmoji, 'live_phrase: fallback is one emoji and nothing else').optional(),
+}).optional()
 
 export const AppConfigSchema = z.object({
   // The bot this installation belongs to; the poller refuses to start when
@@ -492,9 +510,39 @@ export const AppConfigSchema = z.object({
     fold_min_sec: z.number().int().nonnegative().default(30),
     with_mirror: z.boolean().default(false),
   }).optional(),
+  // Live phrase: while an answer is prepared the owner's private chat shows one
+  // short line, «icon + phrase», that follows the real step and disappears with
+  // the answer (status/live-phrase.ts). Default OFF. OPTIONAL block (no
+  // `.default({})`), like `live_progress`. Where it is on, the status bubble,
+  // the live message, the progress card and the task mirror stay silent.
+  //   min_edit_interval_ms: the shortest gap between two edits; it grows with
+  //     the number of edits in the last hour (flood control).
+  //   ttl_ms: a line with no event for this long is removed.
+  live_phrase: z.object({
+    enabled: z.boolean().default(false),
+    min_edit_interval_ms: z.number().int().min(2000).default(2000),
+    ttl_ms: z.number().int().min(10_000).default(600_000),
+    states: z.object({
+      thinking: LivePhraseStateSchema,
+      reading: LivePhraseStateSchema,
+      searching: LivePhraseStateSchema,
+      editing: LivePhraseStateSchema,
+      command: LivePhraseStateSchema,
+      writing: LivePhraseStateSchema,
+    }).default({}),
+  }).optional(),
+  // Updates of groups and channels as files for another program on this
+  // machine, see telegram/update-tap.ts. No key: nothing is written, and
+  // Telegram is asked for the same updates as ever. A block that makes no sense
+  // names no folder: the tap stays off and says so, the channel runs.
+  update_tap: z.object({
+    dir: z.string(),
+    max_files: z.number().int().positive(),
+  }).optional().catch({ dir: '', max_files: 1 }),
 })
 export type AppConfig = z.infer<typeof AppConfigSchema>
 export type LiveProgressConfig = NonNullable<AppConfig['live_progress']>
+export type LivePhraseConfig = NonNullable<AppConfig['live_phrase']>
 
 // The live message settings with defaults applied (the block is optional).
 export function resolveLiveProgressConfig(config: AppConfig): LiveProgressConfig {
@@ -665,17 +713,6 @@ function parseCsvChatIds(csv: string): Array<number | string> {
     ids.push(n)
   }
   return ids
-}
-
-/**
- * The config.json loadConfig reads: TELEGRAM_CONFIG_FILE, else
- * <TELEGRAM_STATE_DIR or the default state dir>/config.json. Relative paths
- * resolve against the process cwd (the launch workspace for the channel).
- */
-export function configFilePath(env: { TELEGRAM_STATE_DIR?: string | undefined, TELEGRAM_CONFIG_FILE?: string | undefined }): string {
-  const stateRoot = env.TELEGRAM_STATE_DIR
-    ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
-  return env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
@@ -881,7 +918,7 @@ export function getStatePaths(_config: AppConfig, env: RuntimeEnv): StatePaths {
   return {
     root,
     env: join(root, '.env'),
-    config: env.TELEGRAM_CONFIG_FILE ?? join(root, 'config.json'),
+    config: configFilePath(env),
     // M4 (PLAN.md alignment): the persisted allowlist file is `allowlist.json`.
     // Earlier code used `access.json` (inherited from the official plugin).
     // The boot path in server.ts performs a one-shot migration of any stale

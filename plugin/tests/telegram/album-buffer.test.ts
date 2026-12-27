@@ -258,4 +258,47 @@ describe('AlbumBuffer', () => {
     const { buffer } = makeBuffer()
     expect(buffer.flush('never-existed')).toBeNull()
   })
+
+  test('while it is held the silence does not count; afterwards the rest of it does', () => {
+    const { buffer, clock, flushed } = makeBuffer(2000)
+    buffer.push('mg', { id: 1, caption: '' }, (a) => flushed.push(a))
+    clock.tick(1500)
+    const release = buffer.hold()
+    clock.tick(5000)
+    expect(flushed).toHaveLength(0)
+    release()
+    clock.tick(499)
+    expect(flushed).toHaveLength(0)
+    clock.tick(1)
+    expect(flushed.map((a) => a.messages.length)).toEqual([1])
+  })
+
+  test('a part that comes while it is held starts the silence anew, a flushed album stays away', () => {
+    const { buffer, clock, flushed } = makeBuffer(2000)
+    buffer.push('mg', { id: 1, caption: '' }, (a) => flushed.push(a))
+    buffer.push('gone', { id: 9, caption: '' }, (a) => flushed.push(a))
+    const release = buffer.hold()
+    clock.tick(100)
+    buffer.push('mg', { id: 2, caption: '' }, (a) => flushed.push(a))
+    buffer.flush('gone')
+    release()
+    clock.tick(1999)
+    expect(flushed).toHaveLength(0)
+    clock.tick(10_000)
+    expect(flushed.map((a) => a.messages.map((m) => m.id))).toEqual([[1, 2]])
+  })
+
+  test('however often it is held, only the time between counts', () => {
+    const { buffer, clock, flushed } = makeBuffer(2000)
+    buffer.push('mg', { id: 1, caption: '' }, (a) => flushed.push(a))
+    for (let round = 0; round < 19; round++) {
+      clock.tick(100)
+      const release = buffer.hold()
+      clock.tick(1000)
+      release()
+    }
+    expect(flushed).toHaveLength(0)
+    clock.tick(100)
+    expect(flushed).toHaveLength(1)
+  })
 })

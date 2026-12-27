@@ -631,6 +631,19 @@ describe('/live command', () => {
       },
     })
 
+  test('/live with the live phrase on says what stands instead and switches nothing', async () => {
+    let switched = false
+    const liveProgress: NonNullable<OobContext['liveProgress']> = {
+      status: () => ({ configured: true, switchedOn: true, active: false, replacedByPhrase: true }),
+      eligibleChat: () => true,
+      onOwnerMessage() {},
+      setRuntimeEnabled() { switched = true },
+    }
+    const res = await handleOobCommand(parseOobCommand('/live on')!, makeCtx({ config: withBlock(true), liveProgress }))
+    expect(res.replyToTelegram!.text).toContain('живая строка')
+    expect(switched).toBe(false)
+  })
+
   test('/live parses and is offered in the command menu', async () => {
     expect(parseOobCommand('/live off')!.name).toBe('live')
     expect(parseOobCommand('/live off')!.args).toBe('off')

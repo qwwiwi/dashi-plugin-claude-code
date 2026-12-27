@@ -106,7 +106,7 @@ export async function readJsonBody<T>(
   res: ServerResponse,
   log: Logger,
   cap: number,
-  schema: z.ZodType<T>,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
   routeLabel: string,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
   const lenHeader = req.headers['content-length']

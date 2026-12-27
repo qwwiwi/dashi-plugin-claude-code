@@ -139,7 +139,11 @@ export async function handleFallbackReply(
     return
   }
 
-  const send = (): Promise<DeliveryStatus> => deliver(deps, sendMessage, payload)
+  // Asked now, before the send waits for anything: what comes later is a new
+  // question. Called only by a part Telegram took in this request, never by the
+  // memory of an earlier one.
+  const answered = deps.livePhrase?.answer(payload.chat_id, { turnId: payload.prompt_id })
+  const send = (): Promise<DeliveryStatus> => deliver(deps, sendMessage, payload, answered)
   // A request that names no turn cannot be told from a new answer: it is sent.
   const status =
     payload.turn !== undefined ? await oneAtATime(`${payload.chat_id}\u0000${payload.turn}`, send) : await send()
@@ -153,6 +157,7 @@ async function deliver(
   deps: WebhookDeps,
   sendMessage: NonNullable<WebhookDeps['sendMessage']>,
   payload: FallbackReplyRouteRequest,
+  answered: (() => void) | undefined,
 ): Promise<DeliveryStatus> {
   const { config, log, statePaths } = deps
 
@@ -246,6 +251,7 @@ async function deliver(
         await sendMessage(payload.chat_id, htmlChunkToPlain(chunk))
       }
       delivered++
+      answered?.()
     }
     if (key !== undefined && delivered > 0) rememberDelivery(key, delivered, true)
   } catch (err) {

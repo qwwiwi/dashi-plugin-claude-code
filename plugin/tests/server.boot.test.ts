@@ -139,6 +139,48 @@ describe('pinned card refresh at channel startup', () => {
   })
 })
 
+describe('live phrase recovery at channel startup', () => {
+  test('runs once, after Telegram named the bot and before anything can ask for a line', () => {
+    const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+    expect(source.match(/livePhrase\.recover\(/g)?.length).toBe(1)
+    const at = source.indexOf('livePhrase.recover(botIdentity.id)')
+    expect(at).toBeGreaterThan(source.indexOf('await bot.init()'))
+    expect(at).toBeLessThan(source.indexOf('await startWebhookServer('))
+  })
+
+  test('the journal is written by the holder of the bot only, and with the key it holds the bot to the end', () => {
+    const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+    expect(source).toContain('holdsBot: () => tokenLock.held(statePaths),')
+    expect(source).toContain('const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true')
+  })
+})
+
+test('album recovery in server.ts is that of the handlers, before the poller starts', () => {
+  const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+  const at = source.indexOf('await resumeAlbums(handlerDeps)')
+  expect(at).toBeGreaterThan(0)
+  expect(at).toBeLessThan(source.indexOf('await poller!.start()'))
+})
+
+describe('update tap in server.ts', () => {
+  const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+
+  test('starts only with the key and goes to the poller together with the albums', () => {
+    expect(source).toContain('config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined')
+    expect(source).toContain('...(updateTap !== undefined ? { tap: updateTap, albums: albumBuffer } : {})')
+    expect(source.match(/startUpdateTap\(/g)?.length).toBe(1)
+  })
+
+  test('with the key the process lock is given up at the exit only, and the next process waits for it', () => {
+    expect(source).toContain('acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0)')
+    const shutdown = source.slice(source.indexOf('function shutdown()'), source.indexOf("process.stdin.on('end', shutdown)"))
+    expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(2)
+    expect(shutdown).toContain('if (!holdsBotToExit) tokenLock.release(statePaths)')
+    expect(shutdown).toMatch(/const exit = \(\): void => \{\s+tokenLock\.release\(statePaths\)\s+process\.exit\(0\)\s+\}\s+setTimeout\(exit, 2000\)/)
+    expect(shutdown).toMatch(/steps: \[stopPoller, [^\]]*\],\s+stopBot: \(\) => bot\.stop\(\),\s+exit,/)
+  })
+})
+
 // ─────────────────────────────────────────────────────────────────────
 // M3 — policy path is the EXACT file path, not a dir hint.
 //

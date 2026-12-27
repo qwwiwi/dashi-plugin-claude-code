@@ -15,7 +15,7 @@ import {
   type ServerResult,
 } from '@modelcontextprotocol/sdk/types.js'
 import { Bot } from 'grammy'
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs'
 import { execSync } from 'child_process'
 import { join } from 'path'
 
@@ -63,6 +63,7 @@ import { richDeliveryAllowed } from './format/rich.js'
 import { redactSecrets } from './safety/redact.js'
 import { StatusManager } from './status/status-manager.js'
 import { ProgressReporter } from './status/progress-reporter.js'
+import { LivePhrase } from './status/live-phrase.js'
 import { LiveProgress, mirrorOptionsForLive, selectMirrorChat, startMirrorUnlessLive } from './status/live-progress.js'
 import { TaskMirror } from './status/task-mirror.js'
 import { TmuxMirror } from './status/tmux-mirror.js'
@@ -104,7 +105,8 @@ import {
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
-import { TelegramPoller, tokenLock } from './telegram/poller.js'
+import { errorForLog } from './safety/diagnostics.js'
+import { TelegramPoller, acquireTokenLock, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { botCommands } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
@@ -124,17 +126,15 @@ import {
   handleInboundVideo,
   handleInboundVideoNote,
   handleInboundVoice,
-  sendAlbumNotification,
+  resumeAlbums,
   type AlbumEntry,
   type HandlerDeps,
 } from './telegram/handlers.js'
 import { pickVoiceEnv, voiceSecrets } from './telegram/media.js'
 import { GuestQueryRegistry } from './telegram/guest-queries.js'
 import { AlbumBuffer } from './telegram/album-buffer.js'
-import {
-  ensureAlbumsDir,
-  recoverPendingAlbums,
-} from './telegram/album-persistence.js'
+import { startUpdateTap } from './telegram/update-tap.js'
+import { ensureAlbumsDir } from './telegram/album-persistence.js'
 import type { BotIdentity } from './prompt/build.js'
 
 const INSTRUCTIONS_TEMPLATE = [
@@ -387,7 +387,11 @@ if (config.multichat.enabled) {
 
 mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 
-if (!tokenLock.acquire(statePaths)) {
+// The poller with update_tap and the journal of the live phrase are written until
+// the process has stopped (2 s at most): with either, the lock is kept as long,
+// and the next process waits for it.
+const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true
+if (!(await acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
   // holder. Both calls are pure reads, no side effects, no signals.
@@ -485,6 +489,19 @@ const mcp = new Server(
   },
 )
 
+// Live phrase: one line «icon + phrase» in the owner's private chat while an
+// answer is prepared. Off by default (`live_phrase` in the config).
+const livePhrase = new LivePhrase({
+  telegramApi,
+  config,
+  log,
+  policy: multichatPolicy ?? null,
+  stateFile: join(statePaths.root, 'live-phrase.json'),
+  holdsBot: () => tokenLock.held(statePaths),
+})
+// Where the live phrase is on, no other surface shows the same work.
+const muted = (chatId: string): boolean => livePhrase.owns(chatId)
+
 // T11: StatusManager owns the transient "Печатает.../Думает.../🔧 tool"
 // message we edit while Claude is composing a reply. The handler opens it
 // on inbound delivery; the reply tool closes it on successful send.
@@ -504,6 +521,7 @@ const statusManager = new StatusManager({
   config,
   log,
   policy: multichatPolicy ?? null,
+  muted,
 })
 
 // SessionInfoStore — records the latest transcript_path + model observed from
@@ -588,6 +606,7 @@ const liveProgress = new LiveProgress({
   stateFile: join(statePaths.root, 'live-progress.json'),
   // The masking of ordinary replies: patterns plus the exact values of our secrets.
   redact: (text) => redactSecrets(text, apiSecrets),
+  muted,
 })
 // With the feature off the plugin starts exactly as it did without it: no
 // recovery run (recoverOrphans also refuses on its own).
@@ -598,13 +617,13 @@ if (resolveLiveProgressConfig(config).enabled) {
     })
   })
 }
-const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress })
+const progressReporter = new ProgressReporter({ telegramApi, config, log, live: liveProgress, muted })
 
 // TaskMirror (PR-A2, 2026-05-20) — third rolling Telegram message per chat
 // showing Claude's TodoWrite milestones. Independent of the two surfaces
 // above; uses the same safe-wrapped telegramApi so every text/edit goes
 // through redact + HTML validation before leaving the process.
-const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePaths.root })
+const taskMirror = new TaskMirror({ telegramApi, config, log, stateDir: statePaths.root, muted })
 
 // TmuxMirror (2026-05-20) — read-only mirror of the agent's terminal pane
 // into ONE rolling Telegram message. Default-OFF in config; the owner
@@ -802,6 +821,7 @@ const toolDeps: ToolDeps = {
   telegramApi,
   log,
   statusManager,
+  livePhrase,
   // M1 Rich Messages: the reply tool reads richLatch.sendDisabled to skip
   // rich attempts once a capability error has latched it off.
   richLatch,
@@ -1431,6 +1451,7 @@ const handlerDeps: HandlerDeps = {
   ...(tmuxMirror !== null ? { tmuxMirror } : {}),
   // Live message: owner-message signal and the /live switch.
   liveProgress,
+  livePhrase,
   ...(statusWidget !== undefined ? { statusWidget } : {}),
   // Status pin (2026-07-04): re-anchor the pinned card on every inbound owner
   // message, sequenced before the tmux-mirror bump inside handlers.ts.
@@ -1519,6 +1540,8 @@ function shutdown(): void {
   for (const chatId of statusManager.activeChatIds()) {
     void statusManager.cancel(chatId, 'shutdown')
   }
+  // Removes the line on screen; awaited below, at most 1.5 s.
+  const stopPhrase = livePhrase.stop()
 
   // Multichat: stop the router's outbox loops and pool watchdog. tmux
   // sessions are deliberately left alive across plugin restarts — they
@@ -1555,22 +1578,21 @@ function shutdown(): void {
     log.warn('album drain failed', { error: err instanceof Error ? err.message : String(err) })
   }
 
-  try {
-    if (parseInt(readFileSync(statePaths.pid, 'utf8'), 10) === process.pid) {
-      rmSync(statePaths.pid)
-    }
-  } catch {
-    // pid file may already be gone.
+  // The next process must not begin while this one still writes its state.
+  if (!holdsBotToExit) tokenLock.release(statePaths)
+  const exit = (): void => {
+    tokenLock.release(statePaths)
+    process.exit(0)
   }
-  setTimeout(() => process.exit(0), 2000)
+  setTimeout(exit, 2000)
   const stopPoller = poller ? poller.stop() : Promise.resolve()
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
   // Pending questions die with the process; take their reply prompts along.
   const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
+    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts],
     stopBot: () => bot.stop(),
-    exit: () => process.exit(0),
+    exit,
   })
 }
 process.stdin.on('end', shutdown)
@@ -1618,6 +1640,11 @@ try {
   throw err
 }
 
+// A line left on screen by an earlier process, also with the feature off. Only
+// now is it known which bot this is, and only its own lines may be deleted. No
+// state file (the feature was never on) means no call.
+livePhrase.recover(botIdentity.id)
+
 // Prompts an earlier run could not delete. Never rejects.
 void askUserQuestionUi.releaseEarlierPrompts()
 
@@ -1638,6 +1665,7 @@ try {
     contextHud,
     progressReporter,
     liveHooks: liveProgress,
+    livePhrase,
     taskMirror,
     ...(taskRealityMirror !== undefined ? { taskRealityMirror } : {}),
     ...(dialogWatch !== undefined
@@ -1687,11 +1715,15 @@ try {
 // which dispatches to the bot.on(...) handlers registered above.
 // ─────────────────────────────────────────────────────────────────────
 
+// Updates of chats for another program on this machine (config.update_tap).
+const updateTap = config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined
+
 poller = new TelegramPoller({
   bot,
   config,
   statePaths,
   log,
+  ...(updateTap !== undefined ? { tap: updateTap, albums: albumBuffer } : {}),
   onUpdate: async (update) => {
     await bot.handleUpdate(update)
   },
@@ -1745,47 +1777,10 @@ void (async () => {
   }
 
   try {
-    const stats = await recoverPendingAlbums<AlbumEntry>({
-      stateDir: statePaths.root,
-      log,
-      flush: async ({ meta, fragments }) => {
-        // Synthesize an in-memory Album from disk fragments and run it
-        // through the same dispatch path live flushes use. The shape
-        // matches AlbumBuffer's Album<TMessage> contract.
-        const albumPayload = {
-          mediaGroupId: meta.mediaGroupId,
-          messages: fragments,
-          firstAt: meta.firstAt,
-          lastAt: meta.firstAt,
-        }
-        await sendAlbumNotification(
-          albumPayload,
-          {
-            chatId: meta.chatId,
-            senderId: meta.senderId,
-            user: meta.user,
-            mediaGroupId: meta.mediaGroupId,
-            kind: meta.kind,
-          },
-          {
-            server: mcp,
-            config,
-            log,
-            bot: botIdentity,
-            telegramApi,
-            botToken: env.TELEGRAM_BOT_TOKEN,
-            statusManager,
-            ...(multichatRouter !== undefined ? { router: multichatRouter } : {}),
-            ...(multichatPolicy !== undefined ? { policy: multichatPolicy } : {}),
-          },
-        )
-      },
-    })
+    const stats = await resumeAlbums(handlerDeps)
     log.info('album recovery completed', stats)
   } catch (err) {
-    log.warn('album recovery failed (continuing)', {
-      error: err instanceof Error ? err.message : String(err),
-    })
+    log.warn('album recovery failed (continuing)', { error: errorForLog(config, err) })
   }
 
   // Redraw the card pinned by the previous process (silent edit, never a new

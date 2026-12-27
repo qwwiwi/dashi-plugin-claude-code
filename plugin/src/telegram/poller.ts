@@ -30,8 +30,12 @@ import type { Update } from 'grammy/types'
 
 import type { AppConfig, StatePaths } from '../config.js'
 import type { Logger } from '../log.js'
+import { errorCode, errorForLog, mayKeepWhole } from '../safety/diagnostics.js'
 import { TelegramUpdateSchema } from '../schemas.js'
-import { readUpdateOffset, writeDeadLetter, writeUpdateOffset } from '../state/store.js'
+import {
+  readHandedTo, readUpdateOffset, writeDeadLetter, writeHandedTo, writeUpdateOffset,
+} from '../state/store.js'
+import type { UpdateTap } from './update-tap.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // Public types
@@ -61,6 +65,11 @@ export interface PollerDeps {
   statePaths: StatePaths
   log: Logger
   onUpdate: (update: Update) => Promise<void>
+  // Leaves updates of chats as files for another program. Absent unless
+  // config.update_tap is set and its folder is safe.
+  tap?: UpdateTap
+  // Whose timers stand still while the poller waits for the tap.
+  albums?: { hold(): () => void }
 }
 
 export interface PollResult {
@@ -127,6 +136,8 @@ const ALLOWED_UPDATES: ReadonlyArray<Exclude<keyof Update, 'update_id'>> = [
   // handler itself is only registered when config.guest_mode.enabled.
   'guest_message',
 ]
+// Who added the bot to a chat, or put it out: only the reader of the tap asks.
+const ALLOWED_WITH_TAP: typeof ALLOWED_UPDATES = [...ALLOWED_UPDATES, 'my_chat_member']
 
 // ─────────────────────────────────────────────────────────────────────
 // Token lock: bot.pid file with PID liveness check.
@@ -134,6 +145,8 @@ const ALLOWED_UPDATES: ReadonlyArray<Exclude<keyof Update, 'update_id'>> = [
 
 export interface TokenLock {
   acquire(statePaths: StatePaths): boolean
+  /** Does this process hold it right now? */
+  held(statePaths: StatePaths): boolean
   release(statePaths: StatePaths): void
 }
 
@@ -277,6 +290,10 @@ export const tokenLock: TokenLock = {
     return acquireWithHooks(statePaths, realHooks)
   },
 
+  held(statePaths: StatePaths): boolean {
+    return realHooks.readPidFile(statePaths.pid) === process.pid
+  },
+
   release(statePaths: StatePaths): void {
     try {
       const raw = readFileSync(statePaths.pid, 'utf8').trim()
@@ -291,6 +308,15 @@ export const tokenLock: TokenLock = {
       // Unreadable for another reason -- swallow; release is best-effort.
     }
   },
+}
+
+/** Like tokenLock.acquire(), but waits for a former process that is just ending. */
+export async function acquireTokenLock(statePaths: StatePaths, waitMs: number): Promise<boolean> {
+  for (const until = performance.now() + waitMs; ;) {
+    if (tokenLock.acquire(statePaths)) return true
+    if (performance.now() >= until) return false
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -418,6 +444,26 @@ function validateUpdate(
   return { ok: false, error: parsed.error.message, update_id: probedId }
 }
 
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null
+}
+
+/**
+ * What dead-letter may keep of an update: all of it when `whole` says so of its
+ * private chat, otherwise what it is and where it came from.
+ */
+function withoutTexts(update: unknown, whole: (chatId: number) => boolean): unknown {
+  if (!isObj(update)) return { kind: typeof update }
+  const kind = Object.keys(update).find((key) => key !== 'update_id' && isObj(update[key]))
+  const event = kind === undefined ? undefined : update[kind]
+  if (!isObj(event)) return { update_id: Number(update.update_id) }
+  const message = isObj(event.message) ? event.message : event // a press carries its message
+  const chat = isObj(message.chat) ? message.chat : {}
+  const from = isObj(event.from) ? event.from : {}
+  if (chat.type === 'private' && typeof chat.id === 'number' && chat.id === from.id && whole(chat.id)) return update
+  return { update_id: Number(update.update_id), kind, chat_id: Number(chat.id) }
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -448,6 +494,13 @@ export class TelegramPoller {
   // The getUpdates call in flight and the waiters it is a proof for.
   private request: { readonly ctl: AbortController; readonly serves: ReadonlyArray<ProofWaiter> } | undefined
   private offset: number | undefined
+  // With the tap `offset` runs ahead of the disk until the batch is safe; this
+  // is what the disk says.
+  private savedOffset: number | undefined
+  // Updates from the saved offset up to this were handed over by a process that
+  // died before it could save the offset. Only the first round can bring them
+  // again; a number below the offset is a new one (Telegram may begin anew).
+  private handedTo: number | undefined
   private readonly stopCtl = new AbortController()
   private runningLoop: Promise<void> | undefined
 
@@ -461,7 +514,8 @@ export class TelegramPoller {
     },
   ) {
     this.deps = deps
-    this.offset = readUpdateOffset(deps.statePaths)
+    this.offset = this.savedOffset = readUpdateOffset(deps.statePaths)
+    if (deps.config.update_tap !== undefined) this.handedTo = readHandedTo(deps.statePaths, this.offset)
     this.sleepFn = overrides?.sleep ?? sleep
     // Default: real grammY API. Test seam: override.
     this.getUpdates = overrides?.getUpdates
@@ -544,6 +598,64 @@ export class TelegramPoller {
     })
   }
 
+  private allowedUpdates(): typeof ALLOWED_UPDATES {
+    return this.deps.tap === undefined ? ALLOWED_UPDATES : ALLOWED_WITH_TAP
+  }
+
+  private wasHanded(updateId: number): boolean {
+    return this.handedTo !== undefined && updateId < this.handedTo && updateId >= (this.savedOffset ?? 0)
+  }
+
+  /** An update is handled. With the tap the offset waits for finishRound(). */
+  private advance(updateId: number): void {
+    const again = this.wasHanded(updateId)
+    this.offset = updateId + 1
+    if (this.deps.tap === undefined) {
+      writeUpdateOffset(this.deps.statePaths, this.offset)
+    } else if (!again) {
+      try {
+        writeHandedTo(this.deps.statePaths, this.savedOffset, this.offset)
+      } catch {
+        // It only matters after a crash. A batch must not be cut short here:
+        // the next request would confirm updates the tap still writes.
+        this.deps.log.warn('what was handed over could not be noted')
+      }
+    }
+  }
+
+  /**
+   * Before the next request confirms a round to Telegram: the files of the tap
+   * come first. The updates are handled by now, and the tap has a limit.
+   */
+  private async finishRound(): Promise<void> {
+    this.handedTo = undefined
+    const { tap, albums } = this.deps
+    if (tap === undefined) return
+    const release = tap.busy ? albums?.hold() : undefined
+    await tap.done()
+    release?.()
+    if (this.offset === undefined || this.offset === this.savedOffset) return
+    writeUpdateOffset(this.deps.statePaths, this.offset)
+    this.savedOffset = this.offset
+  }
+
+  /** Logs an update that failed and keeps it in dead-letter. */
+  private putAside(message: string, update: unknown, updateId: number | undefined, err: unknown, prefix = ''): void {
+    const { config, log, statePaths } = this.deps
+    let error = err instanceof Error ? err.message : String(err)
+    let kept = update
+    if (config.update_tap !== undefined) {
+      kept = withoutTexts(update, (chatId) => mayKeepWhole(config, chatId))
+      if (kept !== update) error = errorCode(err)
+    }
+    log.error(message, { update_id: updateId, error: errorForLog(config, err) })
+    try {
+      writeDeadLetter(statePaths, 'updates', { update: kept, error: `${prefix}${error}` })
+    } catch (dlErr) {
+      log.error('dead-letter write failed', { error: errorForLog(config, dlErr) })
+    }
+  }
+
   /**
    * Signal the loop to exit. Safe to call multiple times. Returns when
    * the loop has actually stopped.
@@ -554,6 +666,8 @@ export class TelegramPoller {
       this.stopCtl.abort()
     }
     for (const waiter of [...this.proofWaiters]) waiter.finish(false)
+    // The next process waits for this one: do not sit out the long poll.
+    if (this.deps.tap !== undefined) this.request?.ctl.abort()
     if (this.runningLoop) {
       try {
         await this.runningLoop
@@ -569,16 +683,15 @@ export class TelegramPoller {
    * loop) is responsible for that.
    */
   async pollOnce(): Promise<PollResult> {
-    const { log } = this.deps
-
     const getUpdatesParams: {
       offset?: number
       timeout: number
       allowed_updates: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
-    } = { timeout: 0, allowed_updates: ALLOWED_UPDATES }
+    } = { timeout: 0, allowed_updates: this.allowedUpdates() }
     if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
     const updates = await this.getUpdates(getUpdatesParams)
+    this.deps.tap?.take(updates)
 
     let handled = 0
     let errors = 0
@@ -586,51 +699,24 @@ export class TelegramPoller {
       const v = validateUpdate(update)
       if (!v.ok) {
         errors++
-        log.error('update failed Zod validation — dead-letter, advancing offset', {
-          update_id: v.update_id,
-          error: v.error,
-        })
-        try {
-          writeDeadLetter(this.deps.statePaths, 'updates', {
-            update,
-            error: `invalid update schema: ${v.error}`,
-          })
-        } catch (dlErr) {
-          log.error('dead-letter write failed', {
-            error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-          })
-        }
+        this.putAside('update failed Zod validation — dead-letter, advancing offset', update, v.update_id, v.error, 'invalid update schema: ')
         if (v.update_id !== undefined) {
-          this.offset = v.update_id + 1
-          writeUpdateOffset(this.deps.statePaths, this.offset)
+          this.advance(v.update_id)
         }
         continue
       }
       try {
-        await this.deps.onUpdate(update as Update)
+        if (!this.wasHanded(v.update_id)) await this.deps.onUpdate(update as Update)
         handled++
       } catch (err) {
         errors++
-        log.error('update handler threw — writing to dead-letter, advancing offset', {
-          update_id: v.update_id,
-          error: err instanceof Error ? err.message : String(err),
-        })
-        try {
-          writeDeadLetter(this.deps.statePaths, 'updates', {
-            update,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        } catch (dlErr) {
-          log.error('dead-letter write failed', {
-            error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-          })
-        }
+        this.putAside('update handler threw — writing to dead-letter, advancing offset', update, v.update_id, err)
       }
       // ALWAYS advance offset, even on handler error. Otherwise a single
       // bad update poisons the queue forever.
-      this.offset = v.update_id + 1
-      writeUpdateOffset(this.deps.statePaths, this.offset)
+      this.advance(v.update_id)
     }
+    await this.finishRound()
 
     return { handled, errors, offsetAfter: this.offset }
   }
@@ -660,7 +746,7 @@ export class TelegramPoller {
           allowed_updates: ReadonlyArray<Exclude<keyof Update, 'update_id'>>
         } = {
           timeout: serves.length > 0 ? 0 : LONG_POLL_TIMEOUT_SEC,
-          allowed_updates: ALLOWED_UPDATES,
+          allowed_updates: this.allowedUpdates(),
         }
         if (this.offset !== undefined) getUpdatesParams.offset = this.offset
 
@@ -677,57 +763,31 @@ export class TelegramPoller {
         conflict401Counter = 0
         unauthorizedCounter = 0
         floodCounter = 0
+        this.deps.tap?.take(updates)
 
         for (const update of updates as unknown[]) {
           if (this.stopping) break
           const v = validateUpdate(update)
           if (!v.ok) {
             this.lostUpdates++
-            log.error('update failed Zod validation — dead-letter, advancing offset', {
-              update_id: v.update_id,
-              error: v.error,
-            })
-            try {
-              writeDeadLetter(this.deps.statePaths, 'updates', {
-                update,
-                error: `invalid update schema: ${v.error}`,
-              })
-            } catch (dlErr) {
-              log.error('dead-letter write failed', {
-                error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-              })
-            }
+            this.putAside('update failed Zod validation — dead-letter, advancing offset', update, v.update_id, v.error, 'invalid update schema: ')
             if (v.update_id !== undefined) {
-              this.offset = v.update_id + 1
-              writeUpdateOffset(this.deps.statePaths, this.offset)
+              this.advance(v.update_id)
             }
             continue
           }
           try {
-            await this.deps.onUpdate(update as Update)
+            if (!this.wasHanded(v.update_id)) await this.deps.onUpdate(update as Update)
           } catch (err) {
             this.lostUpdates++
-            log.error('handler error — dead-letter, advancing offset', {
-              update_id: v.update_id,
-              error: err instanceof Error ? err.message : String(err),
-            })
-            try {
-              writeDeadLetter(this.deps.statePaths, 'updates', {
-                update,
-                error: err instanceof Error ? err.message : String(err),
-              })
-            } catch (dlErr) {
-              log.error('dead-letter write failed', {
-                error: dlErr instanceof Error ? dlErr.message : String(dlErr),
-              })
-            }
+            this.putAside('handler error — dead-letter, advancing offset', update, v.update_id, err)
           }
-          this.offset = v.update_id + 1
-          writeUpdateOffset(this.deps.statePaths, this.offset)
+          this.advance(v.update_id)
         }
         if (!this.stopping && updates.length < FULL_BATCH) {
           for (const waiter of serves) waiter.finish(true)
         }
+        await this.finishRound()
       } catch (err) {
         if (this.stopping) return
         // Our own cut of the long poll, not a failure: the short round is next.
@@ -739,6 +799,7 @@ export class TelegramPoller {
           conflict401Counter++
           // Whoever else reads the queue may have taken a press with it.
           this.lostUpdates++
+          this.deps.tap?.end('another program asks for the updates')
           if (conflict401Counter >= MAX_409_ATTEMPTS) {
             log.error('409 Conflict persists — another poller owns the token; giving up', {
               attempts: conflict401Counter,

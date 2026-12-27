@@ -167,6 +167,9 @@ export interface StatusManagerDeps {
   // chat had `streaming: 'progress'` (codex review 2026-05-27,
   // CRITICAL #1 / HIGH #9).
   policy?: MultichatPolicy | null
+  // True for a chat that has the live phrase (status/live-phrase.ts): this
+  // surface shows nothing new there. Absent = never.
+  muted?: (chatId: string) => boolean
 }
 
 // Internal mirror of StatusHandle without the `readonly` modifiers — we
@@ -320,6 +323,7 @@ export class StatusManager {
   // chatId)` against the TARGET chat — we never memoise the answer at
   // construction time, because the manager is shared across all chats.
   private readonly policy: MultichatPolicy | null
+  private readonly muted: (chatId: string) => boolean
 
   constructor(deps: StatusManagerDeps) {
     this.telegramApi = deps.telegramApi
@@ -335,6 +339,7 @@ export class StatusManager {
     this.blockedChats = new Map()
     this.lastBlockedPruneAt = 0
     this.policy = deps.policy ?? null
+    this.muted = deps.muted ?? (() => false)
   }
 
   // Record a 403/forbidden Telegram failure for a chat. Future start()
@@ -411,7 +416,7 @@ export class StatusManager {
   // bails out on this signal so a misconfigured public group never
   // sees rolling progress, tool calls, or `sendChatAction` pulses.
   private isStreamingAllowed(chatId: string): boolean {
-    return shouldStreamForChat(this.policy, chatId)
+    return !this.muted(chatId) && shouldStreamForChat(this.policy, chatId)
   }
 
   isActive(chatId: string): boolean {

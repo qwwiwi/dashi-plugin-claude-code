@@ -730,3 +730,60 @@ describe('resolveAskGuardMode', () => {
     expect(resolveAskGuardMode(cfg)).toBe('advisory')
   })
 })
+
+describe('live_phrase config', () => {
+  const load = (section: unknown): ReturnType<typeof loadConfig> => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_phrase: section }))
+    return loadConfig(env())
+  }
+
+  test('absent section stays absent; an empty one is off', () => {
+    expect(loadConfig(env()).live_phrase).toBeUndefined()
+    expect(load({}).live_phrase).toEqual({ enabled: false, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {} })
+  })
+
+  test('phrases and icons per state', () => {
+    const states = { thinking: { phrase: 'Соображаю', custom_emoji_id: '5368324170671202286', fallback: '🤔' }, command: {} }
+    expect(load({ enabled: true, states }).live_phrase?.states).toEqual(states)
+  })
+
+  test('a fallback is one emoji, however many code points it takes', () => {
+    for (const fallback of ['✍', '✍️', '🤔', '👨‍👩‍👧‍👦', '👍🏽', '🇰🇿', '1️⃣']) {
+      expect(load({ states: { thinking: { fallback } } }).live_phrase?.states.thinking).toEqual({ fallback })
+    }
+  })
+
+  test('what cannot work is refused', () => {
+    for (const bad of [
+      { min_edit_interval_ms: 1000 },
+      { states: { thinking: { phrase: '' } } },
+      { states: { thinking: { phrase: 'две\nстроки' } } },
+      { states: { thinking: { custom_emoji_id: 5368324170671202286 } } },
+      { states: { thinking: { custom_emoji_id: 'abc' } } },
+      ...['', 'a', '1', '🤔🤔', '🤔 ', '🤔\n', '🤔\nтекст', 'текст', '🤔!'].map((fallback) => ({ states: { thinking: { fallback } } })),
+    ]) {
+      expect(() => load(bad)).toThrow()
+    }
+  })
+})
+
+describe('update_tap', () => {
+  const load = (block?: unknown) => {
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify(block === undefined ? {} : { update_tap: block }))
+    return loadConfig(env())
+  }
+
+  test('is not in the config unless it was set', () => {
+    expect('update_tap' in load()).toBe(false)
+  })
+
+  test('is taken as it is', () => {
+    expect(load({ dir: '/a', max_files: 5 }).update_tap).toEqual({ dir: '/a', max_files: 5 })
+  })
+
+  test('a block that makes no sense never stops the channel: it names no folder, so the tap stays off', () => {
+    for (const block of ['x', null, {}, { dir: 1, max_files: 5 }, { dir: '/a', max_files: 0 }]) {
+      expect(load(block).update_tap).toEqual({ dir: '', max_files: 1 })
+    }
+  })
+})

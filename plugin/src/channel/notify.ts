@@ -58,6 +58,8 @@ export async function sendChannelNotification(
   server: Server,
   event: ChannelEvent,
   log: Logger,
+  // What the log gets of an error (safety/diagnostics.ts).
+  errorText: (err: unknown) => string = (err) => (err instanceof Error ? err.message : String(err)),
 ): Promise<boolean> {
   try {
     await server.notification({
@@ -69,9 +71,7 @@ export async function sendChannelNotification(
     })
     return true
   } catch (err) {
-    log.error('channel notification failed', {
-      error: err instanceof Error ? err.message : String(err),
-    })
+    log.error('channel notification failed', { error: errorText(err) })
     return false
   }
 }
