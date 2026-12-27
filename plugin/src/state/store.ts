@@ -71,16 +71,20 @@ export function readUpdateOffset(paths: StatePaths): number | undefined {
  * appears if rename fails" enforces this).
  */
 export function writeUpdateOffset(paths: StatePaths, offset: number): void {
+  replaceOffsetFile(paths, paths.updateOffset, String(offset))
+}
+
+function replaceOffsetFile(paths: StatePaths, target: string, text: string): void {
   const tmp = join(paths.root, `update-offset.tmp.${process.pid}.${Date.now()}`)
   const fd = openSync(tmp, 'w', 0o600)
   try {
-    writeSync(fd, String(offset))
+    writeSync(fd, text)
     fsyncSync(fd)
   } finally {
     closeSync(fd)
   }
   try {
-    renameSync(tmp, paths.updateOffset)
+    renameSync(tmp, target)
   } catch (err) {
     // Cleanup tmp on rename failure — test asserts no `update-offset.tmp.*`
     // strays remain in root.
@@ -90,6 +94,25 @@ export function writeUpdateOffset(paths: StatePaths, offset: number): void {
       // best-effort
     }
     throw err
+  }
+}
+
+/**
+ * With config.update_tap the offset waits for the disk of the tap, while the
+ * updates are handed over at once. «N M»: above the offset N, all updates below
+ * M are handed over. It says nothing about any other offset.
+ */
+export function writeHandedTo(paths: StatePaths, offset: number | undefined, handedTo: number): void {
+  replaceOffsetFile(paths, `${paths.updateOffset}.handed`, `${offset ?? 'none'} ${handedTo}`)
+}
+
+export function readHandedTo(paths: StatePaths, offset: number | undefined): number | undefined {
+  try {
+    const [of, to] = readFileSync(`${paths.updateOffset}.handed`, 'utf8').split(' ')
+    const handedTo = Number(to)
+    return of === String(offset ?? 'none') && Number.isInteger(handedTo) ? handedTo : undefined
+  } catch {
+    return undefined // none, or not readable: the start goes on without it
   }
 }
 

@@ -34,6 +34,20 @@ retroactively marks the state of `main` on 2026-06-14.
   `live_phrase.enabled` is set: run it again after switching the key. For `Read|Grep|Glob`
   the hook sends the event, the tool name and ids only, never a path, query or content.
   Without the key the registered hooks are the same as before. See `plugin/docs/live-phrase.md`.
+- `update_tap` (off by default): updates of groups and channels, and `my_chat_member`,
+  as files for another program on this machine, one file per batch of `getUpdates`.
+  Any loss or doubt begins a new epoch, which tells the reader to ask for consent anew.
+  Of a private chat with a stranger only id, name and login are written, of the owner's
+  nothing. Without the key the calls, files and offset are those of 1.7.2.
+- With the key only: what was handed to the session is noted apart from the offset
+  (`update-offset.handed`), so it does not come twice after a crash; `bot.pid` is kept
+  until the process ends and the next one waits up to 5 s for it; dead-letter and log
+  have no texts or names, except for the private chat of an allowed user.
+
+### Fixed
+- Clearing away an album that was handed over (or refused) no longer takes the files of
+  parts that came during the hand-over.
+- Album fragments written within the same millisecond keep their order on disk.
 
 ## [1.7.2] — 2026-12-26
 
