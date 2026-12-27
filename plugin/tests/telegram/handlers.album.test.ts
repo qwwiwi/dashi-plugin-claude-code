@@ -1533,6 +1533,26 @@ describe('FIX-D M2 — recovery schedules fresh albums for delayed flush', () =>
   })
 })
 
+test('an album that Telegram repeats after a restart leaves nothing of the earlier process', async () => {
+  const clock = makeClock()
+  const spy = makeServerSpy()
+  const { deps, statePaths } = makeDeps({ albumBuffer: makeBuffer(50, clock), server: spy.server })
+  const chat = 164795011
+  const part = (messageId: number): Promise<void> => handleInboundDocument(makeAlbumCtx({
+    chatId: chat, fromId: chat, messageId, mediaGroupId: 'mg', fileId: `doc${messageId}`,
+  }), deps)
+  await part(1)
+  const dir = join(statePaths.root, 'albums', compositeAlbumKey(String(chat), 'mg'))
+  const [mine] = readdirSync(dir).filter((name) => name !== 'meta.json')
+  writeFileSync(join(dir, '1700000000000-aaaa.json'), readFileSync(join(dir, mine!), 'utf8'))
+  await part(2)
+  await clock.tick(60)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  expect(spy.calls).toHaveLength(1)
+  expect(existsSync(dir)).toBe(false)
+  rmSync(statePaths.root, { recursive: true, force: true })
+})
+
 describe('with update_tap a failed album leaves no texts of others', () => {
   const OWNER = 164795011
   const ALLY = 164795012

@@ -529,10 +529,14 @@ export async function moveToAlbumDeadLetter(
   }
 }
 
+/** Parts with an older stamp were written by an earlier process. */
+const BORN = Date.now()
+
 /**
- * After a flush: takes away the files of the portion that was handed over, and
- * of nothing else. A part that came during the hand-over belongs to the next
- * portion and stays. With `failure` the files go to dead-letter; not `whole`:
+ * After a flush: takes away the files of the portion that was handed over. A
+ * part that came during the hand-over belongs to the next portion and stays.
+ * What an earlier process left of the same album goes too: Telegram has sent
+ * those parts again, and the next start would hand them over once more. With `failure` the files go to dead-letter; not `whole`:
  * only the metadata of the album does.
  */
 export function settlePortion(
@@ -545,7 +549,9 @@ export function settlePortion(
       if (err.code === 'ENOENT') return []
       throw err // what is there cannot be told: nothing may be removed
     })
-    if (partsOf(names).every((name) => mine.has(name))) {
+    const parts = partsOf(names)
+    if (mine.size > 0) for (const name of parts) if (Number.parseInt(name, 10) < BORN) mine.add(name)
+    if (parts.every((name) => mine.has(name))) {
       if (failure === undefined) await dropAlbumDir(stateDir, key)
       else await moveToAlbumDeadLetter(stateDir, key, failure, whole)
       return
