@@ -51,6 +51,7 @@ function makeStubApi(): { api: TelegramApi; calls: SentCall[] } {
     async deleteMessage(_chatId, _messageId) {},
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery(guestQueryId, text, opts) {
       calls.push({ method: 'answerGuestQuery', chatId: guestQueryId, text, opts })
     },

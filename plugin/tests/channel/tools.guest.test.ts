@@ -128,6 +128,7 @@ function makeStubApi(opts: { failures?: Error[] } = {}): {
     deleteMessage: noop as unknown as TelegramApi['deleteMessage'],
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: async (guestQueryId, text, guestOpts) => {
       const failure = failures.shift()
       if (failure) throw failure
@@ -216,6 +217,7 @@ function makeDownloadApi(): { api: TelegramApi; downloadCalls: string[] } {
     deleteMessage: noop as unknown as TelegramApi['deleteMessage'],
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: noop as unknown as TelegramApi['answerGuestQuery'],
   }
   return { api, downloadCalls }

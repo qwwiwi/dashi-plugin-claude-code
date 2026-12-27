@@ -25,6 +25,7 @@ import type {
   ChatAction,
   DownloadResult,
   EditOpts,
+  EditPhotoOpts,
   InlineKeyboardLike,
   SendDocumentOpts,
   SendMessageOpts,
@@ -352,6 +353,14 @@ export function createSafeTelegramApi(
         safeOpts.caption = redactSecrets(safeOpts.caption, extraSecrets)
       }
       return raw.sendPhoto(chatId, filePath, safeOpts)
+    },
+
+    async editPhoto(chatId: string, messageId: number, filePath: string, opts: EditPhotoOpts): Promise<void> {
+      const safeOpts: EditPhotoOpts = { ...opts }
+      if (typeof safeOpts.caption === 'string') {
+        safeOpts.caption = redactSecrets(safeOpts.caption, extraSecrets)
+      }
+      return raw.editPhoto(chatId, messageId, filePath, safeOpts)
     },
 
     async downloadFile(fileId: string, destDir: string): Promise<DownloadResult> {

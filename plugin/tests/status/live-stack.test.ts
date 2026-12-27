@@ -40,6 +40,7 @@ function makeStack(clock: FakeClock): { api: TelegramApi; wire: Wire[] } {
     sendRichMessage: unused,
     sendWidget: unused,
     editWidgetData: unused,
+    editPhoto: unused,
     setMessageReaction: unused,
     sendChatAction: unused,
     sendDocument: unused,

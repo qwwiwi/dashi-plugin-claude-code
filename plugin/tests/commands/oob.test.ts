@@ -94,6 +94,7 @@ function makeTelegramApi(): TelegramApi {
     deleteMessage: fail('deleteMessage') as TelegramApi['deleteMessage'],
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: fail('answerGuestQuery') as TelegramApi['answerGuestQuery'],
   }
 }

@@ -1,7 +1,7 @@
 // Html components for replies: the vendored html-components Telegram packs
 // (plugin/vendor/html-components, pinned commit in its VENDOR.md) rendered
-// into widget html, plus a plain-text rendering of the same data for when a
-// widget cannot be shown. No network at runtime: everything is read from the
+// into widget html, plus a plain-text rendering of the same data for when
+// neither a widget nor a picture (component-picture.ts) can be shown. No network at runtime: everything is read from the
 // vendored copy.
 
 import { readFileSync } from 'fs'
@@ -15,7 +15,8 @@ export { COMPONENT_NAMES, type ComponentName }
 
 export type ComponentRender =
   | { ok: true; html: string; caption: string }
-  | { ok: false; reason: string }
+  // badData: the data itself is at fault, no other form could draw it either.
+  | { ok: false; reason: string; badData: boolean }
 
 const ERROR_HINTS: Record<string, string> = {
   UNKNOWN_PACK: 'no such component',
@@ -31,11 +32,11 @@ export function renderComponentWidget(name: ComponentName, data: unknown): Compo
     const out = renderComponent(name, data)
     if (out.error !== undefined) {
       const code = out.error.code
-      return { ok: false, reason: `${code}: ${ERROR_HINTS[code] ?? 'render refused'}` }
+      return { ok: false, reason: `${code}: ${ERROR_HINTS[code] ?? 'render refused'}`, badData: code !== 'HTML_LIMIT' }
     }
     return { ok: true, html: out.html, caption: out.caption }
   } catch (err) {
-    return { ok: false, reason: `RENDER_ERROR: ${err instanceof Error ? err.message : String(err)}` }
+    return { ok: false, reason: `RENDER_ERROR: ${err instanceof Error ? err.message : String(err)}`, badData: true }
   }
 }
 
@@ -46,34 +47,63 @@ export function componentSchema(name: ComponentName): { component: ComponentName
   return { component: name, schema: read('schema.json'), example: read('example.json') }
 }
 
-// Per-chat ids of the messages send_component / update_component sent (widget
-// or plain-text version). update_component deletes only a message on this
-// record, so it can never delete an arbitrary message of an allowed chat.
+// Since 2026-11-13 Telegram refuses widgets from ordinary bots, in private
+// chats too (tdlib/telegram-bot-api issue 947, no date of return). The refusal
+// is about the bot, not the chat or the data, so one answer holds for all of
+// them for a while; then ONE widget is tried again. In memory only.
+export const WIDGET_REFUSAL_TTL_MS = 6 * 60 * 60_000
+const WIDGET_REFUSED = 'Telegram currently refuses widgets from this bot'
+
+export class WidgetRefusal {
+  private until = 0
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  // The reason not to try a widget now; undefined = try it.
+  active(): string | undefined {
+    return this.now() < this.until ? WIDGET_REFUSED : undefined
+  }
+
+  // Remembers the error if it is that refusal, and gives its reason.
+  note(err: unknown): string | undefined {
+    const message = err instanceof Error ? err.message : String(err)
+    if (!message.includes('INPUT_MEDIA_WIDGET_NOT_ALLOWED')) return undefined
+    this.until = this.now() + WIDGET_REFUSAL_TTL_MS
+    return WIDGET_REFUSED
+  }
+}
+
+// Per-chat ids of the messages send_component / update_component sent, with
+// the form each has. update_component replaces or deletes only a message on
+// this record, so it can never touch an arbitrary message of an allowed chat.
 // In memory only: the record lives for the process lifetime, so after a
 // restart an older component cannot be updated (the agent sends a new one).
 // Capped per chat; the oldest ids drop out first.
 export const COMPONENT_IDS_PER_CHAT = 200
 
-export class ComponentMessageRegistry {
-  private readonly byChat = new Map<string, Set<number>>()
+export type ComponentShownAs = 'widget' | 'picture' | 'text'
 
-  record(chatId: string, messageId: number): void {
+export class ComponentMessageRegistry {
+  private readonly byChat = new Map<string, Map<number, ComponentShownAs>>()
+
+  record(chatId: string, messageId: number, shownAs: ComponentShownAs): void {
     let ids = this.byChat.get(chatId)
     if (ids === undefined) {
-      ids = new Set<number>()
+      ids = new Map<number, ComponentShownAs>()
       this.byChat.set(chatId, ids)
     }
     ids.delete(messageId)
-    ids.add(messageId)
+    ids.set(messageId, shownAs)
     while (ids.size > COMPONENT_IDS_PER_CHAT) {
-      const oldest = ids.values().next().value
+      const oldest = ids.keys().next().value
       if (oldest === undefined) break
       ids.delete(oldest)
     }
   }
 
-  has(chatId: string, messageId: number): boolean {
-    return this.byChat.get(chatId)?.has(messageId) ?? false
+  // undefined: not a component of this chat.
+  shownAs(chatId: string, messageId: number): ComponentShownAs | undefined {
+    return this.byChat.get(chatId)?.get(messageId)
   }
 
   forget(chatId: string, messageId: number): void {

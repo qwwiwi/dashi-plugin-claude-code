@@ -70,6 +70,7 @@ function makeStubApi(initialMessageId = 100): {
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery() {
       /* not exercised by mirror tests */
     },

@@ -84,6 +84,7 @@ function fakeTelegram(state: Sends): TelegramApi {
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery() {},
     async deleteMessage() {},
   }

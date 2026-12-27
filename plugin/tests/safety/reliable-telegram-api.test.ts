@@ -115,6 +115,7 @@ function makeStub(program: {
     async deleteMessage(): Promise<void> {},
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery(): Promise<void> {},
   }
   return stub

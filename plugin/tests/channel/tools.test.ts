@@ -49,6 +49,7 @@ function makeStubApi(overrides: Partial<TelegramApi> = {}): TelegramApi {
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: async (_guestQueryId: string, _text: string, _opts: AnswerGuestQueryOpts) => {
       /* noop */
     },

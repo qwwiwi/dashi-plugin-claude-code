@@ -96,6 +96,7 @@ function fakeTelegram(state: FakeTelegramSends, opts?: { editThrows?: boolean })
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery(): Promise<void> {
       /* not exercised */
     },
@@ -1301,6 +1302,7 @@ function scriptedTelegram(state: FakeTelegramSends, sendErrors: Array<Error | nu
     async deleteMessage(_c, _m) { /* no-op */ },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery() { /* no-op */ },
   }
 }

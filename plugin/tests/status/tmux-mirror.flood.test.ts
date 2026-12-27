@@ -73,6 +73,7 @@ function makeStubApi(): {
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery() {},
     async deleteMessage() {
       ops.push({ method: 'deleteMessage' })

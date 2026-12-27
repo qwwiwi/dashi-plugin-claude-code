@@ -13,7 +13,8 @@
 
 import { Buffer } from 'buffer'
 import { join } from 'path'
-import { mkdirSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
 import type { ReactionTypeEmoji } from 'grammy/types'
@@ -87,10 +88,13 @@ import { redactSecrets, urlCarriesSecret } from '../safety/redact.js'
 import { checkWidgetChat, checkWidgetPayload, WIDGET_CAPTION_MAX_CHARS } from './widget.js'
 import {
   type ComponentMessageRegistry,
+  type WidgetRefusal,
   componentFallbackText,
   componentSchema,
   renderComponentWidget,
 } from './components.js'
+import type { PictureRenderer } from './browser-render.js'
+import { componentPicture } from './component-picture.js'
 import { classifySendError } from '../safety/reliable-telegram-api.js'
 import { WidgetPreSendError } from '../safety/pre-send-error.js'
 
@@ -222,6 +226,10 @@ export interface SendDocumentOpts {
   caption?: string
 }
 
+export interface EditPhotoOpts {
+  caption?: string
+}
+
 // Options for the rich-message send. Threading only for M1; M3/M4 extend.
 export interface SendRichMessageOpts {
   reply_to_message_id?: number
@@ -326,6 +334,9 @@ export interface TelegramApi {
   sendChatAction(chatId: string, action: ChatAction): Promise<void>
   sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
+  // Bot API editMessageMedia: put another picture (and caption; none removes
+  // the old one) into a photo message already sent.
+  editPhoto(chatId: string, messageId: number, filePath: string, opts: EditPhotoOpts): Promise<void>
   downloadFile(fileId: string, destDir: string): Promise<DownloadResult>
   deleteMessage(chatId: string, messageId: number, opts?: BackgroundCallOpts): Promise<void>
   // Guest Mode: answer a guest @-mention exactly once. Telegram's contract
@@ -498,6 +509,10 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       if (opts.caption !== undefined) other.caption = opts.caption
       const sent = await bot.api.sendPhoto(chatId, new InputFile(filePath), other)
       return { message_id: sent.message_id }
+    },
+    async editPhoto(chatId, messageId, filePath, opts) {
+      const caption = opts.caption !== undefined ? { caption: opts.caption } : {}
+      await bot.api.editMessageMedia(chatId, messageId, { type: 'photo', media: new InputFile(filePath), ...caption })
     },
     async deleteMessage(chatId, messageId) {
       await bot.api.deleteMessage(chatId, messageId)
@@ -707,7 +722,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'send_widget',
     description:
-      "Send an interactive HTML widget (Bot API sendWidget) to a PRIVATE chat with the bot; returns the sent message id. The widget code is fixed at send time — afterwards only its state (chat_data) changes, via edit_widget_data. Limits (checked before sending): html ≤ 32768 bytes UTF-8 AND ≤ 4096 bytes after zlib level 9, no NUL character; chat_data ≤ 1024 bytes UTF-8. Inside the widget read the state from TelegramWidget.chatData and re-render on the chatDataChanged event. caption is REQUIRED (≤ 1024 characters): clients without widget support show it instead of the widget. Production Telegram supports widgets only in a private chat with the bot, so group chat ids (negative) are refused. Taps/queries are NOT enabled: the widget cannot send anything back to the bot. A ready dark status card lives in templates/status.html of the plugin.",
+      "Send an interactive HTML widget (Bot API sendWidget) to a PRIVATE chat with the bot; returns the sent message id. The widget code is fixed at send time — afterwards only its state (chat_data) changes, via edit_widget_data. Limits (checked before sending): html ≤ 32768 bytes UTF-8 AND ≤ 4096 bytes after zlib level 9, no NUL character; chat_data ≤ 1024 bytes UTF-8. Inside the widget read the state from TelegramWidget.chatData and re-render on the chatDataChanged event. caption is REQUIRED (≤ 1024 characters): clients without widget support show it instead of the widget. Production Telegram supports widgets only in a private chat with the bot, so group chat ids (negative) are refused. Since 2026-11-13 Telegram refuses widgets from ordinary bots (INPUT_MEDIA_WIDGET_NOT_ALLOWED): to show data use send_component, which falls back to a picture. Taps/queries are NOT enabled: the widget cannot send anything back to the bot. A ready dark status card lives in templates/status.html of the plugin.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -738,7 +753,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'send_component',
     description:
-      'Send data as a ready-made visual component (an html widget) instead of a wall of text. Pick by what the data is:\n' +
+      'Show data as a ready-made visual component instead of a wall of text: a widget where Telegram allows one, otherwise the same component as a picture (groups included). Pick by what the data is:\n' +
       '- kpi: 1-4 key numbers (totals, counts)\n' +
       '- bars: a few values to compare as percentages\n' +
       '- donut: parts of a whole (shares, structure)\n' +
@@ -756,16 +771,17 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       '- faq: questions and answers\n' +
       '- status: a work status card (stages with percent, jobs)\n' +
       'Call component_schema({component}) for the exact data fields and an example before the first use. ' +
-      'At most one component per reply. When it was sent as a widget (private chat), also send 1-2 lines of plain text with reply; in a group chat put those lines in your final text (the outbox delivers it). ' +
-      'If the result says the delivery status is unknown, the widget may already be on screen: do not resend it blindly. ' +
-      'If the widget cannot be shown (bad data, too much data, group chat, Telegram refuses it) the data is sent as plain text instead and the result says so — then do not resend it.',
+      'At most one component per reply. Pass caption: 1-2 lines that say what it shows; under a picture that text is what notifies the owner. ' +
+      'The result says what was shown: widget, picture or, as the last way out, plain text. The owner has the data in every case, do not resend it. ' +
+      'Only after "sent as a widget" also send those 1-2 lines with reply. ' +
+      'If the result says the delivery status is unknown, it may already be on screen: do not resend it blindly.',
     inputSchema: {
       type: 'object',
       properties: {
-        chat_id: { type: 'string', description: 'Chat id from the inbound <channel> meta. Widgets work in private chats; other chats get the plain-text version.' },
+        chat_id: { type: 'string', description: 'Chat id from the inbound <channel> meta, private or group.' },
         component: { type: 'string', enum: [...COMPONENT_NAMES_FOR_SCHEMA] },
         data: { type: 'object', description: 'Component data, a JSON object matching component_schema({component}).' },
-        caption: { type: 'string', description: 'Optional text shown by clients without widget support (≤ 1024 characters). Default: generated from the data.' },
+        caption: { type: 'string', description: '1-2 lines on what it shows (≤ 1024 characters): stands under the picture; for a widget, the text old clients see. Without it a picture has no caption.' },
         reply_to: { type: 'string', description: 'Optional message id to thread under.' },
       },
       required: ['chat_id', 'component', 'data'],
@@ -774,7 +790,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'update_component',
     description:
-      'Show new data for a component sent earlier with send_component. Widget code cannot change after sending, so this sends a NEW widget with the new data and deletes the old message (message_id); the result gives the new message id — use it for the next update. Only a message id returned by send_component / update_component while the channel has been running is accepted (the record is in memory; after a restart send a new component). If the new widget cannot be shown, the data goes out as plain text and the old widget is kept.',
+      'Show new data for a component sent earlier with send_component. A picture is replaced in the same message (the id stays). A widget or a plain-text version cannot change, so a NEW message is sent and the old one deleted; the result gives the id to use next. Only a message id returned by send_component / update_component while the channel has been running is accepted (the record is in memory; after a restart send a new component). If the new data can only be shown as plain text, the old message is kept.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -782,6 +798,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         message_id: { type: 'string', description: 'Message id of the component to replace (from send_component / update_component).' },
         component: { type: 'string', enum: [...COMPONENT_NAMES_FOR_SCHEMA] },
         data: { type: 'object', description: 'New component data, see component_schema({component}).' },
+        caption: { type: 'string', description: 'New text under the picture (≤ 1024 characters). Without it the old caption is removed: it described the old data.' },
       },
       required: ['chat_id', 'message_id', 'component', 'data'],
     },
@@ -837,6 +854,10 @@ export interface ToolDeps {
   // update_component replaces (deletes) only a message on this record; with
   // no registry every update is refused. In memory, process lifetime only.
   componentMessages?: ComponentMessageRegistry
+  // Draws a component when a widget cannot be shown. Absent = plain text.
+  componentPictures?: PictureRenderer
+  // Remembers that Telegram refuses widgets from this bot.
+  widgetRefusal?: WidgetRefusal
   // Configured redaction (built-in patterns + the server's extra secrets).
   // Text the tools build and then cut to a size limit is redacted with it
   // BEFORE the cut. Default: the built-in patterns only.
@@ -866,13 +887,14 @@ interface ComponentDelivery {
   data: Record<string, unknown>
   caption?: string
   replyTo?: number
-  // Redaction applied to the plain-text version BEFORE it is capped.
-  redact: (text: string) => string
 }
 
+// `reason` (picture, text): why the better form was not shown. `badData`: the
+// data itself is at fault, so another call with corrected fields makes sense.
 type ComponentDeliveryResult =
   | { kind: 'widget'; messageId: number }
-  | { kind: 'text'; messageId: number; reason: string; unthreaded: boolean }
+  | { kind: 'picture'; messageId: number; reason: string; unthreaded: boolean }
+  | { kind: 'text'; messageId: number; reason: string; unthreaded: boolean; badData: boolean }
   | { kind: 'unknown'; reason: string }
   | { kind: 'failed'; reason: string }
 
@@ -897,28 +919,70 @@ function isMissingReplyTarget(err: unknown): boolean {
   return msg.includes('message to be replied not found') || msg.includes('replied message not found')
 }
 
-// Render the component and send it through the existing widget path. Any
-// reason the widget cannot be shown (private-chat rule, render error, size
-// limit, Telegram rejecting it) degrades to a plain-text rendering of the same
-// data, so the owner never gets nothing. Only when that text also fails is
-// the result 'failed'. The widget send is ONE attempt, like send_widget; an
-// AMBIGUOUS widget failure gets no text fallback (the widget may be on
-// screen, a fallback could double-post): the result is 'unknown'. A stale
-// reply target confirmed by Telegram drops the threading for the text.
-async function deliverComponent(api: TelegramApi, d: ComponentDelivery): Promise<ComponentDeliveryResult> {
+// A drawn component lives in a private temp folder only while `use` runs. The
+// path is ours, never an argument of a tool call, so this opens no way to send
+// some other file.
+async function withPictureFile<T>(png: Buffer, use: (path: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'dashi-component-'))
+  try {
+    const path = join(dir, 'component.png')
+    writeFileSync(path, png, { mode: 0o600 })
+    return await use(path)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+type DrawnComponent = { ok: true; png: Buffer } | { ok: false; reason: string; badData: boolean }
+
+async function drawComponent(deps: ToolDeps, component: ComponentName, data: Record<string, unknown>): Promise<DrawnComponent> {
+  if (deps.componentPictures === undefined) return { ok: false, reason: 'pictures are not available', badData: false }
+  const document = componentPicture(component, data, deps.redact ?? (text => redactSecrets(text)))
+  if (!document.ok) return document
+  const drawn = await deps.componentPictures.render(document.html)
+  return drawn.ok ? drawn : { ...drawn, badData: false }
+}
+
+// Shows the component in the best form that works: widget, picture, plain text.
+//
+// - Widget: private chats only, ONE attempt, like send_widget. While Telegram
+//   refuses widgets from this bot (WidgetRefusal) it is not even tried.
+// - Picture: the same component drawn by a local browser, sent with sendPhoto.
+// - Text: the same data as plain text, so the owner never gets nothing. Only
+//   when that fails too is the result 'failed'.
+//
+// An AMBIGUOUS failure (the message may be on screen) stops the chain at any
+// step: the result is 'unknown', because the next form could double-post. A
+// stale reply target confirmed by Telegram only drops the threading.
+async function deliverComponent(deps: ToolDeps, d: ComponentDelivery): Promise<ComponentDeliveryResult> {
+  const { telegramApi: api, widgetRefusal } = deps
+  const redact = deps.redact ?? ((text: string): string => redactSecrets(text))
   let replyTo = d.replyTo
   let unthreaded = false
-  let reason = checkWidgetChat(d.chatId)
+  const threaded = async (send: (opts: { reply_to_message_id?: number }) => Promise<{ message_id: number }>): Promise<number> => {
+    try {
+      return (await send(replyTo !== undefined ? { reply_to_message_id: replyTo } : {})).message_id
+    } catch (err) {
+      if (replyTo === undefined || !isMissingReplyTarget(err)) throw err
+      replyTo = undefined
+      unthreaded = true
+      return (await send({})).message_id
+    }
+  }
+
+  let badData = false
+  let reason = checkWidgetChat(d.chatId) !== undefined ? 'Telegram shows widgets only in a private chat' : widgetRefusal?.active()
   if (reason === undefined) {
     const rendered = renderComponentWidget(d.component, d.data)
     if (!rendered.ok) {
       reason = rendered.reason
+      badData = rendered.badData
     } else {
       const caption =
         d.caption ??
         (rendered.caption.length > 0
           ? rendered.caption
-          : componentFallbackText(d.component, d.data, undefined, d.redact).slice(0, WIDGET_CAPTION_MAX_CHARS))
+          : componentFallbackText(d.component, d.data, undefined, redact).slice(0, WIDGET_CAPTION_MAX_CHARS))
       const params: SendWidgetParams = { html: rendered.html, caption }
       if (replyTo !== undefined) params.reply_to_message_id = replyTo
       reason = checkWidgetPayload(params)
@@ -934,27 +998,36 @@ async function deliverComponent(api: TelegramApi, d: ComponentDelivery): Promise
             replyTo = undefined
             unthreaded = true
           }
-          reason = `Telegram did not accept the widget: ${errorText(err)}`
+          reason = widgetRefusal?.note(err) ?? `Telegram did not accept the widget: ${errorText(err)}`
         }
       }
     }
   }
-  const text = componentFallbackText(d.component, d.data, d.caption, d.redact)
-  const sendText = async (threadUnder: number | undefined): Promise<{ message_id: number }> => {
-    const opts: SendMessageOpts = {}
-    if (threadUnder !== undefined) opts.reply_to_message_id = threadUnder
-    return api.sendMessage(d.chatId, text, opts)
-  }
-  try {
-    let sent: { message_id: number }
-    try {
-      sent = await sendText(replyTo)
-    } catch (err) {
-      if (replyTo === undefined || !isMissingReplyTarget(err)) throw err
-      unthreaded = true
-      sent = await sendText(undefined)
+
+  if (!badData) {
+    const drawn = await drawComponent(deps, d.component, d.data)
+    if (drawn.ok) {
+      try {
+        const messageId = await withPictureFile(drawn.png, path =>
+          threaded(opts => api.sendPhoto(d.chatId, path, d.caption !== undefined ? { ...opts, caption: d.caption } : opts)),
+        )
+        return { kind: 'picture', messageId, reason, unthreaded }
+      } catch (err) {
+        if (isAmbiguousDelivery(err)) {
+          return { kind: 'unknown', reason: `the picture failed after it may have reached Telegram (${errorText(err)})` }
+        }
+        reason = `${reason}; Telegram did not accept the picture: ${errorText(err)}`
+      }
+    } else {
+      badData = drawn.badData
+      reason = `${reason}; no picture: ${drawn.reason}`
     }
-    return { kind: 'text', messageId: sent.message_id, reason, unthreaded }
+  }
+
+  const text = componentFallbackText(d.component, d.data, d.caption, redact)
+  try {
+    const messageId = await threaded(opts => api.sendMessage(d.chatId, text, opts))
+    return { kind: 'text', messageId, reason, unthreaded, badData }
   } catch (err) {
     if (isAmbiguousDelivery(err)) {
       return {
@@ -969,17 +1042,49 @@ async function deliverComponent(api: TelegramApi, d: ComponentDelivery): Promise
   }
 }
 
-function textFallbackResult(component: ComponentName, out: { messageId: number; reason: string; unthreaded: boolean }): string {
-  const thread = out.unthreaded ? ' It was sent without threading: the reply_to message was not found.' : ''
+// Puts the new data into a picture already in the chat. 'not_replaced': the
+// message still shows the old one, a new message is needed.
+async function replacePicture(
+  deps: ToolDeps,
+  d: ComponentDelivery,
+  messageId: number,
+): Promise<{ kind: 'replaced' } | { kind: 'not_replaced' } | { kind: 'unknown'; reason: string }> {
+  const drawn = await drawComponent(deps, d.component, d.data)
+  if (!drawn.ok) return { kind: 'not_replaced' }
+  try {
+    await withPictureFile(drawn.png, path =>
+      deps.telegramApi.editPhoto(d.chatId, messageId, path, d.caption !== undefined ? { caption: d.caption } : {}),
+    )
+    return { kind: 'replaced' }
+  } catch (err) {
+    return isAmbiguousDelivery(err) ? { kind: 'unknown', reason: errorText(err) } : { kind: 'not_replaced' }
+  }
+}
+
+const UNTHREADED_NOTE = ' It was sent without threading: the reply_to message was not found.'
+
+function shownResult(
+  component: ComponentName,
+  out: Extract<ComponentDeliveryResult, { kind: 'widget' | 'picture' | 'text' }>,
+): string {
+  if (out.kind === 'widget') return `component ${component} sent as a widget (id: ${out.messageId}).`
+  const thread = out.unthreaded ? UNTHREADED_NOTE : ''
+  if (out.kind === 'picture') {
+    return (
+      `component ${component} sent as a picture (id: ${out.messageId}), not as a widget: ${out.reason}. ` +
+      `The owner sees all of the data, do not resend it.${thread}`
+    )
+  }
+  const hint = out.badData ? ` To have it drawn next time check the fields with component_schema({component: "${component}"}).` : ''
   return (
-    `component ${component}: widget NOT shown (${out.reason}). A plain-text version of the data was sent instead (id: ${out.messageId}) — ` +
-    `the owner has it, do not resend.${thread} For a widget next time check the fields with component_schema({component: "${component}"}).`
+    `component ${component}: neither a widget nor a picture was shown (${out.reason}). ` +
+    `A plain-text version of the data was sent instead (id: ${out.messageId}) — the owner has it, do not resend.${thread}${hint}`
   )
 }
 
 function unknownDeliveryResult(component: ComponentName, reason: string): string {
   return (
-    `component ${component}: delivery status unknown — ${reason}. No plain-text version was sent, to avoid a duplicate. ` +
+    `component ${component}: delivery status unknown — ${reason}. Nothing else was sent, to avoid a duplicate. ` +
     `It may already be on screen: do not resend blindly.`
   )
 }
@@ -1848,24 +1953,18 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         } catch (err) {
           return toolError(name, err instanceof Error ? err.message : String(err))
         }
-        const delivery: ComponentDelivery = {
-          chatId: args.chat_id,
-          component: args.component,
-          data: args.data,
-          redact,
-        }
+        const delivery: ComponentDelivery = { chatId: args.chat_id, component: args.component, data: args.data }
         if (args.caption !== undefined) delivery.caption = args.caption
         if (args.reply_to !== undefined) delivery.replyTo = Number(args.reply_to)
         const answered = deps.livePhrase?.answer(args.chat_id)
-        const out = await deliverComponent(telegramApi, delivery)
-        if (out.kind === 'widget' || out.kind === 'text') answered?.()
+        const out = await deliverComponent(deps, delivery)
         switch (out.kind) {
           case 'widget':
-            deps.componentMessages?.record(args.chat_id, out.messageId)
-            return { content: [{ type: 'text', text: `component ${args.component} sent as a widget (id: ${out.messageId})` }] }
+          case 'picture':
           case 'text':
-            deps.componentMessages?.record(args.chat_id, out.messageId)
-            return { content: [{ type: 'text', text: textFallbackResult(args.component, out) }] }
+            answered?.()
+            deps.componentMessages?.record(args.chat_id, out.messageId, out.kind)
+            return { content: [{ type: 'text', text: shownResult(args.component, out) }] }
           case 'unknown':
             return { content: [{ type: 'text', text: unknownDeliveryResult(args.component, out.reason) }] }
           case 'failed':
@@ -1885,47 +1984,75 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         const oldId = Number(args.message_id)
         // Only a message this process sent as a component may be replaced
         // (and so deleted); anything else is refused before any send.
-        if (deps.componentMessages?.has(args.chat_id, oldId) !== true) {
+        const shownAs = deps.componentMessages?.shownAs(args.chat_id, oldId)
+        if (shownAs === undefined) {
           return toolError(
             name,
             `message ${args.message_id} is not a component sent with send_component / update_component in chat ${args.chat_id} ` +
               `(the record lives only while the channel runs) — nothing was sent or deleted; send a new component with send_component instead`,
           )
         }
+        const delivery: ComponentDelivery = { chatId: args.chat_id, component: args.component, data: args.data }
+        if (args.caption !== undefined) delivery.caption = args.caption
         const answered = deps.livePhrase?.answer(args.chat_id)
-        const out = await deliverComponent(telegramApi, {
-          chatId: args.chat_id,
-          component: args.component,
-          data: args.data,
-          redact,
-        })
-        if (out.kind === 'widget' || out.kind === 'text') answered?.()
+        // A picture is replaced in place; where that is refused, a new message
+        // follows, as for a widget (its code cannot change after sending).
+        if (shownAs === 'picture') {
+          const edit = await replacePicture(deps, delivery, oldId)
+          if (edit.kind === 'replaced') {
+            answered?.()
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `component ${args.component} updated: the picture was replaced in the same message (id: ${oldId}), nothing to resend`,
+                },
+              ],
+            }
+          }
+          if (edit.kind === 'unknown') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `component ${args.component}: it is unknown whether the picture ${oldId} already shows the new data (${edit.reason}). ` +
+                    `Calling update_component again with the same id is safe: it edits that one message.`,
+                },
+              ],
+            }
+          }
+        }
+        const out = await deliverComponent(deps, delivery)
         switch (out.kind) {
-          case 'widget': {
-            deps.componentMessages?.record(args.chat_id, out.messageId)
-            const sent = `component ${args.component} updated: new widget sent (id: ${out.messageId})`
+          case 'widget':
+          case 'picture': {
+            answered?.()
+            deps.componentMessages?.record(args.chat_id, out.messageId, out.kind)
+            const sent = `updated with a new message: ${shownResult(args.component, out)}`
             try {
               await telegramApi.deleteMessage(args.chat_id, oldId)
               deps.componentMessages?.forget(args.chat_id, oldId)
-              return { content: [{ type: 'text', text: `${sent}, old message ${args.message_id} deleted` }] }
+              return { content: [{ type: 'text', text: `${sent} Old message ${args.message_id} deleted.` }] }
             } catch (err) {
               return {
                 content: [
                   {
                     type: 'text',
-                    text: `${sent}; deletion unconfirmed for the old message ${args.message_id} (${errorText(err)}) — use the new id ${out.messageId} from now on`,
+                    text: `${sent} Old message ${args.message_id}: deletion unconfirmed (${errorText(err)}) — use the new id ${out.messageId} from now on.`,
                   },
                 ],
               }
             }
           }
           case 'text':
-            deps.componentMessages?.record(args.chat_id, out.messageId)
+            answered?.()
+            deps.componentMessages?.record(args.chat_id, out.messageId, 'text')
             return {
               content: [
                 {
                   type: 'text',
-                  text: `${textFallbackResult(args.component, out)} The old widget ${args.message_id} was kept and still shows the previous data.`,
+                  text: `${shownResult(args.component, out)} The old message ${args.message_id} was kept and still shows the previous data.`,
                 },
               ],
             }
@@ -1934,12 +2061,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
               content: [
                 {
                   type: 'text',
-                  text: `${unknownDeliveryResult(args.component, out.reason)} The old widget ${args.message_id} was kept (not deleted).`,
+                  text: `${unknownDeliveryResult(args.component, out.reason)} The old message ${args.message_id} was kept (not deleted).`,
                 },
               ],
             }
           case 'failed':
-            return toolError(name, `${out.reason}; the old widget ${args.message_id} was kept`)
+            return toolError(name, `${out.reason}; the old message ${args.message_id} was kept`)
         }
       }
 

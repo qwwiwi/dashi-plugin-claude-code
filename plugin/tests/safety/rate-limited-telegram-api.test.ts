@@ -151,6 +151,7 @@ function makeStubApi(clock: FakeClock): StubApi {
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery(_guestQueryId, text, _opts) {
       maybeThrow('answerGuestQuery')
       calls.push({ method: 'answerGuestQuery', text, ts: clock.now() })

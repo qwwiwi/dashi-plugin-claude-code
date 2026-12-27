@@ -46,6 +46,7 @@ import type {
   ChatAction,
   DownloadResult,
   EditOpts,
+  EditPhotoOpts,
   SendDocumentOpts,
   SendMessageOpts,
   SendRichMessageOpts,
@@ -537,6 +538,11 @@ export function createRateLimitedTelegramApi(
       photoOpts: SendDocumentOpts,
     ): Promise<{ message_id: number }> {
       return enqueueSend(chatId, () => raw.sendPhoto(chatId, filePath, photoOpts))
+    },
+
+    // An edit of a message on screen: no send budget, like editWidgetData.
+    async editPhoto(chatId: string, messageId: number, filePath: string, photoOpts: EditPhotoOpts): Promise<void> {
+      return withRetry('editPhoto', () => raw.editPhoto(chatId, messageId, filePath, photoOpts))
     },
 
     async downloadFile(fileId: string, destDir: string): Promise<DownloadResult> {

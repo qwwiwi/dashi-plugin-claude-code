@@ -271,23 +271,26 @@ function messageIdString(field: string) {
     }, `${field} must be a positive safe integer`)
 }
 
-// Tool args - send_component. caption replaces the generated fallback caption
-// of the widget; reply_to threads it like reply.reply_to.
+const componentCaption = z.string().min(1).max(1024, 'caption must be at most 1024 characters').optional()
+
+// Tool args - send_component. caption stands under a picture and replaces the
+// generated caption of a widget; reply_to threads it like reply.reply_to.
 export const SendComponentArgsSchema = z.object({
   chat_id: z.string().min(1),
   component: z.enum(COMPONENT_NAMES),
   data: componentData,
-  caption: z.string().min(1).max(1024, 'caption must be at most 1024 characters').optional(),
+  caption: componentCaption,
   reply_to: messageIdString('reply_to').optional(),
 })
 export type SendComponentArgs = z.infer<typeof SendComponentArgsSchema>
 
-// Tool args - update_component. message_id is the widget to replace.
+// Tool args - update_component. message_id is the component to replace.
 export const UpdateComponentArgsSchema = z.object({
   chat_id: z.string().min(1),
   message_id: messageIdString('message_id'),
   component: z.enum(COMPONENT_NAMES),
   data: componentData,
+  caption: componentCaption,
 })
 export type UpdateComponentArgs = z.infer<typeof UpdateComponentArgsSchema>
 

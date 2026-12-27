@@ -96,7 +96,8 @@ import {
   type PermissionDeps,
 } from './channel/permissions.js'
 import { createAskUserQuestionRelay } from './channel/ask-user-question.js'
-import { ComponentMessageRegistry } from './channel/components.js'
+import { BrowserRenderer } from './channel/browser-render.js'
+import { ComponentMessageRegistry, WidgetRefusal } from './channel/components.js'
 import {
   createAskUserQuestionUi,
   type AskCallbackContext,
@@ -816,6 +817,10 @@ if (guestQueries !== undefined) {
   })
 }
 
+// Components as pictures: an installed Chromium draws them, one at a time.
+// TELEGRAM_COMPONENT_BROWSER is a path to the browser, or `off`.
+const componentPictures = new BrowserRenderer({ browser: process.env.TELEGRAM_COMPONENT_BROWSER, log })
+
 const toolDeps: ToolDeps = {
   config,
   statePaths,
@@ -829,6 +834,8 @@ const toolDeps: ToolDeps = {
   // send_component / update_component: the ids update_component may replace
   // (process lifetime), and the configured redaction for their plain text.
   componentMessages: new ComponentMessageRegistry(),
+  componentPictures,
+  widgetRefusal: new WidgetRefusal(),
   redact: (text: string): string => redactSecrets(text, apiSecrets),
   // H4 fix (2026-05-23): outbound assertAllowedChat now consults the
   // multichat policy when present. Falls back to legacy config-only
@@ -1540,6 +1547,8 @@ function shutdown(): void {
   // Terminal: aborts the producer, settles queued work and drains a send that
   // is already in flight (at most 1.5 s); awaited below with the other steps.
   const stopWidget: Promise<unknown> = statusWidget?.stop() ?? Promise.resolve()
+  // Kills a browser that is drawing right now and removes its temp profile.
+  const stopPictures = componentPictures.stop()
 
   // Best-effort: clean up any pulsing status messages so the chat doesn't
   // show a stale "Печатает..." after the bot dies. Errors are swallowed
@@ -1598,7 +1607,7 @@ function shutdown(): void {
   // Pending questions die with the process; take their reply prompts along.
   const dropPrompts = askUserQuestionUi.releaseAllPrompts()
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts],
+    steps: [stopPoller, stopWebhook, stopWidget, stopPictures, stopPhrase, dropPrompts],
     stopBot: () => bot.stop(),
     exit,
   })

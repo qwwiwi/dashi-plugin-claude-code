@@ -106,6 +106,7 @@ function makeStub(clock: FakeClock): Stub {
     sendRichMessage: unused,
     sendWidget: unused,
     editWidgetData: unused,
+    editPhoto: unused,
     setMessageReaction: unused,
     sendChatAction: unused,
     sendDocument: unused,

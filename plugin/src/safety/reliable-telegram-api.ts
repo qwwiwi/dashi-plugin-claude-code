@@ -75,6 +75,7 @@ import type {
   ChatAction,
   DownloadResult,
   EditOpts,
+  EditPhotoOpts,
   SendDocumentOpts,
   SendMessageOpts,
   SendRichMessageOpts,
@@ -535,6 +536,23 @@ export function createReliableTelegramApi(
       )
       stampOutbound(chatId)
       return res
+    },
+
+    async editPhoto(chatId, messageId, filePath, photoOpts: EditPhotoOpts): Promise<void> {
+      // IDEMPOTENT and serialized per message, for the reasons given at
+      // editWidgetData. Not stamped as outbound: an edit does not ping.
+      try {
+        await serializeWidget(chatId, messageId, () =>
+          withRetry(
+            true,
+            () => raw.editPhoto(chatId, messageId, filePath, photoOpts),
+            () => ({ method: 'editPhoto', chatId, body: filePath }),
+          ),
+        )
+      } catch (err) {
+        if (isNotModifiedError(err)) return
+        throw err
+      }
     },
 
     // ─── pass-through (never carry an owner reply) ───────────────────────

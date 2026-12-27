@@ -66,6 +66,7 @@ function makeRecordingApi(sent: SentRecord[]): TelegramApi {
     deleteMessage: async (_c: string, _m: number) => {},
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: async (_id: string, _t: string, _o: AnswerGuestQueryOpts) => {},
   }
 }

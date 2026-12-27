@@ -64,6 +64,7 @@ function stubApi(sent: Sent[], failHtml = false, failWith?: string): TelegramApi
     deleteMessage: async () => {},
     sendWidget: async () => ({ message_id: 0 }),
     editWidgetData: async () => {},
+    editPhoto: async () => {},
   }
 }
 

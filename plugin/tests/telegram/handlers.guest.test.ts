@@ -122,6 +122,7 @@ function makeTelegramApi(): TelegramApi {
     deleteMessage: noop as unknown as TelegramApi['deleteMessage'],
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     answerGuestQuery: noop as unknown as TelegramApi['answerGuestQuery'],
   }
 }

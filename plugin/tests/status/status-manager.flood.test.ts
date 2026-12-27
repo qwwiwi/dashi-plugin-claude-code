@@ -126,6 +126,7 @@ function makeRaw(): { api: TelegramApi; calls: string[]; failNextEdit(): void } 
     },
     async sendWidget() { return { message_id: 0 } },
     async editWidgetData() {},
+    async editPhoto() {},
     async answerGuestQuery() {},
   }
   return { api, calls, failNextEdit: () => (failEdit = true) }

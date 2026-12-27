@@ -77,6 +77,7 @@ function makeRig(opts: RigOptions = {}) {
     sendRichMessage: unused,
     sendWidget: unused,
     editWidgetData: unused,
+    editPhoto: unused,
     setMessageReaction: unused,
     sendChatAction: unused,
     sendDocument: unused,
