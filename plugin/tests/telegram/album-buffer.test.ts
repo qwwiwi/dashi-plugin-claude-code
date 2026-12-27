@@ -288,14 +288,17 @@ describe('AlbumBuffer', () => {
     expect(flushed.map((a) => a.messages.map((m) => m.id))).toEqual([[1, 2]])
   })
 
-  test('it cannot be held for ever', () => {
+  test('however often it is held, only the time between counts', () => {
     const { buffer, clock, flushed } = makeBuffer(2000)
     buffer.push('mg', { id: 1, caption: '' }, (a) => flushed.push(a))
-    for (let round = 0; round < 13; round++) {
+    for (let round = 0; round < 19; round++) {
+      clock.tick(100)
       const release = buffer.hold()
       clock.tick(1000)
       release()
     }
+    expect(flushed).toHaveLength(0)
+    clock.tick(100)
     expect(flushed).toHaveLength(1)
   })
 })

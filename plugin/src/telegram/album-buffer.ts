@@ -17,9 +17,6 @@
 // touching real wall-clock or setTimeout. Use the `setTimer` / `clearTimer`
 // factories from the test harness for deterministic flushes.
 
-// The longest an album may be held in all, see hold().
-const MAX_HELD_MS = 10_000
-
 export interface Album<TMessage> {
   mediaGroupId: string
   /** In insertion order — Telegram delivers album items strictly in the
@@ -53,7 +50,6 @@ interface Entry<TMessage> {
   timer: NodeJS.Timeout | null
   /** When the timer fires. */
   dueAt: number
-  heldMs: number
   /** Captured at first push so flush can call back into the right handler.
    *  push() in the gateway is per-mgid; the first onFlush wins — subsequent
    *  pushes against the same mgid keep the original callback (the handler
@@ -108,7 +104,6 @@ export class AlbumBuffer<TMessage> {
       lastAt: ts,
       timer: null,
       dueAt: ts + this.flushMs,
-      heldMs: 0,
       onFlush,
     }
     this.entries.set(mediaGroupId, entry)
@@ -117,14 +112,14 @@ export class AlbumBuffer<TMessage> {
 
   /**
    * Stops the timers until the result is called: while the poller waits for
-   * something else than Telegram, silence says nothing about the next part. An
-   * album that was held for MAX_HELD_MS in all is not held any more.
+   * something else than Telegram, silence says nothing about the next part.
+   * Whoever holds has a limit of their own.
    */
   hold(): () => void {
     const from = this.now()
     const held = new Map<Entry<TMessage>, number>()
     for (const entry of this.entries.values()) {
-      if (entry.timer === null || entry.heldMs >= MAX_HELD_MS) continue
+      if (entry.timer === null) continue
       this.clearTimer(entry.timer)
       entry.timer = null
       // Within the limits also when the clock was set meanwhile.
@@ -135,7 +130,6 @@ export class AlbumBuffer<TMessage> {
       for (const [mediaGroupId, entry] of this.entries) {
         const rest = held.get(entry)
         if (rest === undefined || entry.timer !== null) continue // new, or has got a part
-        entry.heldMs += Math.max(now - from, 0)
         entry.dueAt = now + rest
         entry.timer = this.armTimer(mediaGroupId, rest)
       }

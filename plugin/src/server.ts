@@ -15,7 +15,7 @@ import {
   type ServerResult,
 } from '@modelcontextprotocol/sdk/types.js'
 import { Bot } from 'grammy'
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs'
 import { execSync } from 'child_process'
 import { join } from 'path'
 
@@ -104,7 +104,7 @@ import {
 } from './telegram/ask-user-question.js'
 import { createPermissionGateRelay } from './channel/permission-gate-relay.js'
 import { createPermissionGateUi, pgateContextOf } from './telegram/permission-gate-ui.js'
-import { TelegramPoller, tokenLock } from './telegram/poller.js'
+import { TelegramPoller, acquireTokenLock, tokenLock } from './telegram/poller.js'
 import { describePidHolder, readLockHolder } from './telegram/pid-inspect.js'
 import { botCommands } from './commands/oob.js'
 import { handleKkeyCallback } from './telegram/keys-panel-ui.js'
@@ -388,7 +388,8 @@ if (config.multichat.enabled) {
 
 mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 
-if (!tokenLock.acquire(statePaths)) {
+// With update_tap a former process keeps the lock until it has stopped (2 s at most).
+if (!(await acquireTokenLock(statePaths, config.update_tap === undefined ? 0 : 5_000))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
   // holder. Both calls are pure reads, no side effects, no signals.
@@ -1556,14 +1557,14 @@ function shutdown(): void {
     log.warn('album drain failed', { error: err instanceof Error ? err.message : String(err) })
   }
 
-  try {
-    if (parseInt(readFileSync(statePaths.pid, 'utf8'), 10) === process.pid) {
-      rmSync(statePaths.pid)
-    }
-  } catch {
-    // pid file may already be gone.
+  // With update_tap the poller still writes its state until it has stopped: the
+  // next process must not begin before that.
+  if (config.update_tap === undefined) tokenLock.release(statePaths)
+  const exit = (): void => {
+    tokenLock.release(statePaths)
+    process.exit(0)
   }
-  setTimeout(() => process.exit(0), 2000)
+  setTimeout(exit, 2000)
   const stopPoller = poller ? poller.stop() : Promise.resolve()
   const stopWebhook = webhookHandle ? webhookHandle.close() : Promise.resolve()
   // Pending questions die with the process; take their reply prompts along.
@@ -1571,7 +1572,7 @@ function shutdown(): void {
   void runShutdownSequence({
     steps: [stopPoller, stopWebhook, stopWidget, dropPrompts],
     stopBot: () => bot.stop(),
-    exit: () => process.exit(0),
+    exit,
   })
 }
 process.stdin.on('end', shutdown)
@@ -1689,10 +1690,7 @@ try {
 // ─────────────────────────────────────────────────────────────────────
 
 // Updates of chats for another program on this machine (config.update_tap).
-const updateTap = config.update_tap !== undefined
-  ? await startUpdateTap(config, log, { realBotId: bot.botInfo.id, offNote: join(statePaths.root, 'update-tap.off') })
-  : undefined
-if (updateTap !== undefined) handlerDeps.ownerWaiting = updateTap
+const updateTap = config.update_tap !== undefined ? await startUpdateTap(config, log) : undefined
 
 poller = new TelegramPoller({
   bot,

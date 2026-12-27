@@ -77,7 +77,6 @@ import {
   persistFragment,
   type PersistedAlbumMeta,
 } from './album-persistence.js'
-import type { OwnerWaiting } from './update-tap.js'
 import type { InboundWatcher } from './watcher.js'
 import {
   collectTelegramMetadata,
@@ -116,8 +115,6 @@ export interface AlbumEntry {
    *  (those builds dropped unaddressed fragments at the gate, so anything
    *  on disk was addressed at the time). */
   addressedAtPush?: boolean
-  /** Update tap: under what the owner waits for this item. Never on disk. */
-  ownerWait?: symbol
 }
 
 // Album-level dispatch deps. Subset of HandlerDeps used by sendAlbumNotification.
@@ -166,8 +163,6 @@ export interface HandlerDeps {
   // tests still compile — when absent, every media message goes through
   // the single-media path (no album merging).
   albumBuffer?: AlbumBuffer<AlbumEntry>
-  // Update tap: an album waits in the buffer after its handler has returned.
-  ownerWaiting?: OwnerWaiting
   // PR-A3 (2026-05-20): InboundWatcher fires an auto-reply «Агент занят»
   // when the owner sends plain text mid-tool. Optional so older tests
   // compile — when absent, the watcher branch is skipped and behaviour
@@ -1030,12 +1025,6 @@ async function tryRouteToAlbumBuffer(
     }
   }
 
-  // A number for each part: an album that is being sent must not end the
-  // waiting of parts that came later under the same key.
-  const ownerWait = input.chatType === 'private'
-    ? deps.ownerWaiting?.ownerWaits(Number(senderIdAtPush))
-    : undefined
-  if (ownerWait !== undefined) entry.ownerWait = ownerWait
   deps.albumBuffer.push(bufferKey, entry, (album) => {
     // Flush callback — dispatch once, then either drop the on-disk dir
     // (success) or move it to dead-letter (failure inside dispatch).
@@ -1069,9 +1058,6 @@ async function tryRouteToAlbumBuffer(
           chat_id: chatIdAtPush,
           error: err instanceof Error ? err.message : String(err),
         })
-      }
-      for (const { ownerWait: key } of album.messages) {
-        if (key !== undefined) deps.ownerWaiting?.ownerHanded(key)
       }
       if (!deps.statePaths?.root) return
       if (flushOk) {

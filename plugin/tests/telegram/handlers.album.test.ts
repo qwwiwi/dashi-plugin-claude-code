@@ -48,7 +48,6 @@ import {
   type PersistedAlbumMeta,
   type RecoveredAlbum,
 } from '../../src/telegram/album-persistence.js'
-import type { OwnerWaiting } from '../../src/telegram/update-tap.js'
 import type { AppConfig, StatePaths } from '../../src/config.js'
 import { createLogger } from '../../src/log.js'
 import type { TelegramApi } from '../../src/channel/tools.js'
@@ -454,75 +453,6 @@ describe('AlbumBuffer chat isolation (Bug #1)', () => {
 // ─────────────────────────────────────────────────────────────────────
 // Bug #2 — durability: persistence happens before the buffer is fed
 // ─────────────────────────────────────────────────────────────────────
-
-describe('update tap: the owner waits until the album is with the session', () => {
-  // Numbers what waits; only 164795011 is the owner here.
-  function noted(said: string[]): OwnerWaiting {
-    const keys: Array<number | symbol> = []
-    return {
-      ownerWaits: (from) => {
-        if (from !== 164795011) return undefined
-        const key = Symbol('waits')
-        said.push(`waits ${keys.push(key)}`)
-        return key
-      },
-      ownerHanded: (key) => void said.push(`handed ${keys.indexOf(key) + 1}`),
-    }
-  }
-  const part = (messageId: number): Context =>
-    makeAlbumCtx({ chatId: 164795011, fromId: 164795011, messageId, mediaGroupId: 'mg', fileId: `d${messageId}` })
-
-  test.each([['delivered', false], ['refused by the session', true]])('%s', async (_name, fails) => {
-    const clock = makeClock()
-    const said: string[] = []
-    const { deps, statePaths } = makeDeps({
-      albumBuffer: makeBuffer(50, clock),
-      server: { notification: async () => { said.push('session'); if (fails) throw new Error('x') } },
-    })
-    deps.ownerWaiting = noted(said)
-    await handleInboundDocument(part(1), deps)
-    expect(said).toEqual(['waits 1'])
-    await clock.tick(60)
-    expect(said).toEqual(['waits 1', 'session', 'handed 1'])
-    rmSync(statePaths.root, { recursive: true, force: true })
-  })
-
-  test('a portion that is still being sent does not end the waiting of the next one', async () => {
-    const clock = makeClock()
-    const said: string[] = []
-    const sent: Array<() => void> = []
-    const { deps, statePaths } = makeDeps({
-      albumBuffer: makeBuffer(50, clock),
-      server: { notification: () => new Promise<void>((resolve) => { sent.push(resolve) }) },
-    })
-    deps.ownerWaiting = noted(said)
-    await handleInboundDocument(part(1), deps)
-    await handleInboundDocument(part(2), deps)
-    await clock.tick(60)
-    await handleInboundDocument(part(3), deps) // same album, came too late
-    sent[0]?.()
-    await new Promise((r) => setTimeout(r, 20))
-    expect(said).toEqual(['waits 1', 'waits 2', 'waits 3', 'handed 1', 'handed 2'])
-    await clock.tick(60)
-    sent[1]?.()
-    await new Promise((r) => setTimeout(r, 20))
-    expect(said.at(-1)).toBe('handed 3')
-    rmSync(statePaths.root, { recursive: true, force: true })
-  })
-
-  test('nobody waits for the album of another allowed user', async () => {
-    const clock = makeClock()
-    const said: string[] = []
-    const { deps, statePaths } = makeDeps({ albumBuffer: makeBuffer(50, clock) })
-    deps.ownerWaiting = noted(said)
-    await handleInboundDocument(
-      makeAlbumCtx({ chatId: 164795012, fromId: 164795012, messageId: 1, mediaGroupId: 'mg', fileId: 'd' }), deps,
-    )
-    await clock.tick(60)
-    expect(said).toEqual([])
-    rmSync(statePaths.root, { recursive: true, force: true })
-  })
-})
 
 describe('Album fragment persistence (Bug #2)', () => {
   test('a buffered album fragment is written to disk before the timer fires', async () => {
