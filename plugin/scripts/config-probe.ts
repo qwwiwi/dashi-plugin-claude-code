@@ -28,8 +28,8 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
 import { loadPolicyFromPath, resolveMultichatPaths, shouldLiveProgressForChat, shouldMirrorTmuxForChat, type MultichatPolicy } from '../src/chats/policy-loader.js'
-import { AppConfigSchema, configFilePath, loadConfig, resolveDisplayRecipient, type AppConfig, type DisplayRecipient } from '../src/config.js'
-import { loadEnvFile, prebootEnvFile } from '../src/preboot-env.js'
+import { AppConfigSchema, loadConfig, resolveDisplayRecipient, type AppConfig, type DisplayRecipient } from '../src/config.js'
+import { configFilePath, loadEnvFile, prebootEnvFile } from '../src/preboot-env.js'
 
 export type ProbeReason = 'missing' | 'invalid' | 'unreadable' | 'token' | 'probe' | 'account'
 

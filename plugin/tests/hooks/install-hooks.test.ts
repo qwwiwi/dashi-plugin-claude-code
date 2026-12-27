@@ -679,6 +679,23 @@ describe('install-hooks.sh — live message flags', () => {
     expect([off.PreToolUse, off.PreCompact]).toEqual([undefined, undefined])
   })
 
+  test('a config file named only in the .env of the plugin is the one that counts', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    const file = join(tmp, 'other.json')
+    writeFileSync(join(stateDir, '.env'), `TELEGRAM_CONFIG_FILE=${file}\n`)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_progress: { enabled: true } }))
+    writeFileSync(file, JSON.stringify({ live_phrase: { enabled: true } }))
+    expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    const hooks = patchedHooks(readJson())
+    expect(hooks.PreToolUse![0]!.matcher).toStartWith('Read|Grep|Glob|')
+    expect(hooks.PreCompact).toHaveLength(1)
+
+    writeFileSync(file, '{}')
+    expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    expect(patchedHooks(readJson()).PreToolUse).toBeUndefined()
+  })
+
   test('the reminder is told the config file of the plugin, and only with the live phrase on', () => {
     const stateDir = join(tmp, 'state')
     mkdirSync(stateDir)

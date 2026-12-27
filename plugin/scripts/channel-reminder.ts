@@ -206,22 +206,11 @@ const LIVE_STEPS_REMINDER =
  * Does the plugin show the live phrase in this chat? Asked of the plugin's own
  * code over the plugin's own settings (its `.env` and config file, the owner,
  * the chat policy): a raw look at `live_phrase.enabled` would hide the line
- * about the steps in a chat that has no phrase. Loaded only when the config
- * switches the phrase on, so nobody else pays for it.
+ * about the steps in a chat that has no phrase. Asked only when the config
+ * switches the phrase on, so nobody else pays for loading the code.
  */
-async function hasLivePhrase(env: NodeJS.ProcessEnv, chatId: string): Promise<boolean> {
+async function hasLivePhrase(settings: NodeJS.ProcessEnv, cwd: string, chatId: string): Promise<boolean> {
   try {
-    // Relative paths mean the directory Claude Code was started in, as for the plugin.
-    const { loadEnvFile, prebootEnvFile } = await import('../src/preboot-env.js')
-    const cwd = env.CLAUDE_PROJECT_DIR || process.cwd()
-    const settings: NodeJS.ProcessEnv = { ...env }
-    loadEnvFile(resolve(cwd, prebootEnvFile(env)), settings)
-    const stateDir = resolve(cwd, settings.TELEGRAM_STATE_DIR ?? '')
-    settings.TELEGRAM_STATE_DIR = stateDir
-    settings.TELEGRAM_CONFIG_FILE = resolve(cwd, settings.TELEGRAM_CONFIG_FILE || resolve(stateDir, 'config.json'))
-    const raw: unknown = JSON.parse(readFileSync(settings.TELEGRAM_CONFIG_FILE, 'utf8'))
-    if ((raw as { live_phrase?: { enabled?: unknown } } | null)?.live_phrase?.enabled !== true) return false
-
     const [{ loadConfig }, { loadPolicyFromPath, resolveMultichatPaths }, { livePhraseChat }] = await Promise.all([
       import('../src/config.js'),
       import('../src/chats/policy-loader.js'),
@@ -257,10 +246,16 @@ export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): P
     if (isFalsyEnv(env.TELEGRAM_LIVE_PROGRESS)) return undefined
     const stateDir = (env.TELEGRAM_STATE_DIR ?? '').trim()
     if (stateDir === '') return undefined
-    const configPath = env.TELEGRAM_CONFIG_FILE?.trim() || resolve(stateDir, 'config.json')
-    const config: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
-    const live = (config as { live_progress?: { enabled?: unknown } } | null)?.live_progress
-    if (live?.enabled !== true) return undefined
+    // The plugin's own way to its config file. Relative paths mean the directory
+    // Claude Code was started in, as for the plugin.
+    const { bootEnv } = await import('../src/preboot-env.js')
+    const cwd = env.CLAUDE_PROJECT_DIR || process.cwd()
+    const settings = bootEnv(env, cwd)
+    const config = JSON.parse(readFileSync(settings.TELEGRAM_CONFIG_FILE, 'utf8')) as {
+      live_progress?: { enabled?: unknown }
+      live_phrase?: { enabled?: unknown }
+    } | null
+    if (config?.live_progress?.enabled !== true) return undefined
     try {
       const state: unknown = JSON.parse(readFileSync(resolve(stateDir, 'live-progress.json'), 'utf8'))
       if ((state as { switched_off?: unknown } | null)?.switched_off === true) return undefined
@@ -268,7 +263,7 @@ export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): P
       // No state file yet: the switch is on.
     }
     // The live phrase stands instead of the live message: nobody sees the steps.
-    if (await hasLivePhrase(env, chatId)) return undefined
+    if (config.live_phrase?.enabled === true && (await hasLivePhrase(settings, cwd, chatId))) return undefined
     return LIVE_STEPS_REMINDER
   } catch {
     return undefined

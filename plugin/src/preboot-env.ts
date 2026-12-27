@@ -42,6 +42,34 @@ export function loadEnvFile(envFile: string, env: NodeJS.ProcessEnv): void {
 }
 
 /**
+ * The config.json loadConfig reads: TELEGRAM_CONFIG_FILE, else
+ * <TELEGRAM_STATE_DIR or the default state dir>/config.json. Relative paths
+ * resolve against the process cwd (the launch workspace for the channel).
+ */
+export function configFilePath(env: { TELEGRAM_STATE_DIR?: string | undefined, TELEGRAM_CONFIG_FILE?: string | undefined }): string {
+  const stateRoot = env.TELEGRAM_STATE_DIR
+    ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
+  return env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
+}
+
+/**
+ * What the server knows after its boot, for the scripts next to it: `<state>/.env`
+ * is applied and both paths are absolute. `cwd` stands for the directory the
+ * server was started in.
+ */
+export function bootEnv(
+  env: NodeJS.ProcessEnv, cwd: string = process.cwd(),
+): NodeJS.ProcessEnv & { TELEGRAM_STATE_DIR: string, TELEGRAM_CONFIG_FILE: string } {
+  const settings: NodeJS.ProcessEnv = { ...env }
+  loadEnvFile(resolve(cwd, prebootEnvFile(env)), settings)
+  return {
+    ...settings,
+    TELEGRAM_STATE_DIR: resolve(cwd, prebootStateDir(settings)),
+    TELEGRAM_CONFIG_FILE: resolve(cwd, configFilePath({ TELEGRAM_STATE_DIR: settings.TELEGRAM_STATE_DIR, TELEGRAM_CONFIG_FILE: settings.TELEGRAM_CONFIG_FILE })),
+  }
+}
+
+/**
  * For the Claude Code hooks: fills an unset TELEGRAM_WEBHOOK_TOKEN from the same
  * `<state>/.env` the server reads at boot. Only that key. Only with an explicit
  * state directory: group-chat sessions are stripped of it on purpose and must

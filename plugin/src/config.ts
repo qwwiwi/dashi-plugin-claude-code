@@ -8,6 +8,7 @@ import { join } from 'path'
 import { z } from 'zod'
 
 import { DEFAULT_GUEST_COLLAPSE_THRESHOLD } from './format/guest-layout.js'
+import { configFilePath } from './preboot-env.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // AppConfig — the merged, validated runtime config.
@@ -714,17 +715,6 @@ function parseCsvChatIds(csv: string): Array<number | string> {
   return ids
 }
 
-/**
- * The config.json loadConfig reads: TELEGRAM_CONFIG_FILE, else
- * <TELEGRAM_STATE_DIR or the default state dir>/config.json. Relative paths
- * resolve against the process cwd (the launch workspace for the channel).
- */
-export function configFilePath(env: { TELEGRAM_STATE_DIR?: string | undefined, TELEGRAM_CONFIG_FILE?: string | undefined }): string {
-  const stateRoot = env.TELEGRAM_STATE_DIR
-    ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
-  return env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
-}
-
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
   let parsedEnv: RuntimeEnv
   try {
@@ -928,7 +918,7 @@ export function getStatePaths(_config: AppConfig, env: RuntimeEnv): StatePaths {
   return {
     root,
     env: join(root, '.env'),
-    config: env.TELEGRAM_CONFIG_FILE ?? join(root, 'config.json'),
+    config: configFilePath(env),
     // M4 (PLAN.md alignment): the persisted allowlist file is `allowlist.json`.
     // Earlier code used `access.json` (inherited from the official plugin).
     // The boot path in server.ts performs a one-shot migration of any stale

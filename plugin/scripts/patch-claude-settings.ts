@@ -24,6 +24,8 @@ import { homedir } from 'os'
 import { basename, dirname, join, normalize, resolve as pathResolve } from 'path'
 import { fileURLToPath } from 'url'
 
+import { bootEnv } from '../src/preboot-env.js'
+
 const MARKER = 'dashi-channel-hook'
 // Permission-gate PreToolUse hook (2026-06-09). Distinct marker so it
 // installs/updates alongside the notification-mirror hook without either
@@ -649,16 +651,13 @@ export function hasWideDashiFeeder(settings: SettingsShape, helperPath?: string)
 }
 
 // Best-effort read of the PLUGIN config (not the Claude settings being
-// patched) to see whether the per-tool consumers are enabled. Mirrors the
-// loadConfig path resolution: TELEGRAM_CONFIG_FILE, else
-// <TELEGRAM_STATE_DIR|~/.claude/channels/dashi-telegram-canary>/config.json.
+// patched) to see whether the per-tool consumers are enabled. The path is the
+// server's own (bootEnv), `<state>/.env` included.
 // Both status.enabled and progress.enabled default to FALSE in the schema, so
 // only an explicit `true` in config.json counts.
 function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
   try {
-    const stateRoot =
-      env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
-    const configPath = env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
+    const configPath = bootEnv(env).TELEGRAM_CONFIG_FILE
     if (!existsSync(configPath)) return false
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
       status?: { enabled?: unknown }
@@ -674,9 +673,7 @@ function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
 // (both default to false).
 function pluginSectionEnabled(env: NodeJS.ProcessEnv, section: 'live_progress' | 'live_phrase'): boolean {
   try {
-    const stateRoot =
-      env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
-    const configPath = env.TELEGRAM_CONFIG_FILE ?? join(stateRoot, 'config.json')
+    const configPath = bootEnv(env).TELEGRAM_CONFIG_FILE
     if (!existsSync(configPath)) return false
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
       live_progress?: { enabled?: unknown }

@@ -314,6 +314,22 @@ describe('autonomyReminder (registry injection)', () => {
       expect(await lineWith(on, { file: 'other.json' })).toBeUndefined()
     })
 
+    test('a config file named only in the .env of the plugin counts, for both switches', async () => {
+      const dir = mkdtempSync(joinNode(tmpdir(), 'reminder-dotenv-'))
+      const env = { CHAT_ID: String(OWNER), TELEGRAM_STATE_DIR: dir, CLAUDE_PROJECT_DIR: dir, CLAUDE_WORKSPACE_DIR: dir }
+      const named = (config: unknown): void => writeFileSyncNode(joinNode(dir, 'other.json'), JSON.stringify(config), 'utf8')
+      try {
+        writeFileSyncNode(joinNode(dir, '.env'), 'TELEGRAM_CONFIG_FILE=other.json\n', 'utf8')
+        named({ ...on, live_phrase: { enabled: false } })
+        expect(await liveStepsReminder(env)).toContain('description')
+        writeFileSyncNode(joinNode(dir, 'config.json'), JSON.stringify({ ...on, live_phrase: { enabled: false } }), 'utf8')
+        named(on)
+        expect(await liveStepsReminder(env)).toBeUndefined()
+      } finally {
+        rmSyncNode(dir, { recursive: true, force: true })
+      }
+    })
+
     test('the owner named in the .env of the plugin counts', async () => {
       const { allowed_user_ids: _u, allowed_chat_ids: _c, ...rest } = on
       expect(await lineWith(rest, { dotenv: `TELEGRAM_ALLOWED_USER_IDS=${OWNER}\n` })).toBeUndefined()
