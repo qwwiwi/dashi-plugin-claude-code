@@ -37,6 +37,8 @@ export class PhraseApi extends FakeApi {
   icons: IconMode = 'premium'
   /** While set, editMessageText waits for it (an edit in flight). */
   editGate: Promise<void> | null = null
+  /** While set, deleteMessage waits for it. */
+  deleteGate: Promise<void> | null = null
   /** Message ids on screen, with their text. */
   screen = new Map<number, string>()
 
@@ -61,6 +63,7 @@ export class PhraseApi extends FakeApi {
 
   override async deleteMessage(chatId: string, messageId: number, opts: Record<string, unknown> = {}): Promise<void> {
     await super.deleteMessage(chatId, messageId, opts)
+    if (this.deleteGate !== null) await this.deleteGate
     this.screen.delete(messageId)
   }
 

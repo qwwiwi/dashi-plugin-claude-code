@@ -144,6 +144,8 @@ const ALLOWED_WITH_TAP: typeof ALLOWED_UPDATES = [...ALLOWED_UPDATES, 'my_chat_m
 
 export interface TokenLock {
   acquire(statePaths: StatePaths): boolean
+  /** Does this process hold it right now? */
+  held(statePaths: StatePaths): boolean
   release(statePaths: StatePaths): void
 }
 
@@ -285,6 +287,10 @@ export function acquireWithHooks(statePaths: StatePaths, hooks: AcquireHooks): b
 export const tokenLock: TokenLock = {
   acquire(statePaths: StatePaths): boolean {
     return acquireWithHooks(statePaths, realHooks)
+  },
+
+  held(statePaths: StatePaths): boolean {
+    return realHooks.readPidFile(statePaths.pid) === process.pid
   },
 
   release(statePaths: StatePaths): void {

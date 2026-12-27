@@ -762,6 +762,35 @@ describe('restart', () => {
     expect(after.api.calls).toEqual([])
   })
 
+  test('a token of another bot than the configured one deletes nothing, not even its own lines', async () => {
+    const other = makePhraseRig({ config: { ...phraseConfig(), bot_id: 2 } })
+    await asked(other)
+    const after = makePhraseRig({ stateFile: other.stateFile }) // configured for BOT
+    after.phrase.recover(2)
+    await after.clock.advance(60_000)
+    expect(after.api.calls).toEqual([])
+    expect(onDisk(other)).toEqual([{ bot_id: 2, chat_id: OWNER, message_id: 100 }])
+  })
+
+  test('a process that no longer holds the bot leaves the journal to the next one', async () => {
+    let holds = true
+    const before = makePhraseRig({ holdsBot: () => holds })
+    await asked(before)
+    let letGo = (): void => {}
+    before.api.deleteGate = new Promise<void>((resolve) => { letGo = resolve })
+    void before.phrase.stop()
+    holds = false
+    const next = makePhraseRig({ stateFile: before.stateFile })
+    next.api.nextId = 200
+    await asked(next)
+    const both = [100, 200].map((message_id) => ({ bot_id: BOT, chat_id: OWNER, message_id }))
+    expect(onDisk(next)).toEqual(both)
+    letGo() // the old process ends its delete only now
+    await before.clock.advance(0)
+    expect(before.api.visible()).toEqual([])
+    expect(onDisk(next)).toEqual(both)
+  })
+
   test('a broken state file is ignored', async () => {
     const rig = makePhraseRig()
     for (const text of ['{', '[]', '{"messages":[{"chat_id":"-100","message_id":1},{"chat_id":"701","message_id":"x"},null,{"chat_id":"701","message_id":7}]}']) {

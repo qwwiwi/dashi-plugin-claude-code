@@ -147,6 +147,12 @@ describe('live phrase recovery at channel startup', () => {
     expect(at).toBeGreaterThan(source.indexOf('await bot.init()'))
     expect(at).toBeLessThan(source.indexOf('await startWebhookServer('))
   })
+
+  test('the journal is written by the holder of the bot only, and with the key it holds the bot to the end', () => {
+    const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+    expect(source).toContain('holdsBot: () => tokenLock.held(statePaths),')
+    expect(source).toContain('const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true')
+  })
 })
 
 describe('update tap in server.ts', () => {
@@ -159,10 +165,10 @@ describe('update tap in server.ts', () => {
   })
 
   test('with the key the process lock is given up at the exit only, and the next process waits for it', () => {
-    expect(source).toContain('acquireTokenLock(statePaths, config.update_tap === undefined ? 0 : 5_000)')
+    expect(source).toContain('acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0)')
     const shutdown = source.slice(source.indexOf('function shutdown()'), source.indexOf("process.stdin.on('end', shutdown)"))
     expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(2)
-    expect(shutdown).toContain('if (config.update_tap === undefined) tokenLock.release(statePaths)')
+    expect(shutdown).toContain('if (!holdsBotToExit) tokenLock.release(statePaths)')
     expect(shutdown).toMatch(/const exit = \(\): void => \{\s+tokenLock\.release\(statePaths\)\s+process\.exit\(0\)\s+\}\s+setTimeout\(exit, 2000\)/)
     expect(shutdown).toMatch(/steps: \[stopPoller, [^\]]*\],\s+stopBot: \(\) => bot\.stop\(\),\s+exit,/)
   })

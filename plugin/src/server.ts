@@ -389,8 +389,11 @@ if (config.multichat.enabled) {
 
 mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 
-// With update_tap a former process keeps the lock until it has stopped (2 s at most).
-if (!(await acquireTokenLock(statePaths, config.update_tap === undefined ? 0 : 5_000))) {
+// The poller with update_tap and the journal of the live phrase are written until
+// the process has stopped (2 s at most): with either, the lock is kept as long,
+// and the next process waits for it.
+const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true
+if (!(await acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
   // holder. Both calls are pure reads, no side effects, no signals.
@@ -496,6 +499,7 @@ const livePhrase = new LivePhrase({
   log,
   policy: multichatPolicy ?? null,
   stateFile: join(statePaths.root, 'live-phrase.json'),
+  holdsBot: () => tokenLock.held(statePaths),
 })
 // Where the live phrase is on, no other surface shows the same work.
 const muted = (chatId: string): boolean => livePhrase.owns(chatId)
@@ -1576,9 +1580,8 @@ function shutdown(): void {
     log.warn('album drain failed', { error: err instanceof Error ? err.message : String(err) })
   }
 
-  // With update_tap the poller still writes its state until it has stopped: the
-  // next process must not begin before that.
-  if (config.update_tap === undefined) tokenLock.release(statePaths)
+  // The next process must not begin while this one still writes its state.
+  if (!holdsBotToExit) tokenLock.release(statePaths)
   const exit = (): void => {
     tokenLock.release(statePaths)
     process.exit(0)

@@ -53,6 +53,11 @@ describe('tokenLock atomic acquire (TASK-7 bug A)', () => {
     expect(tokenLock.acquire(paths)).toBe(true)
     const after2 = readFileSync(paths.pid, 'utf8').trim()
     expect(after2).toBe(String(process.pid))
+    expect(tokenLock.held(paths)).toBe(true)
+    writeFileSync(paths.pid, String(process.ppid))
+    expect(tokenLock.held(paths)).toBe(false)
+    rmSync(paths.pid)
+    expect(tokenLock.held(paths)).toBe(false)
   })
 
   test('two competing creators: exclusive create lets only one win', () => {

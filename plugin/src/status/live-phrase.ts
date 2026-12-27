@@ -110,6 +110,9 @@ export interface LivePhraseDeps {
   policy: MultichatPolicy | null
   // Where the ids of messages on screen are kept. Absent = not persisted.
   stateFile?: string
+  // Does this process still hold the bot? Whoever does not may not write the
+  // state file: the next process writes it by now. Absent = always.
+  holdsBot?: () => boolean
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -164,11 +167,11 @@ export class LivePhrase {
   /** The one chat that may show the line; '' = nobody. */
   private readonly chatId: string
   private readonly stateFile: string | undefined
+  private readonly holdsBot: () => boolean
   private readonly now: () => number
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout
   private readonly clearTimer: (handle: NodeJS.Timeout) => void
-  /** The configured bot until `recover` names the one Telegram confirmed. */
-  private botId: number
+  private readonly botId: number
 
   // Questions and turns.
   private open: Question[] = []
@@ -196,6 +199,7 @@ export class LivePhrase {
     this.settings = deps.config.live_phrase
     this.botId = deps.config.bot_id
     this.stateFile = deps.stateFile
+    this.holdsBot = deps.holdsBot ?? (() => true)
     this.now = deps.now ?? (() => Date.now())
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
@@ -308,11 +312,12 @@ export class LivePhrase {
 
   /**
    * Boot, once Telegram said which bot this is: delete what an earlier process
-   * of the same bot left on screen, also when the feature is off now.
+   * of the same bot left on screen, also when the feature is off now. A token of
+   * another bot than the configured one sends nothing: the start fails on it.
    */
   recover(botId: number): void {
     this.guard('recover', () => {
-      this.botId = botId
+      if (botId !== this.botId) return
       for (const r of this.readRecords()) {
         if (r.bot_id === botId) this.track(this.remove(r))
       }
@@ -698,11 +703,12 @@ export class LivePhrase {
     }
   }
 
-  // Read, change, write: the file may hold lines of another bot, or of a
-  // process that has not quite ended.
+  // Read, change, write in one go: the file may hold lines of another bot. What
+  // is left unsaid here costs the next process one more delete.
   private updateRecords(change: (all: ScreenRecord[]) => ScreenRecord[]): void {
     if (this.stateFile === undefined) return
     try {
+      if (!this.holdsBot()) return
       const messages = change(this.readRecords())
       if (messages.length === 0) {
         rmSync(this.stateFile, { force: true })
