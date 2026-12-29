@@ -130,7 +130,7 @@ For an agent that works on its own, start from the [autonomous-claude-md](https:
 | Pinned card | How full the conversation's memory is, the task list and a «Сжать» (shorten) button | on |
 | Commands | `/stop`, `/compact`, `/new`, `/status` and others, [see below](#commands) | on |
 | Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([widgets](plugin/docs/widgets.md)) | on, private chat only |
-| Voice messages | Turned into text by a recognition service | needs a key, [see below](#voice-messages) |
+| Voice messages | Transcribed locally or by a cloud service | needs a local command or cloud key, [see below](#voice-messages) |
 | Live progress | One silent message lists the steps in plain words and folds into a line when the answer arrives | on, private chat only |
 | Terminal mirror | The last lines of the terminal in one message that updates itself ([guide](docs/GUIDE.md#6-terminal-mirror)) | on, private chat only |
 | Permission buttons | When Claude Code asks for permission, the question comes with «Разрешить» (allow) and «Отклонить» (deny) | off, [switch on](#live-progress-and-buttons) |
@@ -158,13 +158,13 @@ Every command in detail: [guide, section 5](docs/GUIDE.md#channel-control-comman
 
 ### Voice messages
 
-A voice message goes to a recognition service, comes back as text, and the agent reads it as an ordinary message. We recommend [Loore](https://loore.ai/register): it runs the Whisper model and takes 1 coin per started minute with the default model.
+The agent reads a transcribed voice message as ordinary text. Set `voice.local` in `config.json` to try a local command first. For cloud recognition, we recommend Loore, which takes 1 coin per started minute with the default model. [Loore](https://loore.ai/register)
 
 1. Sign up at <https://loore.ai/register>, open <https://app.loore.ai/cabinet/management-keys>, press «Создать ключ» (create key) and choose «Ключ агента» (agent key). The key is shown once. Set a spending limit for it.
 2. Add it to `~/.claude/channels/myagent/channel.env` as a new line without spaces: `LOORE_API_KEY=your_key`.
 3. Restart the bot (the command is in [Everyday use](#everyday-use)) and send it a voice message.
 
-The recording itself is sent to that service. If you already have a Groq key, `GROQ_API_KEY` works too. Models, limits and errors: [guide, section 7](docs/GUIDE.md#7-media-and-voice).
+Cloud recognition sends the recording to the chosen service. If you already have a Groq key, `GROQ_API_KEY` works too. The guide covers local setup, models, limits and errors. [Guide, section 7](docs/GUIDE.md#7-media-and-voice)
 
 ### Live progress and buttons
 
@@ -210,7 +210,7 @@ After a network failure the plugin reconnects by itself. If the session crashes,
 - **Who can write.** Only the Telegram IDs in `allowed_user_ids`; the installer puts yours there. Without at least one ID the plugin refuses to start. Change the list in the file on the computer, never because a chat message asked for it.
 - **What the agent may do.** By default it asks nothing. To get confirmations, remove `--permission-mode bypassPermissions` from the start command in `~/.claude/channels/myagent/channel-wrapper.sh`: Claude Code will then ask for permission. To get its questions in the chat with buttons, switch them on in [Live progress and buttons](#live-progress-and-buttons). You can also keep the mode and add the plugin's own check of risky commands: [permission gate](docs/GUIDE.md#the-permission-gate-is-optional).
 - **Secrets.** The bot token is stored in `channel.env`, readable only by your user. Before sending, the plugin hides known key formats and long random strings. This is a safety net, not a guarantee: a secret written in ordinary words is not recognised.
-- **What leaves your computer.** Messages go through Telegram, the conversation goes to Anthropic as in any Claude Code session, and voice recordings go to the recognition service you chose.
+- **What leaves your computer.** Messages go through Telegram, and the conversation goes to Anthropic as in any Claude Code session. Cloud recognition sends voice recordings to the service you chose.
 - **If a token leaks,** ask @BotFather for a new one and replace it in `channel.env`.
 
 All the layers and their limits: [guide, section 10](docs/GUIDE.md#10-security).

@@ -11,12 +11,12 @@
 // trivially parseable and never confused with a sentence the user actually
 // typed.
 //
-// Voice transcription is OPTIONAL: missing LOORE_API_KEY and GROQ_API_KEY
-// does NOT crash the handler — we emit a `transcription_status="missing_key"`
-// descriptor and let Claude decide whether to ask the user to enable it.
+// Voice transcription is optional. With no local command or cloud key, the
+// descriptor carries `transcription_status="missing_key"`.
 
 import { escapeHtmlAttr } from '../format/html.js'
 import { redactSecrets } from '../safety/redact.js'
+import { acquireLocalVoiceSlot, runLocalVoice, type LocalVoiceResult } from './voice-local.js'
 import {
   checkLooreSetup,
   LOORE_LOCAL_FAILURE_REASON,
@@ -24,6 +24,7 @@ import {
   transcribeWithLoore,
 } from './voice-loore.js'
 import type { AppConfig } from '../config.js'
+import type { Logger } from '../log.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // MediaDescriptor — discriminated union over the eight media kinds the
@@ -250,6 +251,7 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 
 // 25MB limit of Loore and Groq. Conservative: include HTTP overhead margin.
 const VOICE_MAX_BYTES = 25 * 1024 * 1024
+const LOCAL_VOICE_FAILURE = 'Local voice transcription failed. Send the voice message again'
 
 export interface VoiceTranscriptionInput {
   fileId: string
@@ -266,6 +268,7 @@ export interface VoiceTranscriptionInput {
   readFile?: (path: string) => Promise<Uint8Array>
   // Optional override of the Loore request timeout (tests).
   timeoutMs?: number
+  log?: Pick<Logger, 'info'>
 }
 
 export interface VoiceTranscriptionResult {
@@ -273,7 +276,7 @@ export interface VoiceTranscriptionResult {
   status: 'ok' | 'missing_key' | 'failed' | 'skipped'
   // Diagnostic for the log.
   errorMessage?: string
-  // Human-readable reason for the agent (Loore only).
+  // Human-readable reason for the agent.
   userError?: string
 }
 
@@ -313,6 +316,23 @@ function selectVoiceService(
   return undefined
 }
 
+function voiceTooLarge(size: number | undefined, loore: boolean): VoiceTranscriptionResult | undefined {
+  if (size !== undefined && size > VOICE_MAX_BYTES) {
+    return {
+      status: 'skipped',
+      errorMessage: `file too large for whisper (${size} > ${VOICE_MAX_BYTES} bytes)`,
+      ...(loore ? { userError: LOORE_TOO_LARGE_REASON } : {}),
+    }
+  }
+  return undefined
+}
+
+async function readVoiceFile(input: VoiceTranscriptionInput, path: string): Promise<Uint8Array> {
+  if (input.readFile) return input.readFile(path)
+  const fs = await import('node:fs/promises')
+  return fs.readFile(path)
+}
+
 export async function maybeTranscribeVoice(
   input: VoiceTranscriptionInput,
   config: AppConfig,
@@ -323,50 +343,83 @@ export async function maybeTranscribeVoice(
     return { status: 'skipped', errorMessage: 'voice provider disabled in config' }
   }
 
+  const { local, model } = config.voice
   const selected = selectVoiceService(config.voice.provider, env)
-  if (!selected) {
-    return { status: 'missing_key' }
-  }
-  const { service, key } = selected
-  const loore = service === 'loore' ? checkLooreSetup(key, config.voice.model) : undefined
+  if (!local && !selected) return { status: 'missing_key' }
+  const usesLoore = selected?.service === 'loore'
+  // Keep the cloud-only preflight before download. With local enabled,
+  // defer it until the local attempt needs a fallback.
+  let loore = !local && usesLoore ? checkLooreSetup(selected.key, model) : undefined
   if (loore && !loore.ok) return loore.result
-  // Agent-facing reason: Loore only, Groq results stay without it.
-  const looreReason = (userError: string): { userError?: string } => (loore ? { userError } : {})
 
-  // Size guard BEFORE download. `input.size` is the Telegram-reported
-  // file size and is reliable for voice/audio attachments.
-  if (input.size !== undefined && input.size > VOICE_MAX_BYTES) {
-    return {
-      status: 'skipped',
-      errorMessage: `file too large for whisper (${input.size} > ${VOICE_MAX_BYTES} bytes)`,
-      ...looreReason(LOORE_TOO_LARGE_REASON),
-    }
-  }
+  const reportedOversize = voiceTooLarge(input.size, usesLoore)
+  if (reportedOversize) return reportedOversize
 
   const fetchFn = input.fetchImpl ?? fetch
-
+  let localError = 'download_error'
   try {
     const downloaded = await input.downloadFile(input.fileId)
+    localError = 'transcription_error'
 
     // Re-check actual size after download — Telegram metadata can lag.
-    if (downloaded.size !== undefined && downloaded.size > VOICE_MAX_BYTES) {
+    const downloadedOversize = voiceTooLarge(downloaded.size, usesLoore)
+    if (downloadedOversize) return downloadedOversize
+
+    let bytes: Uint8Array | undefined
+    let localFailure: string | undefined
+    if (local) {
+      let attempt: LocalVoiceResult = { reason: 'queue_timeout' }
+      const release = await acquireLocalVoiceSlot()
+      if (release) {
+        try {
+          // Keep the downloaded bytes for the cloud even if the command
+          // changes the file. Queued requests don't hold audio buffers.
+          localError = 'file_read_error'
+          bytes = await readVoiceFile(input, downloaded.path)
+          localError = 'transcription_error'
+          const oversize = voiceTooLarge(bytes.byteLength, usesLoore)
+          if (oversize) return oversize
+          attempt = await runLocalVoice(local, downloaded.path)
+        } finally {
+          release()
+        }
+      }
+
+      if ('transcript' in attempt) {
+        input.log?.info('voice transcription route', { route: 'local' })
+        return { status: 'ok', transcript: attempt.transcript }
+      }
+
+      localFailure = attempt.reason
+      input.log?.info('voice transcription route', {
+        route: selected ? 'cloud' : 'local',
+        provider: selected?.service,
+        localFailure,
+        exitCode: attempt.exitCode,
+      })
+    }
+
+    if (!selected) {
+      if (localFailure === 'empty') return { status: 'ok', transcript: '' }
       return {
-        status: 'skipped',
-        errorMessage: `file too large for whisper (${downloaded.size} > ${VOICE_MAX_BYTES} bytes)`,
-        ...looreReason(LOORE_TOO_LARGE_REASON),
+        status: 'failed',
+        userError: LOCAL_VOICE_FAILURE,
+        ...(localFailure !== undefined ? { errorMessage: localFailure } : {}),
       }
     }
 
-    // Read bytes — prefer injected reader, otherwise dynamic import of
-    // node:fs/promises so the module stays usable from environments
-    // where the test fully stubs downloadFile/readFile.
-    let bytes: Uint8Array
-    if (input.readFile) {
-      bytes = await input.readFile(downloaded.path)
-    } else {
-      const fs = await import('node:fs/promises')
-      bytes = await fs.readFile(downloaded.path)
+    if (local && usesLoore) {
+      loore = checkLooreSetup(selected.key, model)
+      if (!loore.ok) return loore.result
     }
+
+    // At this point both local and cloud-only paths have selected a cloud.
+    // The local path can arrive without a snapshot after a queue timeout.
+    localError = 'file_read_error'
+    bytes ??= await readVoiceFile(input, downloaded.path)
+    localError = 'transcription_error'
+    const oversize = local && voiceTooLarge(bytes.byteLength, usesLoore)
+    if (oversize) return oversize
 
     // Groq Whisper validates by FILENAME extension and rejects `.oga` even
     // though the bytes are valid Ogg/Opus. Telegram voice messages always
@@ -380,15 +433,17 @@ export async function maybeTranscribeVoice(
     }
 
     return loore
-      ? await transcribeWithLoore(upload, key, loore.model, config.voice.language, fetchFn, input.timeoutMs)
-      : await transcribeWithGroq(upload, key, config, fetchFn)
+      ? await transcribeWithLoore(upload, selected.key, loore.model, config.voice.language, fetchFn, input.timeoutMs)
+      : await transcribeWithGroq(upload, selected.key, config, fetchFn)
   } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err)
+    const userError = usesLoore ? LOORE_LOCAL_FAILURE_REASON : local && !selected ? LOCAL_VOICE_FAILURE : undefined
     return {
       status: 'failed',
-      errorMessage: redactSecrets(raw, [key]),
+      errorMessage: local
+        ? localError
+        : redactSecrets(err instanceof Error ? err.message : String(err), selected ? [selected.key] : []),
       // Fixed text: the exception may quote a file URL with the bot token.
-      ...looreReason(LOORE_LOCAL_FAILURE_REASON),
+      ...(userError !== undefined ? { userError } : {}),
     }
   }
 }

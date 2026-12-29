@@ -15,6 +15,13 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-29
+
+### Added
+- `voice.local` runs an optional local command first for Telegram voice messages.
+  If it fails, produces no text, or waits too long in the queue, the configured
+  Loore or Groq provider can use the same download in a single request.
+
 ## [1.7.5] — 2026-12-27
 
 ### Added
