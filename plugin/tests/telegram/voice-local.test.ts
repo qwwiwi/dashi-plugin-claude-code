@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +10,7 @@ import { AppConfigSchema, type AppConfig } from '../../src/config.js'
 import { createLogger, type Logger } from '../../src/log.js'
 import { buildVoiceDescriptor } from '../../src/telegram/media-descriptors.js'
 import { maybeTranscribeVoice, type VoiceEnv } from '../../src/telegram/media.js'
+import { runLocalVoice } from '../../src/telegram/voice-local.js'
 
 const GROQ = { GROQ_API_KEY: 'test-groq-fixture' }
 const LOORE = { LOORE_API_KEY: 'loore_live_fixtureonly' }
@@ -81,6 +84,57 @@ function harness(name = 'voice', downloadedSize?: number) {
     ),
   }
 }
+
+function stubCommand(hasPid = true) {
+  const child = Object.assign(new EventEmitter(), {
+    pid: hasPid ? 42_001 : undefined, stdout: new PassThrough(), stderr: new PassThrough(),
+  })
+  const spawn = spyOn(childProcess, 'spawn').mockReturnValue(child as unknown as childProcess.ChildProcess)
+  const kill = spyOn(process, 'kill').mockReturnValue(true)
+  return {
+    child,
+    kill,
+    restore: () => { spawn.mockRestore(); kill.mockRestore() },
+  }
+}
+
+describe('local voice command lifecycle', () => {
+  test.each(['timeout', 'spawn_error', 'output_limit', 'io_error'] as const)(
+    '%s settles and cleans up without child close', async (reason) => {
+      const { child, kill, restore } = stubCommand(reason !== 'spawn_error')
+      try {
+        const result = runLocalVoice({ command: ['/example/program'], timeout_ms: 20 }, 'voice.oga')
+        if (reason === 'spawn_error') child.emit('error', new Error('test spawn failure'))
+        if (reason === 'output_limit') child.stdout.emit('data', Buffer.alloc(256 * 1024 + 1))
+        if (reason === 'io_error') child.stdout.emit('error', new Error('test stream failure'))
+
+        const beforeClose = await Promise.race([result, Bun.sleep(200).then(() => 'pending')])
+        const destroyed = child.stdout.destroyed
+        child.emit('close', 0)
+        expect(beforeClose).toEqual({ reason })
+        expect(await result).toEqual({ reason })
+        expect(destroyed).toBe(true)
+        expect(kill.mock.calls).toEqual(reason === 'spawn_error' ? [] : [[-42_001, 'SIGKILL']])
+      } finally {
+        restore()
+      }
+    },
+  )
+
+  test('normal exit never signals the former process group', async () => {
+    const { child, kill, restore } = stubCommand()
+    try {
+      const result = runLocalVoice({ command: ['/example/program'], timeout_ms: 2_000 }, 'voice.oga')
+      child.stdout.emit('data', Buffer.from('local transcript'))
+      child.emit('exit', 0, null)
+      child.emit('close', 0)
+      expect(await result).toEqual({ transcript: 'local transcript' })
+      expect(kill).not.toHaveBeenCalled()
+    } finally {
+      restore()
+    }
+  })
+})
 
 describe('voice.local config', () => {
   test('optional and defaults timeout to 60000 when configured', () => {
@@ -224,18 +278,34 @@ describe('local voice transcription', () => {
     }
   })
 
-  test('logs only a short redacted stderr diagnostic on failure', async () => {
+  test('logs only the fixed command failure reason and numeric exit code', async () => {
     const h = harness()
     const command = script(`
-      console.error('failed near ' + ${JSON.stringify(GROQ.GROQ_API_KEY)})
-      console.error('more '.repeat(2_000))
+      console.error('private command diagnostic')
       process.exit(3)
     `)
     await h.run(local(command))
-    expect(h.lines()).toContain('failed near [REDACTED]')
-    expect(h.lines()).not.toContain(GROQ.GROQ_API_KEY)
-    expect(h.lines().length).toBeLessThan(500)
+    expect(h.lines()).not.toContain('private command diagnostic')
+    expect(h.lines()).toContain('"localFailure":"exit_nonzero"')
+    expect(h.lines()).toContain('"exitCode":3')
   })
+
+  test.each(['download_error', 'file_read_error'] as const)(
+    'reports a fixed %s only when local voice is configured', async (reason) => {
+      const h = harness()
+      const fixtureError = 'failure at ' + h.path
+      const fail = async () => { throw new Error(fixtureError) }
+      const input = {
+        fileId: voice.file_id,
+        downloadFile: reason === 'download_error' ? fail : h.downloadFile,
+        readFile: fail,
+      }
+      expect(await maybeTranscribeVoice(input, config(), GROQ))
+        .toEqual({ status: 'failed', errorMessage: fixtureError })
+      expect(await maybeTranscribeVoice(input, local(['/example/program']), GROQ))
+        .toEqual({ status: 'failed', errorMessage: reason })
+    },
+  )
 
   test('kills descendants that hold the pipes open after the command exits', async () => {
     const h = harness()
@@ -283,7 +353,7 @@ describe('local voice transcription', () => {
       second.run(local(command, 200), {}),
       third.run(local(command, 200), {}),
     ])
-    expect(all).toEqual(['first', 'second', 'third'].map((transcript) => ({ status: 'ok', transcript })))
+    expect(all).toEqual(['first', 'second', 'third'].map((transcript) => ({ status: 'ok' as const, transcript })))
     expect(readFileSync(trace, 'utf8')).toBe('first start\nfirst end\nsecond start\nsecond end\nthird start\nthird end\n')
   })
 
@@ -302,10 +372,11 @@ describe('local voice transcription', () => {
     `)
     const setOriginal = globalThis.setTimeout
     let queueTimers = 0
-    const clock = spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+    const setQueueTimer = (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
       const expireFirstWaiter = ms === 60_000 && ++queueTimers === 1
       return setOriginal(callback, expireFirstWaiter ? 50 : ms, ...args)
-    })
+    }
+    const clock = spyOn(globalThis, 'setTimeout').mockImplementation(setQueueTimer as unknown as typeof setTimeout)
     try {
       const [a, b, c] = await Promise.all([
         first.run(local(command), {}),

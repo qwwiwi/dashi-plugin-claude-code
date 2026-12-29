@@ -608,7 +608,7 @@ Set `voice.local` in `config.json`, for example:
 }
 ```
 
-The first array entry must be an absolute executable path. Add any fixed arguments after it. The plugin appends the downloaded file path, runs without a shell, closes stdin and passes only `PATH`, `HOME` and `LANG`. The command should exit with code 0 and print UTF-8 text to stdout (up to 256 KiB).
+The first array entry must be an absolute executable path. Add any fixed arguments after it. The plugin appends the downloaded file path, runs without a shell, closes stdin and passes only `PATH`, `HOME` and `LANG`. The command should exit with code 0 and print UTF-8 text to stdout (up to 256 KiB). Stdout must contain only the transcript. The local command accepts audio files up to 25 MiB.
 
 The execution timeout defaults to 60 seconds. Commands run one at a time per channel process. After up to 60 seconds in the queue, or if the command fails or returns empty text, the plugin tries the selected cloud provider once if its key is configured. Local success works without a cloud key. `voice.provider: "none"` disables voice transcription entirely.
 

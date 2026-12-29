@@ -356,9 +356,10 @@ export async function maybeTranscribeVoice(
   if (reportedOversize) return reportedOversize
 
   const fetchFn = input.fetchImpl ?? fetch
-  const secrets = local ? [...voiceSecrets(env), ...(selected ? [selected.key] : [])] : []
+  let localError = 'download_error'
   try {
     const downloaded = await input.downloadFile(input.fileId)
+    localError = 'transcription_error'
 
     // Re-check actual size after download — Telegram metadata can lag.
     const downloadedOversize = voiceTooLarge(downloaded.size, usesLoore)
@@ -373,10 +374,12 @@ export async function maybeTranscribeVoice(
         try {
           // Keep the downloaded bytes for the cloud even if the command
           // changes the file. Queued requests don't hold audio buffers.
+          localError = 'file_read_error'
           bytes = await readVoiceFile(input, downloaded.path)
+          localError = 'transcription_error'
           const oversize = voiceTooLarge(bytes.byteLength, usesLoore)
           if (oversize) return oversize
-          attempt = await runLocalVoice(local, downloaded.path, [...secrets, downloaded.path])
+          attempt = await runLocalVoice(local, downloaded.path)
         } finally {
           release()
         }
@@ -392,7 +395,7 @@ export async function maybeTranscribeVoice(
         route: selected ? 'cloud' : 'local',
         provider: selected?.service,
         localFailure,
-        stderr: attempt.stderr,
+        exitCode: attempt.exitCode,
       })
     }
 
@@ -412,7 +415,9 @@ export async function maybeTranscribeVoice(
 
     // At this point both local and cloud-only paths have selected a cloud.
     // The local path can arrive without a snapshot after a queue timeout.
+    localError = 'file_read_error'
     bytes ??= await readVoiceFile(input, downloaded.path)
+    localError = 'transcription_error'
     const oversize = local && voiceTooLarge(bytes.byteLength, usesLoore)
     if (oversize) return oversize
 
@@ -431,11 +436,12 @@ export async function maybeTranscribeVoice(
       ? await transcribeWithLoore(upload, selected.key, loore.model, config.voice.language, fetchFn, input.timeoutMs)
       : await transcribeWithGroq(upload, selected.key, config, fetchFn)
   } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err)
     const userError = usesLoore ? LOORE_LOCAL_FAILURE_REASON : local && !selected ? LOCAL_VOICE_FAILURE : undefined
     return {
       status: 'failed',
-      errorMessage: redactSecrets(raw, local ? secrets : selected ? [selected.key] : []),
+      errorMessage: local
+        ? localError
+        : redactSecrets(err instanceof Error ? err.message : String(err), selected ? [selected.key] : []),
       // Fixed text: the exception may quote a file URL with the bot token.
       ...(userError !== undefined ? { userError } : {}),
     }

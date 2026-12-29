@@ -15,7 +15,7 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
-## [1.7.6] — 2026-12-29
+## [1.8.0] — 2026-12-29
 
 ### Added
 - `voice.local` runs an optional local command first for Telegram voice messages.
