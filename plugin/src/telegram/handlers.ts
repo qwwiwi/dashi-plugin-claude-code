@@ -1600,8 +1600,8 @@ export async function handleInboundDocument(ctx: Context, deps: HandlerDeps): Pr
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Voice — transcribes if a Loore or Groq key is set. Transcript folds into
-// the descriptor; failure does not crash.
+// Voice — transcribes with a local command, Loore, or Groq.
+// The descriptor carries the transcript or failure status.
 // ─────────────────────────────────────────────────────────────────────
 
 export async function handleInboundVoice(ctx: Context, deps: HandlerDeps): Promise<void> {

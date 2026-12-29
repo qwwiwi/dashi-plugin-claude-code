@@ -70,7 +70,7 @@ Each test sends a Telegram DM from your test account (`<your-telegram-user-id>`)
 | 4 | Photo | send a photo | Claude reads inbox path |
 | 5 | Document | send a PDF | Channel meta has `attachment_kind=document` |
 | 6 | Voice (with LOORE_API_KEY, or GROQ_API_KEY as the alternative) | send voice message | Transcript in `<media>` tag |
-| 7 | Voice (without LOORE_API_KEY and GROQ_API_KEY) | send voice message | `transcription_status=missing_key` |
+| 7 | Voice (without cloud keys or `voice.local`) | send voice message | `transcription_status=missing_key` |
 | 8 | Album | send 3 photos in album | Single channel notification with `album_size=3` |
 | 9 | /status | "/status" | HTML reply listing bot_id, state_dir, workspace, uptime |
 | 10 | /help | "/help" | HTML reply listing OOB commands |
@@ -80,7 +80,7 @@ Each test sends a Telegram DM from your test account (`<your-telegram-user-id>`)
 | 14 | Permission deny | trigger Bash, press Deny | Bash refused |
 | 15 | Webhook (if enabled) | `curl -X POST http://127.0.0.1:8089/hooks/agent -H 'Authorization: Bearer <TELEGRAM_WEBHOOK_TOKEN>' -d '{...}'` | `meta.source=webhook` in Claude context |
 
-For tests 6/7, toggle by exporting `LOORE_API_KEY` (recommended; sign up at https://loore.ai/register, create an agent key at https://app.loore.ai/cabinet/management-keys) or `GROQ_API_KEY` before launch, or leaving both unset. Restart the tmux session after changing env. The audio is sent to the chosen service for recognition. With Loore, coins are spent from the Loore balance per started minute: Whisper Large V3 Turbo 1, Whisper Large V3 2.
+For tests 6/7, leave `voice.local` unset. Export `LOORE_API_KEY` or `GROQ_API_KEY` before launch for test 6 and leave both unset for test 7. Restart the tmux session after changing the environment. Cloud recognition sends the audio to the chosen service. The guide covers cloud keys, pricing and the local command. [Voice setup](../../docs/GUIDE.md#7-media-and-voice)
 
 For test 15, only run if the canary launch includes `TELEGRAM_WEBHOOK_PORT` and `TELEGRAM_WEBHOOK_TOKEN`.
 

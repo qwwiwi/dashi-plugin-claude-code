@@ -594,7 +594,23 @@ When the agent needs the bytes, it calls the `download_attachment(file_id, chat_
 
 ### Voice
 
-The bot turns a voice message into text, and the agent reads it like a normal message. A Whisper model does the recognition. **The audio itself is sent to the service you choose for recognition.** The recommended service is Loore; Groq is the alternative.
+The bot turns a voice message into text, and the agent reads it like a normal message. You can run recognition locally or send the audio to Loore or Groq.
+
+#### Local command (optional)
+
+Set `voice.local` in `config.json`, for example:
+
+```json
+{
+  "voice": {
+    "local": { "command": ["/path/to/transcribe"], "timeout_ms": 60000 }
+  }
+}
+```
+
+The first array entry must be an absolute executable path. Add any fixed arguments after it. The plugin appends the downloaded file path, runs without a shell, closes stdin and passes only `PATH`, `HOME` and `LANG`. The command should exit with code 0 and print UTF-8 text to stdout (up to 256 KiB).
+
+The execution timeout defaults to 60 seconds. Commands run one at a time per channel process. After up to 60 seconds in the queue, or if the command fails or returns empty text, the plugin tries the selected cloud provider once if its key is configured. Local success works without a cloud key. `voice.provider: "none"` disables voice transcription entirely.
 
 #### Loore (recommended): step by step
 
@@ -647,7 +663,7 @@ The result in the prompt:
 <media kind="voice" mime="audio/ogg" duration_sec="5" transcript="hi operator" transcription_status="ok" />
 ```
 
-Without a suitable key → `transcription_status="missing_key"` (no error – Claude decides whether to ask you to enable it).
+Without a local command or a suitable cloud key → `transcription_status="missing_key"` (Claude decides whether to ask you to enable it).
 
 ### Widgets
 

@@ -6,7 +6,7 @@
 // single implementation serves THREE call sites without divergence:
 //
 //   1. DM / group own-message handlers (eager): photo downloads to the inbox,
-//      voice is transcribed (Loore or Groq). The caller is allowlisted, so eager
+//      voice is transcribed. The caller is allowlisted, so eager
 //      side effects are safe.
 //   2. Guest Mode own-message (eager): the guest CALLER is allowlisted, so the
 //      guest's OWN attachment is handled exactly like a DM attachment.
@@ -125,8 +125,7 @@ export interface VoiceTranscribeDeps {
   log: Logger
 }
 
-// Voice — eager: transcribes via Loore or Groq (maybeTranscribeVoice never throws).
-// Behaviour-identical to the original handleInboundVoice closure.
+// Voice — eager: tries the local command when configured, with cloud fallback.
 export async function buildVoiceDescriptor(
   voice: Voice | undefined,
   deps: VoiceTranscribeDeps,
@@ -139,6 +138,7 @@ export async function buildVoiceDescriptor(
       ...(voice.file_size !== undefined ? { size: voice.file_size } : {}),
       ...(voice.mime_type !== undefined ? { mime: voice.mime_type } : {}),
       downloadFile: deps.downloadFile,
+      log: deps.log,
     },
     deps.config,
     deps.env,

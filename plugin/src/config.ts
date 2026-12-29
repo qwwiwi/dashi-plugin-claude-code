@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { isAbsolute, join } from 'path'
 import { z } from 'zod'
 
 import { DEFAULT_GUEST_COLLAPSE_THRESHOLD } from './format/guest-layout.js'
@@ -52,6 +52,8 @@ const LivePhraseStateSchema = z.object({
   // The ordinary emoji the icon is attached to (the Bot API wants one).
   fallback: z.string().max(32).refine(isOneEmoji, 'live_phrase: fallback is one emoji and nothing else').optional(),
 }).optional()
+
+const LocalVoiceArgSchema = z.string().refine((arg) => !arg.includes('\0'), 'argument contains a NUL byte')
 
 export const AppConfigSchema = z.object({
   // The bot this installation belongs to; the poller refuses to start when
@@ -108,6 +110,11 @@ export const AppConfigSchema = z.object({
     provider: z.enum(['auto', 'loore', 'groq', 'none']).default('auto'),
     language: z.string().default('ru'),
     model: z.string().default('whisper-large-v3-turbo'),
+    local: z.object({
+      command: z.tuple([LocalVoiceArgSchema.refine(isAbsolute, 'the executable must be an absolute path')])
+        .rest(LocalVoiceArgSchema),
+      timeout_ms: z.number().int().positive().safe().default(60_000),
+    }).optional(),
   }).default({}),
   webhook: z.object({
     enabled: z.boolean().default(false),
