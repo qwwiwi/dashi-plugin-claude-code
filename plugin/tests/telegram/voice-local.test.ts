@@ -353,7 +353,11 @@ describe('local voice transcription', () => {
       second.run(local(command, 200), {}),
       third.run(local(command, 200), {}),
     ])
-    expect(all).toEqual(['first', 'second', 'third'].map((transcript) => ({ status: 'ok' as const, transcript })))
+    expect(all).toEqual([
+      { status: 'ok', transcript: 'first' },
+      { status: 'ok', transcript: 'second' },
+      { status: 'ok', transcript: 'third' },
+    ])
     expect(readFileSync(trace, 'utf8')).toBe('first start\nfirst end\nsecond start\nsecond end\nthird start\nthird end\n')
   })
 
