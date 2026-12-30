@@ -7,10 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { ComponentMessageRegistry } from '../../src/channel/components.js'
-import { callTool, type TelegramApi, type ToolDeps } from '../../src/channel/tools.js'
+import { callTool, listTools, type TelegramApi, type ToolDeps } from '../../src/channel/tools.js'
 import type { StatePaths } from '../../src/config.js'
 import { OWNER, silentLog } from '../status/helpers/live-rig.js'
-import { phraseConfig } from '../status/helpers/phrase-rig.js'
+import { makePhraseRig, phraseConfig, prompt } from '../status/helpers/phrase-rig.js'
 
 type Fate = 'ok' | 'fails' | 'hangs'
 
@@ -127,4 +127,25 @@ describe('an answer removes the line after it was delivered', () => {
       expect(log).toEqual(gone ? [`line gone ${OWNER}`] : [])
     })
   }
+})
+
+test('show_topic is listed for configured topics, shows a known topic, lists names on a miss, and is inert when off', async () => {
+  const { deps } = setup()
+  const topics = [{ name: 'review', phrase: 'Reviewing' }]
+  const rig = makePhraseRig({ settings: { topics } })
+  expect(listTools(deps.config).some((t) => t.name === 'show_topic')).toBe(false)
+  deps.config = phraseConfig({ enabled: true, topics })
+  deps.livePhrase = rig.phrase
+  expect(listTools(deps.config).some((t) => t.name === 'show_topic')).toBe(true)
+  rig.phrase.onQuestion(OWNER)
+  rig.phrase.handleEvent(OWNER, prompt('turn'))
+  const run = (name: string) => callTool({ params: { name: 'show_topic', arguments: { chat_id: OWNER, name } } }, deps)
+  expect((await run('unknown')).content[0]).toMatchObject({ text: expect.stringContaining('review') })
+  expect((await run('review')).isError).not.toBe(true)
+  await rig.clock.advance(2000)
+  expect(rig.api.visible()).toEqual(['Reviewing'])
+  const off = makePhraseRig({ config: phraseConfig({ enabled: false, topics }) })
+  deps.livePhrase = off.phrase
+  expect((await run('unknown')).isError).not.toBe(true)
+  expect(off.api.calls).toEqual([])
 })

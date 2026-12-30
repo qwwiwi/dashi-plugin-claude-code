@@ -696,6 +696,27 @@ describe('install-hooks.sh — live message flags', () => {
     expect(patchedHooks(readJson()).PreToolUse).toBeUndefined()
   })
 
+  test('topics subscribe to all starts and failures without duplicating task completions', () => {
+    const stateDir = join(tmp, 'state')
+    mkdirSync(stateDir)
+    writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ live_phrase: { enabled: true, topics: [
+      { name: 'data', phrase: 'Working on data', tools: ['Custom.Tool*', '*Output', 'Task*'] },
+    ] } }))
+    expect(runInstall([], { TELEGRAM_STATE_DIR: stateDir }).code).toBe(0)
+    const hooks = patchedHooks(readJson())
+    const pre = new RegExp(hooks.PreToolUse?.[0]?.matcher ?? '(?!)')
+    const post = new RegExp(hooks.PostToolUse?.[1]?.matcher ?? '(?!)')
+    const failure = new RegExp(hooks.PostToolUseFailure?.[0]?.matcher ?? '(?!)')
+    for (const matcher of [pre, post, failure]) {
+      expect(matcher.test('Custom.ToolStart')).toBe(true)
+      expect(matcher.test('TaskOutput')).toBe(true)
+      expect(matcher.test('UnconfiguredTool')).toBe(true)
+    }
+    expect(pre.test('TaskCreate')).toBe(true)
+    expect(post.test('TaskCreate')).toBe(false)
+    expect(failure.test('TaskCreate')).toBe(true)
+  })
+
   test('the reminder is told the config file of the plugin, and only with the live phrase on', () => {
     const stateDir = join(tmp, 'state')
     mkdirSync(stateDir)

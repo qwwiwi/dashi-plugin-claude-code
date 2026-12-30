@@ -547,7 +547,7 @@ async function handleRequest(
       deps.onHookEvent?.(hook.chatId)
       const event = toLookupEvent(hook)
       deps.livePhrase?.handleEvent(hook.chatId, event)
-      deps.liveHooks?.handleEvent?.(hook.chatId, event)
+      if (hook.hook_event_name !== 'PostToolUseFailure') deps.liveHooks?.handleEvent?.(hook.chatId, event)
     } catch (err) {
       log.warn('lookup dispatch failed (ignored)', { error: err instanceof Error ? err.message : String(err) })
     }

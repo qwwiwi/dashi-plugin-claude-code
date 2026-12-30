@@ -28,6 +28,11 @@ retroactively marks the state of `main` on 2026-06-14.
   deleted at once when the phrase fails to send or is gone, and a line opens without it when
   replies need the send budget or the previous sticker was moments ago.
 
+- `live_phrase.topics` matches tools, file extensions, and commands to an ordered list of
+  phrases, custom emoji, and stickers. Sticker replacements are silent and rate-limited,
+  and their message IDs are recoverable after a restart. The agent can select a configured
+  topic with `show_topic`.
+
 ## [1.8.0] — 2026-12-29
 
 ### Added

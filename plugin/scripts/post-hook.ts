@@ -24,12 +24,11 @@
 //   TELEGRAM_HOOK_TIMEOUT_MS optional positive HTTP deadline (default 3000 ms)
 
 import { loadHookPassword } from '../src/preboot-env.js'
+import { phraseFileExtension } from '../src/status/phrase-topics.js'
+import { isFullInputLiveTool } from '../src/hooks/live-tool-feeder.js'
 
-// Lookups are the bulk of tool calls and carry paths, queries and file contents.
-// The live phrase needs to know only that one runs, so nothing else leaves the
-// session: not to the log, not to the dead letters, and no large file can push
-// the event over the size limit of the webhook.
-const LOOKUP_TOOLS: ReadonlySet<unknown> = new Set(['Read', 'Grep', 'Glob'])
+// Topic-only steps and failures need the tool name and ids. Read adds the
+// extension for matching; its paths, queries and results stay in the session.
 const LOOKUP_FIELDS = ['hook_event_name', 'session_id', 'prompt_id', 'agent_id', 'tool_name', 'tool_use_id'] as const
 
 export interface HookRequest {
@@ -78,14 +77,21 @@ export function buildHookRequest(input: BuildHookRequestInput): BuildHookRequest
   // payload carried under that name is dropped.
   const { hook_source: _ignored, ...hook } = input.hook
   const source = input.env.TELEGRAM_HOOK_SOURCE
-  const isLookup = source === 'live' && LOOKUP_TOOLS.has(hook.tool_name)
-  const sent = isLookup
+  const toolEvent = hook.hook_event_name === 'PreToolUse' || hook.hook_event_name === 'PostToolUse'
+  const reduced = source === 'live' && (
+    (toolEvent && !isFullInputLiveTool(hook.tool_name)) || hook.hook_event_name === 'PostToolUseFailure'
+  )
+  const fileExtension = reduced && hook.tool_name === 'Read' && hook.hook_event_name === 'PreToolUse'
+    ? phraseFileExtension((hook.tool_input as { file_path?: unknown } | null | undefined)?.file_path)
+    : undefined
+  const sent = reduced
     ? Object.fromEntries(LOOKUP_FIELDS.flatMap((k) => (typeof hook[k] === 'string' ? [[k, hook[k]]] : [])))
     : hook
   const merged: Record<string, unknown> = {
     chatId,
     ...(agentId ? { agentId } : {}),
     ...sent,
+    ...(fileExtension !== undefined ? { file_extension: fileExtension } : {}),
     ...(source ? { hook_source: source } : {}),
   }
 

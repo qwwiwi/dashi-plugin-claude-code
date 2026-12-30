@@ -25,6 +25,8 @@ import { basename, dirname, join, normalize, resolve as pathResolve } from 'path
 import { fileURLToPath } from 'url'
 
 import { bootEnv } from '../src/preboot-env.js'
+import { parseLivePhraseTopics } from '../src/config.js'
+import { LIVE_STEP_TOOLS, TASK_TOOLS } from '../src/hooks/live-tool-feeder.js'
 
 const MARKER = 'dashi-channel-hook'
 // Permission-gate PreToolUse hook (2026-06-09). Distinct marker so it
@@ -94,7 +96,7 @@ const HOOK_EVENTS = [
 // Events that carry only live-message feeders. We strip our own entries (the
 // live marker, nothing else) from them on every run, so a run without the
 // flag removes a previous registration.
-const LIVE_ONLY_EVENTS = ['PreCompact', 'MessageDisplay'] as const
+const LIVE_ONLY_EVENTS = ['PreCompact', 'MessageDisplay', 'PostToolUseFailure'] as const
 
 type HookEvent = (typeof HOOK_EVENTS)[number] | (typeof LIVE_ONLY_EVENTS)[number]
 
@@ -102,27 +104,12 @@ type HookEvent = (typeof HOOK_EVENTS)[number] | (typeof LIVE_ONLY_EVENTS)[number
 // channel's own reply tools close a segment). Reads and lookups (Read / Grep /
 // Glob / ToolSearch) are left out on purpose: they are the bulk of tool calls
 // and never make a step, so they must not spawn a feeder process.
-const TASK_TOOLS = ['TaskCreate', 'TaskUpdate', 'TodoWrite'] as const
-const LIVE_STEP_TOOLS = [
-  'Bash',
-  'Edit',
-  'Write',
-  'MultiEdit',
-  'NotebookEdit',
-  'WebFetch',
-  'WebSearch',
-  'Agent',
-  'Task',
-  ...TASK_TOOLS,
-  'Skill',
-  'mcp__.*',
-] as const
-const LIVE_PRE_MATCHER = LIVE_STEP_TOOLS.join('|')
+const LIVE_PRE_MATCHER = [...LIVE_STEP_TOOLS, 'mcp__.*'].join('|')
 // PostToolUse already has the synchronous task feeder for the three task
 // tools; the live feeder covers the rest so no tool fires two feeders.
-const LIVE_POST_MATCHER = LIVE_STEP_TOOLS.filter(
+const LIVE_POST_MATCHER = [...LIVE_STEP_TOOLS.filter(
   (t) => !(TASK_TOOLS as ReadonlyArray<string>).includes(t),
-).join('|')
+), 'mcp__.*'].join('|')
 
 // The live phrase says «reading a file» as well, so it needs the lookups that
 // the live message leaves out. Registered only with live_phrase.enabled.
@@ -186,6 +173,7 @@ export interface PatchOptions {
   /** Register the feeders of the live phrase: the same scoped async PreToolUse
    *  and PostToolUse entries, with Read / Grep / Glob on top, and PreCompact. */
   readonly livePhrase?: boolean
+  readonly livePhraseTopics?: boolean
   /** Baked into the reminder command together with livePhrase: the config file
    *  the plugin reads, when it is not <state dir>/config.json. */
   readonly reminderConfigFile?: string
@@ -408,7 +396,8 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
   const withGate = opts.permissionGateHelperPath !== undefined
   const withLive = opts.liveProgress === true
   const withPhrase = opts.livePhrase === true
-  const stepMatcher = (tools: string): string => (withPhrase ? [...PHRASE_EXTRA_TOOLS, tools].join('|') : tools)
+  const withTopics = withPhrase && opts.livePhraseTopics === true
+  const stepMatcher = (tools: string): string => withPhrase ? [...PHRASE_EXTRA_TOOLS, tools].join('|') : tools
   // Sentences are an explicit, separate opt-in. A run that says nothing about
   // them keeps what an earlier run was told: the hook stays when our own
   // MessageDisplay entry is already there, and is never added otherwise.
@@ -430,8 +419,7 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     // feeder (same MARKER), so re-running the patch migrates an old wide
     // install to the narrow set.
     //
-    // The two live-only events never carried anything of ours before the live
-    // marker existed, so there only that marker counts.
+    // On live-only events just the live marker marks our own entry.
     const filtered = liveOnly.includes(event)
       ? withoutOurs(existing, [LIVE_MARKER], [])
       : withoutOurs(existing, markers, paths)
@@ -443,8 +431,13 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     }
     // Live-message feeders, after the notification feeder.
     if (withLive || withPhrase) {
-      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_PRE_MATCHER)))
-      if (event === 'PostToolUse') rebuilt.push(buildLiveEntry(opts, stepMatcher(LIVE_POST_MATCHER)))
+      if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, withTopics ? '.*' : stepMatcher(LIVE_PRE_MATCHER)))
+      if (event === 'PostToolUse') {
+        // The ordinary post feeder already covers task tools.
+        const matcher = withTopics ? `^(?!(?:${TASK_TOOLS.join('|')})$).+` : stepMatcher(LIVE_POST_MATCHER)
+        rebuilt.push(buildLiveEntry(opts, matcher))
+      }
+      if (event === 'PostToolUseFailure' && withTopics) rebuilt.push(buildLiveEntry(opts, '.*'))
       if (event === 'PreCompact') rebuilt.push(buildLiveEntry(opts))
     }
     if (event === 'MessageDisplay' && withSentences) rebuilt.push(buildLiveEntry(opts))
@@ -565,6 +558,8 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
   const reminderStateDir =
     process.env.TELEGRAM_STATE_DIR ??
     join(homedir(), '.claude', 'channels', 'dashi-telegram-canary')
+  const phrase = readPluginSection(process.env, 'live_phrase')
+  const topics = parseLivePhraseTopics(phrase?.topics)
   const opts: PatchOptions = {
     settingsPath,
     chatId,
@@ -581,7 +576,7 @@ function parseArgs(argv: ReadonlyArray<string>): PatchOptions {
     // Without a flag the plugin config decides, so re-running the installer on
     // an agent that has the live message on does not silently drop its feeders.
     ...((liveFlag ?? pluginSectionEnabled(process.env, 'live_progress')) ? { liveProgress: true } : {}),
-    ...(pluginSectionEnabled(process.env, 'live_phrase') ? { livePhrase: true } : {}),
+    ...(phrase?.enabled === true ? { livePhrase: true, livePhraseTopics: topics.length > 0 } : {}),
     // Absent = keep an earlier explicit opt-in (see PatchOptions.liveSentences).
     ...(liveSentences !== undefined ? { liveSentences } : {}),
   }
@@ -672,16 +667,23 @@ function pluginConsumersEnabled(env: NodeJS.ProcessEnv): boolean {
 // Same best-effort read for the switch of the live message or the live phrase
 // (both default to false).
 function pluginSectionEnabled(env: NodeJS.ProcessEnv, section: 'live_progress' | 'live_phrase'): boolean {
+  return readPluginSection(env, section)?.enabled === true
+}
+
+function readPluginSection(
+  env: NodeJS.ProcessEnv,
+  section: 'live_progress' | 'live_phrase',
+): { enabled?: unknown; topics?: unknown } | undefined {
   try {
     const configPath = bootEnv(env).TELEGRAM_CONFIG_FILE
-    if (!existsSync(configPath)) return false
+    if (!existsSync(configPath)) return undefined
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
       live_progress?: { enabled?: unknown }
-      live_phrase?: { enabled?: unknown }
+      live_phrase?: { enabled?: unknown; topics?: unknown }
     }
-    return parsed[section]?.enabled === true
+    return parsed[section]
   } catch {
-    return false
+    return undefined
   }
 }
 

@@ -534,8 +534,8 @@ export const ClaudeLiveHookPayloadSchema = z.discriminatedUnion('hook_event_name
 ])
 export type ClaudeLiveHookPayload = z.infer<typeof ClaudeLiveHookPayloadSchema>
 
-// What the feeder sends about a lookup (scripts/post-hook.ts): that it happened
-// and its ids. Strict: a path or a query in the body means it is not this.
+// The reduced live feeder sends the tool name and ids, with an optional Read
+// extension for topic matching.
 const LookupShape = {
   chatId: ClaudeHookCommonShape.chatId,
   agentId: z.string().optional(),
@@ -543,12 +543,17 @@ const LookupShape = {
   session_id: z.string().min(1),
   prompt_id: z.string().optional(),
   agent_id: z.string().optional(),
-  tool_name: z.enum(['Read', 'Grep', 'Glob']),
+  tool_name: z.string().min(1),
   tool_use_id: z.string().min(1),
 } as const
 export const ClaudeLookupHookSchema = z.discriminatedUnion('hook_event_name', [
-  z.object({ ...LookupShape, hook_event_name: z.literal('PreToolUse') }).strict(),
+  z.object({
+    ...LookupShape,
+    hook_event_name: z.literal('PreToolUse'),
+    file_extension: z.string().regex(/^[\p{L}\p{N}_+-]{1,32}$/u).optional(),
+  }).strict(),
   z.object({ ...LookupShape, hook_event_name: z.literal('PostToolUse') }).strict(),
+  z.object({ ...LookupShape, hook_event_name: z.literal('PostToolUseFailure') }).strict(),
 ])
 export type ClaudeLookupHook = z.infer<typeof ClaudeLookupHookSchema>
 
