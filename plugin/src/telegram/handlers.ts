@@ -1505,7 +1505,9 @@ export async function handleInboundText(ctx: Context, deps: HandlerDeps): Promis
       }
       // Coexistence controls manage the displays without opening a new turn.
       const displayControl = parsed.name === 'mirror' || parsed.name === 'live'
-      if (!displayControl || deps.config.live_progress?.with_mirror !== true) {
+      if (!displayControl || (
+        deps.config.live_progress?.with_mirror !== true && deps.liveProgress?.status(chatId).combined !== true
+      )) {
         noteOwnerMessageForLive(deps, chatId)
       }
       // Both interrupt the running turn, and an interrupted turn sends no Stop hook.

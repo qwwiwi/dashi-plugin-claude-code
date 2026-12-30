@@ -2,7 +2,8 @@
 // segment that shows short human-readable steps, is edited in place while the
 // agent works, and folds into one line (or disappears) when the segment closes.
 //
-// Segments. A segment opens on the first step after an owner message and
+// Segments. A segment opens on the first step after an owner message (or on
+// the owner message when it includes the live phrase) and
 // closes on a new owner message, an agent reply, or Stop. The next step opens
 // a new message below, so the newest is always at the bottom and nothing is
 // moved mid-turn. A turn nobody asked for in the chat (schedule, webhook,
@@ -43,7 +44,10 @@ import type { ActivityStatusEvent } from '../hooks/claude-events.js'
 import type { Logger } from '../log.js'
 import { isFloodGateError, isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
 import { redactSecrets } from '../safety/redact.js'
+import { escapeHtml } from '../format/html.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
+import type { LivePhrase, ProgressSticker } from './live-phrase.js'
+import { isForeignLiveReply } from './live-phrase-chat.js'
 import {
   INTERRUPTED_TEXT,
   isHelperTool,
@@ -63,6 +67,8 @@ import {
 interface LiveCallOpts {
   background?: boolean
   progress?: boolean
+  once?: boolean
+  onDelivered?: (sent: { customEmoji: boolean }) => void
 }
 
 // The slice of the Telegram API the live message uses. Structurally
@@ -107,6 +113,7 @@ export interface LiveProgressDeps {
   // True for a chat that has the live phrase (status/live-phrase.ts): this
   // surface shows nothing new there. Absent = never.
   muted?: (chatId: string) => boolean
+  phrase?: LivePhrase
   now?: () => number
   setTimer?: (cb: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (handle: NodeJS.Timeout) => void
@@ -123,6 +130,7 @@ export interface LiveStatus {
   withMirror: boolean
   // The live phrase is on for this chat and stands instead of the live message.
   replacedByPhrase?: true
+  combined?: true
 }
 
 // Tools that never become a step: bookkeeping reads and lookups (see also
@@ -214,6 +222,9 @@ interface Segment {
   foldAsHtml: boolean
   // Local refusals in a row.
   busyTries: number
+  sticker?: ProgressSticker
+  moveText?: boolean
+  discard?: boolean
 }
 
 interface ChatState {
@@ -244,6 +255,7 @@ interface ChatState {
   // Displayed text by message id, in arrival order, not yet shown anywhere.
   pendingText: Map<string, string>
   earlyEnds: string[]
+  recovering: Recovery[]
 }
 
 /** One chunk of text the model displayed (the MessageDisplay hook). */
@@ -258,6 +270,13 @@ interface OpenRecord {
   chat_id: string
   message_id: number
   started_at: number
+  delete_on_recovery?: true
+}
+
+interface Recovery {
+  record: OpenRecord
+  floodRetried: boolean
+  busyTries: number
 }
 
 interface PersistedState {
@@ -339,6 +358,7 @@ export class LiveProgress {
   private readonly stateFile: string | undefined
   private readonly redact: Redact
   private readonly muted: (chatId: string) => boolean
+  private readonly phrase: LivePhrase | undefined
   private readonly now: () => number
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout
   private readonly clearTimer: (handle: NodeJS.Timeout) => void
@@ -356,11 +376,32 @@ export class LiveProgress {
     this.recipientChat = selectMirrorChat(deps.config)
     this.stateFile = deps.stateFile
     this.redact = deps.redact ?? ((text) => redactSecrets(text))
-    this.muted = deps.muted ?? (() => false)
+    if (this.settings.enabled && this.eligibleChat(this.recipientChat) && deps.phrase?.usesProgress(this.recipientChat)) {
+      this.phrase = deps.phrase
+    }
+    this.muted = (chatId) => !this.combinedFor(chatId) && deps.muted?.(chatId) === true
     this.now = deps.now ?? (() => Date.now())
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
     this.loadState()
+    this.phrase?.connectProgress({
+      changed: () => {
+        const chat = this.chats.get(this.recipientChat)
+        if (chat !== undefined) this.markDirty(chat)
+      },
+      closed: () => {
+        const chat = this.chats.get(this.recipientChat)
+        if (chat !== undefined) this.closeSegment(chat)
+      },
+      disarm: () => {
+        const chat = this.chats.get(this.recipientChat)
+        if (chat === undefined) return
+        chat.armPending = false
+        chat.armedTurn = null
+        chat.pendingText.clear()
+      },
+      visible: () => !this.switchedOff,
+    })
   }
 
   // ───────────────────────────────────────────────────────────────────
@@ -369,8 +410,18 @@ export class LiveProgress {
 
   /** True when the live message may be shown in this chat right now. */
   enabledFor(chatId: string): boolean {
-    if (!this.settings.enabled || this.switchedOff || this.muted(chatId)) return false
+    return !this.switchedOff && this.acceptsEvents(chatId)
+  }
+
+  /** While hidden, a combined segment keeps taking steps for /live on. */
+  private acceptsEvents(chatId: string): boolean {
+    if (!this.settings.enabled || this.muted(chatId)) return false
+    if (this.switchedOff && !this.combinedFor(chatId)) return false
     return this.eligibleChat(chatId)
+  }
+
+  combinedFor(chatId: string): boolean {
+    return this.phrase !== undefined && chatId === this.recipientChat
   }
 
   /** True when the chat is the one that also gets the terminal mirror (and the policy allows it). */
@@ -387,12 +438,28 @@ export class LiveProgress {
       active: this.enabledFor(chatId),
       withMirror: this.settings.with_mirror,
       ...(this.muted(chatId) ? { replacedByPhrase: true } : {}),
+      ...(this.combinedFor(chatId) ? { combined: true } : {}),
     }
   }
 
-  /** The runtime /live switch. Off closes every open segment at once. */
+  /** The runtime /live switch. With a phrase, the hidden turn keeps its steps. */
   setRuntimeEnabled(on: boolean): void {
     try {
+      const switchedOff = !on
+      const changed = this.switchedOff !== switchedOff
+      this.switchedOff = switchedOff
+      if (this.phrase !== undefined) {
+        if (changed) {
+          const chat = this.chats.get(this.recipientChat)
+          if (chat !== undefined && chat.segment !== null) {
+            if (on) this.markDirty(chat)
+            else this.hideSegment(chat, chat.segment)
+          }
+          this.phrase.refreshProgressTyping()
+        }
+        this.saveState()
+        return
+      }
       if (!on) {
         for (const chat of this.chats.values()) {
           chat.armPending = false
@@ -401,7 +468,6 @@ export class LiveProgress {
           this.closeSegment(chat)
         }
       }
-      this.switchedOff = !on
       this.saveState()
     } catch (err) {
       this.warn('live switch failed (ignored)', err)
@@ -415,7 +481,7 @@ export class LiveProgress {
   /** An owner message arrived in the chat: close the segment, arm the next. */
   onOwnerMessage(chatId: string): void {
     try {
-      if (!this.enabledFor(chatId)) return
+      if (!this.acceptsEvents(chatId)) return
       const chat = this.chatState(chatId)
       // Text still waiting belongs to what was said before this message.
       chat.pendingText.clear()
@@ -425,6 +491,7 @@ export class LiveProgress {
       // A turn already runs: the message most likely lands in it, so the rest
       // of that turn is shown. The pending mark stays for the turn after it.
       if (chat.turnId !== null) chat.armedTurn = chat.turnId
+      if (this.combinedFor(chatId) && this.phrase?.hasQuestion()) this.openPhraseSegment(chat)
       // Folds given up earlier get one more attempt while the owner is here.
       if (chat.parked.length > 0) {
         for (const segment of chat.parked) {
@@ -443,7 +510,9 @@ export class LiveProgress {
   /** A Claude Code hook event for the chat. Never throws, never waits. */
   handleEvent(chatId: string, event: ActivityStatusEvent): void {
     try {
-      if (!this.enabledFor(chatId)) return
+      if (!this.acceptsEvents(chatId)) return
+      if (this.combinedFor(chatId) && (event.kind === 'tool_start' || event.kind === 'tool_end')
+        && isForeignLiveReply(chatId, event.toolName, event.toolInput)) return
       const chat = this.chatState(chatId)
       switch (event.kind) {
         case 'tool_start':
@@ -489,7 +558,7 @@ export class LiveProgress {
   handleDisplayText(chatId: string, chunk: DisplayTextChunk): void {
     try {
       if (chunk.subagent === true) return
-      if (!this.enabledFor(chatId)) return
+      if (!this.acceptsEvents(chatId)) return
       const chat = this.chatState(chatId)
       if (!this.admitTurn(chat, chunk.turnId)) return
       if (!this.isArmed(chat, chunk.turnId)) return
@@ -508,7 +577,7 @@ export class LiveProgress {
   /** The session is compacting its context: one step in plain words. */
   handleCompact(chatId: string, turnId?: string): void {
     try {
-      if (!this.enabledFor(chatId)) return
+      if (!this.acceptsEvents(chatId)) return
       const chat = this.chatState(chatId)
       if (!this.admitTurn(chat, turnId)) return
       if (!this.isArmed(chat, turnId)) return
@@ -522,7 +591,7 @@ export class LiveProgress {
   /**
    * Boot: fold every message the previous process left open, paced like
    * edits. Never throws. A record is dropped only when Telegram confirmed the
-   * edit or says the message does not exist; a 429 gets one more attempt
+   * edit/deletion or says the message does not exist; a 429 gets one more attempt
    * after the pause; anything else leaves the record for the next start.
    * With the feature off nothing is read from Telegram or written to disk.
    */
@@ -530,7 +599,19 @@ export class LiveProgress {
     if (!this.settings.enabled) return
     const pending = this.orphans
     this.orphans = []
-    await this.recoverNext(pending)
+    if (this.phrase === undefined) {
+      await this.recoverNext(pending)
+      return
+    }
+    for (const record of pending) {
+      if (!this.eligibleChat(record.chat_id)) {
+        this.forgetOpen(record.chat_id, record.message_id)
+        continue
+      }
+      const chat = this.chatState(record.chat_id)
+      chat.recovering.push({ record, floodRetried: false, busyTries: 0 })
+      this.kick(chat)
+    }
   }
 
   // ───────────────────────────────────────────────────────────────────
@@ -552,7 +633,9 @@ export class LiveProgress {
       this.markDone(chat, chat.turnId)
       chat.armedTurn = null
       chat.pendingText.clear()
-      this.closeSegment(chat)
+      // The phrase-only segment below a new owner message already belongs to
+      // the incoming turn. Keep it when that turn claims the pending message.
+      if (!this.keepPendingPhrase(chat)) this.closeSegment(chat)
     }
     chat.turnId = turn
     chat.turnStartedAtMs = now
@@ -608,7 +691,15 @@ export class LiveProgress {
     chat.armedTurn = null
     // Text with no tool call after it was the final answer.
     chat.pendingText.clear()
-    this.closeSegment(chat)
+    if (!this.keepPendingPhrase(chat)) this.closeSegment(chat)
+    if (this.combinedFor(chat.chatId) && chat.armPending && this.phrase?.hasQuestion() && chat.segment === null) {
+      this.openPhraseSegment(chat)
+    }
+  }
+
+  private keepPendingPhrase(chat: ChatState): boolean {
+    return this.combinedFor(chat.chatId) && chat.armPending && this.phrase?.hasQuestion() === true
+      && chat.segment !== null && viewSteps(this.view(chat.segment)) === 0
   }
 
   // ───────────────────────────────────────────────────────────────────
@@ -639,6 +730,7 @@ export class LiveProgress {
         idleTimer: null,
         pendingText: new Map(),
         earlyEnds: [],
+        recovering: [],
       }
       this.chats.set(chatId, chat)
     }
@@ -775,11 +867,31 @@ export class LiveProgress {
     return segment
   }
 
+  private openPhraseSegment(chat: ChatState): void {
+    this.openSegment(chat, this.now())
+    this.markDirty(chat)
+    this.touch(chat)
+  }
+
+  private hideSegment(chat: ChatState, segment: Segment): void {
+    segment.discard = true
+    this.closeSegment(chat)
+    const hidden = this.openSegment(chat, segment.startedAtMs)
+    hidden.items = segment.items
+    hidden.earlierSteps = segment.earlierSteps
+    this.touch(chat)
+  }
+
   private closeSegment(chat: ChatState): void {
     const segment = chat.segment
     if (segment === null) return
     chat.segment = null
     this.stopIdleTimer(chat)
+    segment.sticker?.close()
+    if (this.combinedFor(chat.chatId) && (segment.discard || viewSteps(this.view(segment)) === 0)) {
+      segment.discard = true
+      if (segment.messageId !== undefined) this.markDiscarded(chat.chatId, segment.messageId)
+    }
     segment.closedAtMs = this.now()
     segment.busyTries = 0
     chat.closing.push(segment)
@@ -853,7 +965,12 @@ export class LiveProgress {
 
   private kick(chat: ChatState): void {
     if (chat.pump !== null) return
-    chat.pump = this.runPump(chat)
+    // The phrase and step handlers receive the same hook. Read both updates
+    // together, including when a new message can be sent immediately.
+    const work = this.combinedFor(chat.chatId)
+      ? Promise.resolve().then(() => this.runPump(chat))
+      : this.runPump(chat)
+    chat.pump = work
       .catch((err: unknown) => this.warn('live pump failed (ignored)', err, chat.chatId))
       .finally(() => {
         chat.pump = null
@@ -862,15 +979,35 @@ export class LiveProgress {
   }
 
   private hasWork(chat: ChatState): boolean {
-    if (chat.closing.length > 0) return true
+    if (chat.closing.length > 0 || chat.recovering.length > 0) return true
     const segment = chat.segment
-    return segment !== null && segment.dirty && !segment.dead
+    return !this.switchedOff && segment !== null && segment.dirty && !segment.dead
   }
 
   private async runPump(chat: ChatState): Promise<void> {
     for (;;) {
       const now = this.now()
-      const pauseWait = Math.max(0, chat.pausedUntilMs - now)
+      const phrasePause = this.combinedFor(chat.chatId) ? this.phrase?.progressPausedUntil() ?? 0 : 0
+      const pauseWait = Math.max(0, chat.pausedUntilMs - now, phrasePause - now)
+
+      const recovery = chat.recovering[0]
+      if (recovery !== undefined) {
+        const wait = Math.max(pauseWait, this.gapWait(chat, now), this.capWait(chat, now))
+        if (wait > 0) {
+          await this.sleep(chat, wait)
+          continue
+        }
+        chat.recovering.shift()
+        const outcome = await this.recoverRecord(chat, recovery.record)
+        if (outcome === 'busy' && recovery.busyTries < BUSY_MAX_TRIES) {
+          recovery.busyTries += 1
+          chat.recovering.unshift(recovery)
+        } else if (outcome === 'flood' && !recovery.floodRetried) {
+          recovery.floodRetried = true
+          chat.recovering.unshift(recovery)
+        }
+        continue
+      }
 
       const closing = chat.closing[0]
       if (closing !== undefined) {
@@ -890,7 +1027,7 @@ export class LiveProgress {
       }
 
       const segment = chat.segment
-      if (segment === null || !segment.dirty || segment.dead) return
+      if (this.switchedOff || segment === null || !segment.dirty || segment.dead) return
       const wait = Math.max(
         pauseWait,
         segment.messageId === undefined ? 0 : this.gapWait(chat, now),
@@ -965,6 +1102,7 @@ export class LiveProgress {
         const pauseMs =
           cls.retryAfterSec !== undefined ? Math.ceil(cls.retryAfterSec * 1000) : DEFAULT_FLOOD_PAUSE_MS
         chat.pausedUntilMs = Math.max(chat.pausedUntilMs, this.now() + pauseMs)
+        if (this.combinedFor(chat.chatId)) this.phrase?.pauseProgressUntil(chat.pausedUntilMs)
         this.log.warn('live message paused by a 429 (no retry)', {
           chat_id: chat.chatId,
           call: what,
@@ -980,34 +1118,93 @@ export class LiveProgress {
 
   private async runFlush(chat: ChatState, segment: Segment): Promise<void> {
     segment.dirty = false
-    const text = renderWorking(this.view(segment), this.now(), this.redact)
+    const phrase = this.combinedFor(chat.chatId) ? this.phrase : undefined
+    if (phrase !== undefined) {
+      if (phrase.hasQuestion()) {
+        segment.sticker ??= phrase.createProgressSticker(() => {
+          if (chat.segment === segment) this.markDirty(chat)
+        })
+      }
+      if (segment.sticker !== undefined && !segment.moveText) {
+        segment.moveText = await segment.sticker.sync(segment.messageId)
+        if (chat.segment !== segment) return
+      }
+      if (phrase.progressPausedUntil() > this.now()) {
+        segment.dirty = true
+        return
+      }
+      if (segment.moveText && segment.messageId !== undefined) {
+        await this.moveBelowSticker(chat, segment, segment.messageId)
+        return
+      }
+    }
+
+    const view = this.view(segment)
+    const steps = viewSteps(view)
+    const phraseView = phrase?.progressView()
+    const icon = phraseView?.entities?.[0]
+    let phraseHtml = phraseView === undefined ? undefined : escapeHtml(this.redact(phraseView.text))
+    if (phraseView !== undefined && icon !== undefined) {
+      const emoji = escapeHtml(phraseView.text.slice(0, icon.length))
+      const rest = escapeHtml(this.redact(phraseView.text.slice(icon.length)))
+      phraseHtml = `<tg-emoji emoji-id="${icon.custom_emoji_id}">${emoji}</tg-emoji>${rest}`
+    }
+    const text = renderWorking(view, this.now(), this.redact, phraseHtml)
     if (text === segment.lastText) return
+    const disableIcons = (): void => {
+      phrase?.progressIconsUnavailable()
+      if (chat.segment === segment) this.markDirty(chat)
+    }
+    const opts = {
+      parse_mode: 'HTML' as const,
+      background: true,
+      progress: true,
+      ...(phrase === undefined ? {} : { once: true }),
+      ...(icon === undefined ? {} : {
+        onDelivered: ({ customEmoji }: { customEmoji: boolean }) => {
+          if (!customEmoji) disableIcons()
+        },
+      }),
+    }
 
     let outcome: CallOutcome
+    let iconRejected = false
+    const deliver = async (send: () => Promise<void>): Promise<void> => {
+      try {
+        await send()
+      } catch (err) {
+        iconRejected = icon !== undefined && (err as { error_code?: unknown } | null)?.error_code === 400
+          && !['benign', 'message_gone'].includes(classifyEditError(err).kind)
+        throw err
+      }
+    }
     if (segment.messageId === undefined) {
-      outcome = await this.call(chat, 'send', async () => {
+      outcome = await this.call(chat, 'send', () => deliver(async () => {
         const sent = await this.api.sendMessage(chat.chatId, text, {
-          parse_mode: 'HTML',
-          background: true,
-          progress: true,
+          ...opts,
           disable_notification: true,
           skipOutboundStamp: true,
         })
         segment.messageId = sent.message_id
         segment.lastText = text
-        this.rememberOpen(chat.chatId, sent.message_id, segment.startedAtMs)
-      })
+        this.rememberOpen(chat.chatId, sent.message_id, segment.startedAtMs,
+          segment.discard === true || (phrase !== undefined && steps === 0))
+      }))
       if (outcome === 'gone' || outcome === 'forbidden') segment.dead = true
+      if (phrase !== undefined && outcome === 'failed' && !iconRejected) segment.dead = true
+      if (segment.dead || outcome === 'flood') {
+        segment.sticker?.close()
+        delete segment.sticker
+      }
     } else {
       const messageId = segment.messageId
-      outcome = await this.call(chat, 'edit', async () => {
-        await this.api.editMessageText(chat.chatId, messageId, text, {
-          parse_mode: 'HTML',
-          background: true,
-          progress: true,
-        })
+      outcome = await this.call(chat, 'edit', () => deliver(() =>
+        this.api.editMessageText(chat.chatId, messageId, text, opts),
+      ))
+      if (outcome === 'ok') {
         segment.lastText = text
-      })
+        if (phrase !== undefined && steps > 0 && !segment.discard) this.markDiscarded(chat.chatId, messageId, false)
+      }
       if (outcome === 'gone') {
         segment.dead = true
         this.forgetOpen(chat.chatId, messageId)
@@ -1015,13 +1212,51 @@ export class LiveProgress {
       // The chat refuses the bot: no more calls for this segment. The message
       // may still exist, so its record stays for a later start.
       if (outcome === 'forbidden') segment.dead = true
+      if (segment.dead) segment.sticker?.close()
     }
+    if (iconRejected) disableIcons()
     // Refused locally because a reply waits: the same content is tried again
     // after the short pause `call` set, without waiting for a new event.
     if (outcome === 'busy' && chat.segment === segment) {
       segment.busyTries += 1
       if (segment.busyTries <= BUSY_MAX_TRIES) segment.dirty = true
+      else if (segment.messageId === undefined) {
+        segment.sticker?.close()
+        delete segment.sticker
+      }
     }
+  }
+
+  private async moveBelowSticker(chat: ChatState, segment: Segment, messageId: number): Promise<void> {
+    this.markDiscarded(chat.chatId, messageId)
+    const outcome = await this.call(chat, 'move', () =>
+      this.api.deleteMessage(chat.chatId, messageId, { background: true, progress: true }),
+    )
+    if (outcome === 'ok') {
+      segment.sticker?.settleMove(true)
+      this.forgetOpen(chat.chatId, messageId)
+      delete segment.messageId
+      delete segment.lastText
+      delete segment.moveText
+      segment.dirty = true
+      return
+    }
+    if (outcome === 'gone') {
+      segment.dead = true
+      segment.sticker?.close()
+      this.forgetOpen(chat.chatId, messageId)
+      return
+    }
+    if (outcome === 'busy' || outcome === 'flood') {
+      segment.busyTries += 1
+      if (segment.busyTries <= BUSY_MAX_TRIES) {
+        segment.dirty = true
+        return
+      }
+    }
+    segment.sticker?.settleMove(false)
+    delete segment.moveText
+    if (!segment.discard) this.markDiscarded(chat.chatId, messageId, viewSteps(this.view(segment)) === 0)
   }
 
   private async runClose(chat: ChatState, segment: Segment): Promise<void> {
@@ -1029,9 +1264,10 @@ export class LiveProgress {
     if (messageId === undefined) return
     const closedAt = segment.closedAtMs ?? this.now()
     const view = this.view(segment)
-    const keep =
+    const keep = !segment.discard && (
       viewSteps(view) >= this.settings.fold_min_steps
       || closedAt - segment.startedAtMs >= this.settings.fold_min_sec * 1000
+    )
 
     let outcome: CallOutcome
     if (!keep) {
@@ -1135,17 +1371,7 @@ export class LiveProgress {
     floodRetried: boolean,
     busyTries: number,
   ): Promise<void> {
-    const outcome = await this.call(chat, 'recover', () =>
-      this.api.editMessageText(record.chat_id, record.message_id, INTERRUPTED_TEXT, {
-        parse_mode: 'HTML',
-        background: true,
-        progress: true,
-      }),
-    )
-    if (outcome === 'ok' || outcome === 'gone') {
-      this.forgetOpen(record.chat_id, record.message_id)
-      return
-    }
+    const outcome = await this.recoverRecord(chat, record)
     // A local refusal (replies come first) costs nothing and is tried again;
     // a 429 gets one more attempt after the pause.
     const again =
@@ -1164,12 +1390,36 @@ export class LiveProgress {
     // Anything else: the record stays for the next start.
   }
 
+  private async recoverRecord(chat: ChatState, record: OpenRecord): Promise<CallOutcome> {
+    const outcome = await this.call(chat, 'recover', () => record.delete_on_recovery === true
+      ? this.api.deleteMessage(record.chat_id, record.message_id, { background: true, progress: true })
+      : this.api.editMessageText(record.chat_id, record.message_id, INTERRUPTED_TEXT, {
+        parse_mode: 'HTML',
+        background: true,
+        progress: true,
+      }),
+    )
+    if (outcome === 'ok' || outcome === 'gone') this.forgetOpen(record.chat_id, record.message_id)
+    return outcome
+  }
+
   // ───────────────────────────────────────────────────────────────────
   // Persistence: open messages and the switch
   // ───────────────────────────────────────────────────────────────────
 
-  private rememberOpen(chatId: string, messageId: number, startedAtMs: number): void {
-    this.open.push({ chat_id: chatId, message_id: messageId, started_at: startedAtMs })
+  private rememberOpen(chatId: string, messageId: number, startedAtMs: number, discard: boolean): void {
+    this.open.push({
+      chat_id: chatId, message_id: messageId, started_at: startedAtMs,
+      ...(discard ? { delete_on_recovery: true } : {}),
+    })
+    this.saveState()
+  }
+
+  private markDiscarded(chatId: string, messageId: number, discard = true): void {
+    const record = this.open.find((r) => r.chat_id === chatId && r.message_id === messageId)
+    if (record === undefined || (record.delete_on_recovery === true) === discard) return
+    if (discard) record.delete_on_recovery = true
+    else delete record.delete_on_recovery
     this.saveState()
   }
 

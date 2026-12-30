@@ -618,6 +618,7 @@ const liveProgress = new LiveProgress({
   // The masking of ordinary replies: patterns plus the exact values of our secrets.
   redact: (text) => redactSecrets(text, apiSecrets),
   muted,
+  phrase: livePhrase,
 })
 // With the feature off the plugin starts exactly as it did without it: no
 // recovery run (recoverOrphans also refuses on its own).

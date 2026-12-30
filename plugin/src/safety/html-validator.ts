@@ -289,7 +289,7 @@ function downgrade(input: string, reason: string): ValidatedHtml {
   }
 }
 
-export function validateTelegramHtml(input: string): ValidatedHtml {
+export function validateTelegramHtml(input: string, allowCustomEmoji = false): ValidatedHtml {
   // Empty input is trivially valid.
   if (input.length === 0) {
     return { text: input, downgraded: false }
@@ -312,7 +312,8 @@ export function validateTelegramHtml(input: string): ValidatedHtml {
     if (parsed === null) {
       return downgrade(input, 'malformed tag')
     }
-    if (!ALLOWED_TAGS.has(parsed.name)) {
+    const customEmoji = allowCustomEmoji && parsed.name === 'tg-emoji'
+    if (!customEmoji && !ALLOWED_TAGS.has(parsed.name)) {
       return downgrade(input, `unsupported tag <${parsed.name}>`)
     }
     // Per-tag attribute allowlist. Closing tags must have no attributes.
@@ -321,6 +322,8 @@ export function validateTelegramHtml(input: string): ValidatedHtml {
       if (parsed.attrsRaw.length > 0) {
         return downgrade(input, `closing tag </${parsed.name}> has attributes`)
       }
+    } else if (customEmoji) {
+      if (!/^emoji-id="[0-9]{1,32}"$/.test(parsed.attrsRaw)) return downgrade(input, 'invalid custom emoji id')
     } else if (parsed.attrsRaw.length > 0) {
       const names = extractAttrNames(parsed.attrsRaw)
       if (names === null) {

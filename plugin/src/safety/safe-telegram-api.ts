@@ -134,13 +134,14 @@ export function createSafeTelegramApi(
   const sanitize = (
     text: string,
     parseMode: 'MarkdownV2' | 'HTML' | undefined,
+    allowCustomEmoji = false,
   ): { text: string; parseMode: 'MarkdownV2' | 'HTML' | undefined } => {
     // Redact first — secrets must be stripped regardless of parse mode.
     const redacted = redactSecrets(text, extraSecrets)
     if (parseMode !== 'HTML') {
       return { text: redacted, parseMode }
     }
-    const validated = validateTelegramHtml(redacted)
+    const validated = validateTelegramHtml(redacted, allowCustomEmoji)
     if (validated.downgraded) {
       // Telegram-bound payload is unknown to the operator, so log only the
       // classification (reason). The original text is intentionally NOT in
@@ -172,7 +173,7 @@ export function createSafeTelegramApi(
 
   return {
     async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number }> {
-      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
+      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode, opts.onDelivered !== undefined)
       // Rebuild opts without mutating caller's object.
       const safeOpts: SendMessageOpts = { ...opts }
       if (parseMode === undefined) {
@@ -277,7 +278,7 @@ export function createSafeTelegramApi(
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {
-      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
+      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode, opts.onDelivered !== undefined)
       const safeOpts: EditOpts = { ...opts }
       if (parseMode === undefined) {
         delete safeOpts.parse_mode

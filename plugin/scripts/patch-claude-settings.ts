@@ -429,7 +429,8 @@ export function applyPatch(settings: SettingsShape, opts: PatchOptions): Setting
     if (FEEDER_EVENTS.has(event)) {
       rebuilt.push(buildEntryFor(event, opts))
     }
-    // Live-message feeders, after the notification feeder.
+    // Both live displays consume the same hook events. Register their union
+    // once, including the phrase's lookup tools and optional topic feeders.
     if (withLive || withPhrase) {
       if (event === 'PreToolUse') rebuilt.push(buildLiveEntry(opts, withTopics ? '.*' : stepMatcher(LIVE_PRE_MATCHER)))
       if (event === 'PostToolUse') {

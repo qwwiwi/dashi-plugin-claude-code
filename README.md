@@ -170,6 +170,8 @@ Cloud recognition sends the recording to the chosen service. If you already have
 
 **The live message and the terminal mirror** work right after the installation. `/live off` hides the live message at once and for good; `/mirror off` hides the mirror until the next restart. To switch them off for good, set `"enabled": false` in the `live_progress` or `tmux_mirror` block of `~/.claude/channels/myagent/config.json` and restart the bot. Updates and the check never change your `false`.
 
+To show the live phrase below the steps in the same message, set `"live_phrase": {"enabled": true, "with_steps": true}` alongside `"live_progress": {"enabled": true}`. Rerun the hook installer and restart the session. `/live on|off` controls the combined display, including its optional sticker. [Live phrase](plugin/docs/live-phrase.md)
+
 **The buttons** are off until you switch them on. Add the blocks to the same file, inside the outer braces and separated by commas:
 
 ```json

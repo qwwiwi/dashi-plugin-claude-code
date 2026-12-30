@@ -165,7 +165,14 @@ export interface LiveProgressControl {
   // True when the chat is the owner's private chat (and the policy allows it).
   eligibleChat(chatId: string): boolean
   // `withMirror`: /live and /mirror switch separately (live_progress.with_mirror).
-  status(chatId: string): { configured: boolean; switchedOn: boolean; active: boolean; withMirror?: boolean; replacedByPhrase?: true }
+  status(chatId: string): {
+    configured: boolean
+    switchedOn: boolean
+    active: boolean
+    withMirror?: boolean
+    replacedByPhrase?: true
+    combined?: true
+  }
   // The runtime /live switch; off closes every open segment.
   setRuntimeEnabled(on: boolean): void
 }

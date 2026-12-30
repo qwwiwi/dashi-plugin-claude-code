@@ -473,13 +473,20 @@ export function viewSteps(view: LiveSegmentView): number {
 }
 
 /** The message while the agent works (HTML parse mode). */
-export function renderWorking(view: LiveSegmentView, nowMs: number, redact: Redact = redactSecrets): string {
+export function renderWorking(
+  view: LiveSegmentView,
+  nowMs: number,
+  redact: Redact = redactSecrets,
+  phraseHtml?: string,
+): string {
   const safeHtml = (text: string): string => safeHtmlWith(text, redact)
   const steps = viewSteps(view)
+  if (steps === 0 && phraseHtml !== undefined) return phraseHtml
   const elapsed = formatDuration(nowMs - view.startedAtMs)
+  const phrase = phraseHtml ?? 'работаю'
   const footer = steps > 0
-    ? `<i>работаю · ${stepsCount(steps)} · ${elapsed}</i>`
-    : `<i>работаю · ${elapsed}</i>`
+    ? `<i>${phrase} · ${stepsCount(steps)} · ${elapsed}</i>`
+    : `<i>${phrase} · ${elapsed}</i>`
 
   return fitToLimit(view, HTML_MAX_CHARS, (shown, droppedSteps, anyDropped) => {
     const lines: string[] = []

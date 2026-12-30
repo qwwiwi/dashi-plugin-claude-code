@@ -209,9 +209,9 @@ const LIVE_STEPS_REMINDER =
  * about the steps in a chat that has no phrase. Asked only when the config
  * switches the phrase on, so nobody else pays for loading the code.
  */
-async function hasLivePhrase(settings: NodeJS.ProcessEnv, cwd: string, chatId: string): Promise<boolean> {
+async function phraseReplacesSteps(settings: NodeJS.ProcessEnv, cwd: string, chatId: string): Promise<boolean> {
   try {
-    const [{ loadConfig }, { loadPolicyFromPath, resolveMultichatPaths }, { livePhraseChat }] = await Promise.all([
+    const [{ loadConfig }, { loadPolicyFromPath, resolveMultichatPaths, shouldLiveProgressForChat }, { livePhraseChat }] = await Promise.all([
       import('../src/config.js'),
       import('../src/chats/policy-loader.js'),
       import('../src/status/live-phrase-chat.js'),
@@ -226,7 +226,11 @@ async function hasLivePhrase(settings: NodeJS.ProcessEnv, cwd: string, chatId: s
         return null // the plugin runs without the policy then, too
       }
     }
-    return livePhraseChat(config, loadPolicy()) === chatId
+    const policy = loadPolicy()
+    return livePhraseChat(config, policy) === chatId && (
+      config.live_phrase?.with_steps !== true || config.live_progress?.enabled !== true
+      || !shouldLiveProgressForChat(policy, chatId)
+    )
   } catch {
     return false
   }
@@ -262,8 +266,7 @@ export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): P
     } catch {
       // No state file yet: the switch is on.
     }
-    // The live phrase stands instead of the live message: nobody sees the steps.
-    if (config.live_phrase?.enabled === true && (await hasLivePhrase(settings, cwd, chatId))) return undefined
+    if (config.live_phrase?.enabled === true && (await phraseReplacesSteps(settings, cwd, chatId))) return undefined
     return LIVE_STEPS_REMINDER
   } catch {
     return undefined

@@ -306,6 +306,12 @@ describe('autonomyReminder (registry injection)', () => {
       }
     }
 
+    test('the combined display asks for short Bash and Agent descriptions', async () => {
+      const line = await lineWith({ ...on, live_phrase: { enabled: true, with_steps: true } })
+      expect(line).toContain('Bash and Agent')
+      expect(line).toContain('`description` in Russian')
+    })
+
     test('the chat has the phrase → no line about the steps', async () => {
       expect(await lineWith(on)).toBeUndefined()
     })

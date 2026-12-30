@@ -569,7 +569,9 @@ export const AppConfigSchema = z.object({
   // short line, «icon + phrase», that follows the real step and disappears with
   // the answer (status/live-phrase.ts). Default OFF. OPTIONAL block (no
   // `.default({})`), like `live_progress`. Where it is on, the status bubble,
-  // the live message, the progress card and the task mirror stay silent.
+  // the progress card and the task mirror stay silent.
+  //   with_steps: use the live phrase as the footer of live_progress when
+  //     both are enabled for the owner's private chat.
   //   min_edit_interval_ms: the shortest gap between two edits; it grows with
   //     the number of edits in the last hour (flood control).
   //   ttl_ms: a line with no event for this long is removed.
@@ -580,6 +582,7 @@ export const AppConfigSchema = z.object({
   //     ignored, hence the catch.
   live_phrase: z.object({
     enabled: z.boolean().default(false),
+    with_steps: z.boolean().default(false),
     typing: z.boolean().default(true),
     min_edit_interval_ms: z.number().int().min(2000).default(2000),
     ttl_ms: z.number().int().min(10_000).default(600_000),

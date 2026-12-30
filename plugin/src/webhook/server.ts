@@ -150,6 +150,7 @@ export interface LiveHookSink {
   // An event of a live-message feeder (`hook_source: "live"`). Optional so a
   // sink that only takes the two events above stays valid.
   handleEvent?(chatId: string, event: ReturnType<typeof toActivityEvent>): void
+  combinedFor?(chatId: string): boolean
 }
 
 export interface LivePhraseSink {
@@ -729,6 +730,8 @@ async function handleRequest(
     const activityEvent = toActivityEvent(payload)
     // Before the awaited surfaces: a finished turn must not wait for them.
     deps.livePhrase?.handleEvent(payload.chatId, activityEvent)
+    const combined = deps.liveHooks?.combinedFor?.(payload.chatId) === true
+    if (combined) deps.liveHooks?.handleEvent?.(payload.chatId, activityEvent)
     const statusDispatched = config.status.enabled === true && statusManager !== undefined
     if (statusDispatched) {
       try {
@@ -747,7 +750,7 @@ async function handleRequest(
       })
     }
 
-    if (progressReporter) {
+    if (progressReporter && !combined) {
       try {
         await progressReporter.recordEvent(payload.chatId, activityEvent)
       } catch (err) {

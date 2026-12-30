@@ -65,6 +65,7 @@ export type IconMode = 'premium' | 'stripped'
 
 export class PhraseApi extends FakeApi {
   icons: IconMode = 'premium'
+  sendChatAction?: NonNullable<LivePhraseDeps['telegramApi']['sendChatAction']>
   /** While set, editMessageText waits for it (an edit in flight). */
   editGate: Promise<void> | null = null
   /** While set, deleteMessage waits for it. */
@@ -89,15 +90,15 @@ export class PhraseApi extends FakeApi {
     return { message_id: messageId, ...(this.fileId !== undefined ? { file_id: this.fileId } : {}) }
   }
 
-  private report(opts: Record<string, unknown>): void {
+  private report(text: string, opts: Record<string, unknown>): void {
     const onDelivered = opts.onDelivered as ((sent: { customEmoji: boolean }) => void) | undefined
-    onDelivered?.({ customEmoji: opts.entities !== undefined && this.icons === 'premium' })
+    onDelivered?.({ customEmoji: (opts.entities !== undefined || text.includes('<tg-emoji ')) && this.icons === 'premium' })
   }
 
   override async sendMessage(chatId: string, text: string, opts: Record<string, unknown>): Promise<{ message_id: number }> {
     const sent = await super.sendMessage(chatId, text, opts)
     this.screen.set(sent.message_id, text)
-    this.report(opts)
+    this.report(text, opts)
     return sent
   }
 
@@ -105,7 +106,13 @@ export class PhraseApi extends FakeApi {
     await super.editMessageText(chatId, messageId, text, opts)
     if (this.editGate !== null) await this.editGate
     if (this.screen.has(messageId)) this.screen.set(messageId, text)
-    this.report(opts)
+    this.report(text, opts)
+  }
+
+  override async editRichMessage(chatId: string, messageId: number, text: string, opts: Record<string, unknown> = {}) {
+    const result = await super.editRichMessage(chatId, messageId, text, opts)
+    if ('ok' in result && this.screen.has(messageId)) this.screen.set(messageId, text)
+    return result
   }
 
   override async deleteMessage(chatId: string, messageId: number, opts: Record<string, unknown> = {}): Promise<void> {

@@ -18,6 +18,11 @@ retroactively marks the state of `main` on 2026-06-14.
 ## [1.9.0] — 2026-12-30
 
 ### Added
+- `live_phrase.with_steps` (default `false`) uses the live phrase and its icon as the footer
+  of the live progress message when both features are enabled. The message opens with the
+  phrase, shares the step list's edit limits and fold rules, and goes away with its sticker
+  on `/live off`. `/live on` restores the display during an active turn.
+
 - `live_phrase.sticker`: an optional sticker (`.tgs` up to 64 KB, `.webp` or `.webm`) shown
   above the live phrase when Telegram refuses or strips the custom emoji. It is sent silently
   before the phrase of a new line, goes away with the line (also after a restart), is uploaded

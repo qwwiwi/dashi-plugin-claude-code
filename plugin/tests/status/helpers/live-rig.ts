@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AppConfigSchema, type AppConfig } from '../../../src/config.js'
-import type { ActivityStatusEvent } from '../../../src/hooks/claude-events.js'
+import type { ActivityStatusEvent, ToolEndEvent, ToolStartEvent } from '../../../src/hooks/claude-events.js'
 import { createLogger } from '../../../src/log.js'
 import { LiveProgress, type LiveProgressDeps } from '../../../src/status/live-progress.js'
 
@@ -185,7 +185,7 @@ export function toolStart(
   toolName: string,
   toolInput: Record<string, unknown> = {},
   extra: { toolUseId?: string; subagent?: boolean } = {},
-): ActivityStatusEvent {
+): ToolStartEvent {
   return {
     kind: 'tool_start',
     toolName,
@@ -196,7 +196,7 @@ export function toolStart(
   }
 }
 
-export function toolEnd(toolName: string, toolUseId: string, extra: { subagent?: boolean } = {}): ActivityStatusEvent {
+export function toolEnd(toolName: string, toolUseId: string, extra: { subagent?: boolean } = {}): ToolEndEvent {
   return {
     kind: 'tool_end',
     toolName,
@@ -207,7 +207,7 @@ export function toolEnd(toolName: string, toolUseId: string, extra: { subagent?:
   }
 }
 
-export function bash(description: string, toolUseId?: string): ActivityStatusEvent {
+export function bash(description: string, toolUseId?: string): ToolStartEvent {
   return toolStart('Bash', { command: 'true', description }, toolUseId !== undefined ? { toolUseId } : {})
 }
 

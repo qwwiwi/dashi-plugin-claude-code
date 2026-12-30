@@ -668,6 +668,8 @@ describe('install-hooks.sh — live message flags', () => {
     expect(both.PreToolUse).toHaveLength(1)
     expect(both.PreToolUse![0]!.matcher).toBe(`Read|Grep|Glob|${live.PreToolUse![0]!.matcher}`)
     expect(both.PreToolUse![0]!.hooks[0]!.async).toBe(true)
+    const combined = install({ live_progress: { enabled: true }, live_phrase: { enabled: true, with_steps: true } })
+    expect(combined).toEqual(both)
 
     const phrase = install({ live_phrase: { enabled: true } })
     expect(phrase.PreToolUse).toEqual(both.PreToolUse!)
