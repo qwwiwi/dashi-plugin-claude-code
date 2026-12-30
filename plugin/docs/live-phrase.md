@@ -39,8 +39,8 @@
 | `typing` | `true` | пока идёт работа, Telegram показывает под именем бота «печатает…»: от принятого сообщения до конца хода; молчит, пока сессия ждёт человека, и гаснет через `ttl_ms` без событий |
 | `sticker` | нет | полный путь к файлу стикера `.tgs`, `.webp` или `.webm`. Показывается над фразой, когда значки недоступны, см. [ниже](#стикер-вместо-значка) |
 | `topics` | `[]` | Ordered list of up to 32 [task topics](#task-topics) |
-| `topic_hold_ms` | `2500` | How long the selected topic must stay active before switching stickers |
-| `topic_min_gap_ms` | `8000` | Minimum time between sticker replacements |
+| `topic_hold_ms` | `2500` | How long the selected topic must stay active before switching stickers (0–60,000 ms) |
+| `topic_min_gap_ms` | `8000` | Minimum time between sticker replacements (0–600,000 ms) |
 | `states.<состояние>.phrase` | см. пример | фраза: одна строка, до 64 знаков |
 | `states.<состояние>.custom_emoji_id` | нет | номер custom emoji, цифры **в кавычках**. Нет номера – фраза без значка |
 | `states.<состояние>.fallback` | см. пример | обычный эмодзи, к которому Telegram привязывает значок: ровно один, без текста, пробелов и переносов строки |
@@ -152,10 +152,10 @@ Set an ordered list under `live_phrase.topics`. Rerun the hook installer and res
 
 - A topic needs a unique `name` and a one-line `phrase` of up to 64 characters. Each invalid entry is skipped with a warning. Only the first 32 entries are considered.
 - Rules within an entry are alternatives. `tools` matches exact tool names, prefixes with a final `*`, or suffixes with an initial `*`. `files` matches the final extension of `Read`, `Edit`, `Write` and `NotebookEdit`, ignoring case and an optional leading dot. `commands` matches the first program word of a `Bash` call after leading assignments, `cd … &&` and a `sudo` wrapper. Shell expressions are never expanded.
-- The first matching entry applies to the newest running tool. When the tools finish, the last topic stays until another tool starts or the turn ends. An unmatched tool uses the six built-in states and the top-level sticker. Topic tracking subscribes to all tool starts, successes and failures so an unmatched or failed tool can update the selection.
+- The first matching entry applies to the newest running tool. When the tools finish, the last topic stays until another tool starts or the turn ends. When a tool finishes, any earlier tool that has been running for over 10 minutes is treated as finished too. An unmatched tool uses the six built-in states and the top-level sticker. Topic tracking subscribes to all tool starts, successes and failures so an unmatched or failed tool can update the selection.
 - An omitted or unusable topic `sticker` falls back to the top-level file if available. A topic can set `icon` to a custom emoji ID as a quoted string and `fallback` to a single ordinary emoji. With Premium, topic changes edit the text and icon in place. Configure an icon on an active state or topic so the plugin can detect when Telegram strips custom emoji.
-- Sticker replacement waits for the hold and gap shown above and stops after 12 changes per turn. Text can still update. The plugin sends the new sticker, sends the new phrase silently, and then deletes the old messages. The state file tracks the known IDs of both pairs until cleanup is confirmed.
-- The agent can call `show_topic` with `chat_id` and `name`. The selection lasts until a tool matches a different topic or the turn ends. An unknown name returns the available names. An entry without matching rules can be selected manually.
+- Sticker replacement waits for the hold and gap shown above and stops after 12 changes per turn. Each invalid delay uses its default. Text can still update. The plugin sends the new sticker, sends the new phrase silently, and then deletes the old messages. The state file tracks the known IDs of both pairs until cleanup is confirmed.
+- The agent can call `show_topic` with `chat_id` and `name` while the active turn owns an unanswered question. The selection clears when that turn has no unanswered questions, a tool matches a different topic, or the turn ends. An unknown name returns the available names. An entry without matching rules can be selected manually.
 
 ## Какая настройка главнее
 

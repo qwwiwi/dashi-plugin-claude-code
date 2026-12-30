@@ -753,6 +753,31 @@ describe('live_phrase config', () => {
     expect(load({ enabled: true, states }).live_phrase?.states).toEqual(states)
   })
 
+  test('accepts both ends of the supported topic delay ranges', () => {
+    for (const delays of [
+      { topic_hold_ms: 0, topic_min_gap_ms: 0 },
+      { topic_hold_ms: 60_000, topic_min_gap_ms: 600_000 },
+    ]) {
+      expect(load(delays).live_phrase).toMatchObject(delays)
+    }
+  })
+
+  test('defaults an invalid topic hold without stopping startup', () => {
+    for (const topic_hold_ms of [60_001, 3_000_000_000, -1, 0.5, '1000']) {
+      expect(load({ enabled: true, topic_hold_ms, topic_min_gap_ms: 1234 }).live_phrase).toMatchObject({
+        enabled: true, topic_hold_ms: 2500, topic_min_gap_ms: 1234,
+      })
+    }
+  })
+
+  test('defaults an invalid topic gap without stopping startup', () => {
+    for (const topic_min_gap_ms of [600_001, 3_000_000_000, -1, 0.5, '1000']) {
+      expect(load({ enabled: true, topic_hold_ms: 1234, topic_min_gap_ms }).live_phrase).toMatchObject({
+        enabled: true, topic_hold_ms: 1234, topic_min_gap_ms: 8000,
+      })
+    }
+  })
+
   test('a fallback is one emoji, however many code points it takes', () => {
     for (const fallback of ['✍', '✍️', '🤔', '👨‍👩‍👧‍👦', '👍🏽', '🇰🇿', '1️⃣']) {
       expect(load({ states: { thinking: { fallback } } }).live_phrase?.states.thinking).toEqual({ fallback })

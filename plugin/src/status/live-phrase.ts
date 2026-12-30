@@ -111,6 +111,7 @@ const EDITS_PER_GAP_STEP = 15
 // The original feeders have no failure hook. In that mode a tool that started
 // this long before the next one and never reported its end is treated as finished.
 const STALE_RUNNING_MS = 1500
+const STALE_TOPIC_TOOL_MS = 10 * 60 * 1000
 const EDIT_RETRY_MS = 5000
 const MAX_LINE_FAILURES = 3
 // Pauses between the tries of a delete: 2 s, 4 s, 8 s … 10 min.
@@ -330,7 +331,7 @@ export class LivePhrase {
       const topics = this.settings?.topics ?? []
       const topic = topics.find((entry) => entry.name === name)
       if (topic === undefined) names = topics.map((entry) => entry.name)
-      else {
+      else if (this.turn !== null && this.open.some((q) => q.turn === this.turn)) {
         this.manualTopic = topic
         this.touch()
         this.kick()
@@ -417,6 +418,16 @@ export class LivePhrase {
           if (!this.isCurrent(turnId)) return
           this.adoptTurn(turnId)
           const ended = this.running.get(event.toolUseId)
+          if (ended !== undefined && this.settings?.topics.length) {
+            const now = this.now()
+            // Start order separates tools even when their timestamps are equal.
+            for (const [id, tool] of this.running) {
+              if (tool === ended) break
+              if (now - tool.atMs <= STALE_TOPIC_TOOL_MS) continue
+              this.running.delete(id)
+              remember(this.endedTools, id)
+            }
+          }
           this.running.delete(event.toolUseId)
           if (ended !== undefined && this.running.size === 0) this.betweenTopic = ended.topic
           remember(this.endedTools, event.toolUseId)
@@ -505,7 +516,10 @@ export class LivePhrase {
 
   private takeOff(gone: (q: Question) => boolean): void {
     this.open = this.open.filter((q) => !gone(q))
+    const lostManualTopic = this.manualTopic !== undefined && !this.open.some((q) => q.turn === this.turn)
+    if (lostManualTopic) this.manualTopic = undefined
     if (this.open.length === 0) this.closeLine()
+    else if (lostManualTopic) this.kick()
   }
 
   private startTurn(id: string | undefined): void {
@@ -932,7 +946,8 @@ export class LivePhrase {
     } finally {
       if (fileId === undefined) {
         asset.uploading = false
-        if (this.line !== line) this.kick()
+        // The current choice may have been waiting for this upload to finish.
+        if (!current()) this.kick()
       }
     }
     return false

@@ -586,8 +586,8 @@ export const AppConfigSchema = z.object({
     sticker: z.string().optional().catch(''),
     topics: z.unknown().transform((value) =>
       parseLivePhraseTopics(value, (reason) => console.warn(`live_phrase.topics: ${reason}`))),
-    topic_hold_ms: z.number().int().nonnegative().default(2500),
-    topic_min_gap_ms: z.number().int().nonnegative().default(8000),
+    topic_hold_ms: z.number().int().nonnegative().max(60_000).catch(2500),
+    topic_min_gap_ms: z.number().int().nonnegative().max(600_000).catch(8000),
     states: z.object({
       thinking: LivePhraseStateSchema,
       reading: LivePhraseStateSchema,

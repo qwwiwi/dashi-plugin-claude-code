@@ -89,6 +89,47 @@ describe('live phrase topics', () => {
     expect(rig.api.visible().at(-1)).toBe('Думаю')
   })
 
+  test('an idle manual selection does not reach the next question before its prompt', async () => {
+    const rig = await start()
+    rig.phrase.handleEvent(OWNER, stop('turn'))
+    await rig.clock.advance(10_000)
+    rig.api.calls = []
+
+    rig.phrase.showTopic(OWNER, 'search')
+    rig.phrase.onQuestion(OWNER, 3)
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+    expect(stickerCalls(rig).map((call) => call.sticker)).toEqual([{ fileId: FILE_ID }])
+  })
+
+  test('an answered turn cannot select a topic for a waiting question', async () => {
+    const rig = await start()
+    rig.phrase.showTopic(OWNER, 'search')
+    await rig.clock.advance(2500)
+    rig.phrase.answer(OWNER)()
+    await rig.clock.advance(10_000)
+
+    rig.phrase.onQuestion(OWNER, 3)
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+    rig.phrase.showTopic(OWNER, 'search')
+    await rig.clock.advance(10_000)
+    expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+  })
+
+  test('delivery clears the manual topic when only a waiting question remains', async () => {
+    const rig = await start()
+    rig.phrase.showTopic(OWNER, 'search')
+    await rig.clock.advance(2500)
+    expect(rig.api.visible()).toEqual([STICKER, 'Searching'])
+
+    const delivered = rig.phrase.answer(OWNER)
+    rig.phrase.onQuestion(OWNER, 3)
+    delivered()
+    await rig.clock.advance(10_000)
+    expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+  })
+
   test('sends the new sticker and silent phrase before deleting the old pair', async () => {
     const rig = await start()
     const old = ids(rig)
@@ -125,6 +166,36 @@ describe('live phrase topics', () => {
     expect(stickerCalls(rig)).toHaveLength(1)
     await rig.clock.advance(1)
     expect(stickerCalls(rig).map((c) => c.at)).toEqual([first, first + 8000])
+  })
+
+  test('a late upload wakes the same line after switching away and back to the topic', async () => {
+    const rig = rigWith()
+    rig.api.icons = 'stripped'
+    rig.phrase.onQuestion(OWNER)
+    rig.phrase.handleEvent(OWNER, prompt('turn'))
+    await rig.clock.advance(0)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    const upload = gate()
+    rig.api.stickerGate = upload.pending
+    rig.phrase.showTopic(OWNER, 'search')
+    await rig.clock.advance(2500)
+    expect(stickerCalls(rig)).toHaveLength(1)
+
+    rig.phrase.showTopic(OWNER, 'build')
+    await rig.clock.advance(1000)
+    rig.phrase.showTopic(OWNER, 'search')
+    await rig.clock.advance(3000)
+    expect(rig.api.visible()).toEqual(['Searching'])
+
+    const overdueId = rig.api.nextId
+    rig.api.stickerGate = null
+    upload.release()
+    await rig.clock.advance(15_000)
+    expect(rig.api.screen.has(overdueId)).toBe(false)
+    expect(stickerCalls(rig).map((call) => call.sticker.filename ?? call.sticker.fileId)).toEqual([
+      'sticker.webp', FILE_ID,
+    ])
+    expect(rig.api.visible()).toEqual([STICKER, 'Searching'])
   })
 
   test('caps a turn at twelve replacements and resumes on the next turn', async () => {
@@ -301,5 +372,25 @@ describe('live phrase topics', () => {
     rig.phrase.handleEvent(OWNER, toolStart('Write'))
     await rig.clock.advance(2000)
     expect(rig.api.visible().at(-1)).toBe('Работаю с файлом')
+  })
+
+  test('keeps a long running topic until a newer tool finishes, then retires the old topic', async () => {
+    const rig = await start(rigWith({ ttl_ms: 20 * 60_000 }))
+    const abandoned = toolStart('WebSearch', {}, { toolUseId: 'old' })
+    rig.phrase.handleEvent(OWNER, abandoned)
+    await rig.clock.advance(10 * 60_000 + 1)
+    rig.phrase.handleDisplayText(OWNER, { turnId: 'turn' })
+    await rig.clock.advance(2000)
+    expect(rig.api.visible().at(-1)).toBe('Searching')
+
+    rig.phrase.handleEvent(OWNER, toolStart('Bash', { command: 'make' }, { toolUseId: 'new' }))
+    await rig.clock.advance(10_000)
+    rig.phrase.handleEvent(OWNER, toolEnd('Bash', 'new'))
+    await rig.clock.advance(10_000)
+    expect(rig.api.visible().at(-1)).toBe('Building')
+
+    rig.phrase.handleEvent(OWNER, abandoned)
+    await rig.clock.advance(10_000)
+    expect(rig.api.visible().at(-1)).toBe('Building')
   })
 })
