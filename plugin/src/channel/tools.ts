@@ -217,8 +217,9 @@ export interface BackgroundCallOpts {
   ignoreBudget?: boolean
 }
 
-// A sticker to send: a file of this machine, or one Telegram already has.
-export type StickerSource = { path: string } | { fileId: string }
+// A sticker to send: the content of a file and its name, or one Telegram
+// already has. Never a path: nothing below opens a file for it.
+export type StickerSource = { bytes: Uint8Array; filename: string } | { fileId: string }
 
 export interface SendStickerOpts extends BackgroundCallOpts {
   disable_notification?: boolean
@@ -494,7 +495,7 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
     },
     async sendSticker(chatId, sticker, opts) {
       const other = opts.disable_notification === true ? { disable_notification: true } : {}
-      const sent = await bot.api.sendSticker(chatId, 'path' in sticker ? new InputFile(sticker.path) : sticker.fileId, other)
+      const sent = await bot.api.sendSticker(chatId, 'bytes' in sticker ? new InputFile(sticker.bytes, sticker.filename) : sticker.fileId, other)
       const fileId = sent.sticker?.file_id
       return { message_id: sent.message_id, ...(fileId !== undefined ? { file_id: fileId } : {}) }
     },

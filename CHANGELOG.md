@@ -23,6 +23,10 @@ retroactively marks the state of `main` on 2026-06-14.
   before the phrase of a new line, goes away with the line (also after a restart), is uploaded
   once and then reused by `file_id`. The phrase waits for it 3 seconds at most; after a failed
   send it stays off until the next start. Without the setting nothing changes.
+  The file is read once at start and those bytes are uploaded: it must be a regular file (not
+  a symlink) of that type, `.webp` up to 512 KB and `.webm` up to 256 KB. The sticker is
+  deleted at once when the phrase fails to send or is gone, and a line opens without it when
+  replies need the send budget or the previous sticker was moments ago.
 
 ## [1.8.0] — 2026-12-29
 

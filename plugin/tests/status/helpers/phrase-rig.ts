@@ -4,6 +4,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import { AppConfigSchema, type AppConfig } from '../../../src/config.js'
 import type { ActivityStatusEvent } from '../../../src/hooks/claude-events.js'
@@ -33,6 +34,31 @@ export function phraseConfig(
 /** How a sticker on screen reads in `visible()`. */
 export const STICKER = '<sticker>'
 export const FILE_ID = 'uploaded-file-id'
+
+/**
+ * The content of a sticker file of this extension, `size` bytes long. A .tgs is
+ * stored without compression, so that its size can be chosen.
+ */
+export function stickerBytes(ext: '.tgs' | '.webp' | '.webm', size = 200): Buffer {
+  if (ext === '.tgs') {
+    const pack = (pad: number): Buffer => gzipSync(JSON.stringify({ layers: [], pad: 'a'.repeat(pad) }), { level: 0 })
+    let pad = size - pack(0).length
+    // Above 64 KB of content the stored form takes a few bytes more.
+    pad -= pack(pad).length - size
+    const bytes = pack(pad)
+    if (bytes.length !== size) throw new Error(`a .tgs of ${bytes.length} bytes, not ${size}`)
+    return bytes
+  }
+  const bytes = Buffer.alloc(size)
+  if (ext === '.webp') {
+    bytes.write('RIFF')
+    bytes.writeUInt32LE(size - 8, 4)
+    bytes.write('WEBP', 8)
+  } else {
+    bytes.set([0x1a, 0x45, 0xdf, 0xa3])
+  }
+  return bytes
+}
 
 /** 'premium' keeps the icon, 'stripped' accepts the call and drops it. */
 export type IconMode = 'premium' | 'stripped'

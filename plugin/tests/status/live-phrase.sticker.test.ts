@@ -2,25 +2,29 @@
 // Fake clock, fake Telegram, no network.
 
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import type { Logger } from '../../src/log.js'
-import { OWNER, flood, toolStart } from './helpers/live-rig.js'
+import { OWNER, flood, messageGone, toolStart } from './helpers/live-rig.js'
 import {
-  FILE_ID, ICONS, STICKER, makePhraseRig, phraseConfig, prompt, refusal, stop, type PhraseRig,
+  FILE_ID, ICONS, STICKER, makePhraseRig, phraseConfig, prompt, refusal, stickerBytes, stop, type PhraseRig,
 } from './helpers/phrase-rig.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'live-phrase-sticker-'))
 
-function file(name: string, bytes = 100): string {
+function file(name: string, bytes: Buffer | string): string {
   const path = join(dir, name)
-  writeFileSync(path, Buffer.alloc(bytes, 1))
+  writeFileSync(path, bytes)
   return path
 }
 
-const TGS = file('character.tgs')
+const TGS_BYTES = stickerBytes('.tgs')
+const TGS = file('character.tgs', TGS_BYTES)
+// What the first send of the file carries: the bytes, never the path.
+const UPLOAD = { bytes: TGS_BYTES, filename: 'sticker.tgs' }
 
 // A log that keeps its warnings.
 function warnings(): { log: Logger; lines: string[] } {
@@ -101,7 +105,7 @@ describe('when there is a sticker', () => {
     expect(rig.api.methods()).toEqual(['sendSticker', 'sendMessage'])
     expect(rig.api.calls[0]).toMatchObject({
       chatId: OWNER,
-      sticker: { path: TGS },
+      sticker: UPLOAD,
       opts: { disable_notification: true, background: true, progress: true },
     })
     expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
@@ -134,7 +138,7 @@ describe('when there is a sticker', () => {
       await answered(rig)
       await rig.clock.advance(10_000)
     }
-    expect(stickers(rig)).toEqual([{ path: TGS }, { fileId: FILE_ID }, { fileId: FILE_ID }])
+    expect(stickers(rig)).toEqual([UPLOAD, { fileId: FILE_ID }, { fileId: FILE_ID }])
   })
 
   test('only the private chat of the owner', async () => {
@@ -294,13 +298,96 @@ describe('a sticker that fails', () => {
     expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
   })
 
-  test('refused locally because a reply is on its way: tried again, still above the phrase', async () => {
+  for (const [name, mark] of [['a reply is on its way', 'progress_busy'], ['the flood gate is closed', 'flood_gate']] as const) {
+    test(`refused locally because ${name}: this line opens without it, the next one has it`, async () => {
+      const rig = rigWith()
+      await iconsGone(rig)
+      rig.api.fail.sendSticker = [Object.assign(flood(1), { [mark]: true })]
+      await asked(rig)
+      await rig.clock.advance(5000)
+      expect(stickers(rig)).toHaveLength(1)
+      expect(rig.api.visible()).toEqual(['Думаю'])
+      await answered(rig)
+      await rig.clock.advance(10_000)
+      await asked(rig)
+      expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+    })
+  }
+})
+
+describe('the phrase does not come, or is gone: the sticker does not stay alone', () => {
+  const failures: ReadonlyArray<[string, () => Error]> = [
+    ['the answer to the send is lost', () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })],
+    ['Telegram refuses the send', () => refusal(403, 'Forbidden: bot was blocked by the user')],
+    ['the send never left', () => Object.assign(new Error('connect'), { code: 'ECONNREFUSED' })],
+  ]
+  for (const [name, failure] of failures) {
+    test(`${name}: the sticker is deleted at once, and once`, async () => {
+      const rig = rigWith()
+      await iconsGone(rig)
+      rig.api.fail.sendMessage = [failure()]
+      await asked(rig)
+      expect(rig.api.methods()).toEqual(['sendSticker', 'sendMessage', 'deleteMessage'])
+      expect(rig.api.visible()).toEqual([])
+      expect(existsSync(rig.stateFile)).toBe(false)
+      await rig.clock.advance(120_000)
+      await answered(rig)
+      expect(rig.api.visible()).toEqual([])
+      expect(rig.api.methods().filter((m) => m === 'deleteMessage').length).toBe(rig.api.methods().filter((m) => m === 'sendMessage').length)
+      expect(stickers(rig)).toHaveLength(1)
+    })
+  }
+
+  test('the owner deleted the phrase: the edit finds it gone, the sticker goes at once', async () => {
     const rig = rigWith()
     await iconsGone(rig)
-    rig.api.fail.sendSticker = [Object.assign(flood(1), { progress_busy: true })]
     await asked(rig)
+    rig.api.screen.delete([...rig.api.screen.keys()].at(-1)!)
+    rig.api.fail.editMessageText = [messageGone()]
+    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(5000)
+    expect(rig.api.methods()).toEqual(['sendSticker', 'sendMessage', 'editMessageText', 'deleteMessage'])
     expect(rig.api.visible()).toEqual([])
-    await rig.clock.advance(1000)
+    expect(existsSync(rig.stateFile)).toBe(false)
+  })
+
+  test('an edit that only failed leaves both on screen', async () => {
+    const rig = rigWith()
+    await iconsGone(rig)
+    await asked(rig)
+    rig.api.fail.editMessageText = [refusal(502, 'Bad Gateway')]
+    rig.phrase.handleEvent(OWNER, toolStart('Bash'))
+    await rig.clock.advance(60_000)
+    expect(rig.api.visible()).toEqual([STICKER, 'Выполняю команду'])
+  })
+
+  test('429 to the phrase only postpones it: it arrives under the sticker', async () => {
+    const rig = rigWith()
+    await iconsGone(rig)
+    rig.api.fail.sendMessage = [flood(20)]
+    await asked(rig)
+    expect(rig.api.visible()).toEqual([STICKER])
+    await rig.clock.advance(20_000)
+    expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
+  })
+})
+
+describe('many questions at once', () => {
+  test('ten lines in one instant send one sticker; a later one has it again', async () => {
+    const rig = rigWith()
+    await iconsGone(rig)
+    for (let i = 0; i < 10; i++) {
+      await asked(rig)
+      await answered(rig)
+    }
+    expect(stickers(rig)).toHaveLength(1)
+    expect(rig.api.methods().filter((m) => m === 'sendMessage')).toHaveLength(10)
+    await rig.clock.advance(1999)
+    await asked(rig)
+    expect(rig.api.visible()).toEqual(['Думаю'])
+    await answered(rig)
+    await rig.clock.advance(1)
+    await asked(rig)
     expect(rig.api.visible()).toEqual([STICKER, 'Думаю'])
   })
 })
@@ -308,13 +395,34 @@ describe('a sticker that fails', () => {
 describe('the file', () => {
   const folder = join(dir, 'folder.tgs')
   mkdirSync(folder, { recursive: true })
+  const link = (name: string, to: string): string => {
+    symlinkSync(to, join(dir, name))
+    return join(dir, name)
+  }
+  const pipe = (name: string): string => {
+    Bun.spawnSync(['mkfifo', join(dir, name)])
+    return join(dir, name)
+  }
 
   const unusable: ReadonlyArray<[string, unknown]> = [
     ['a relative path', 'character.tgs'],
     ['a missing file', join(dir, 'missing.tgs')],
     ['a folder', folder],
-    ['another type', file('character.png')],
-    ['a .tgs over 64 KB', file('big.tgs', 64 * 1024 + 1)],
+    ['a named pipe', pipe('pipe.tgs')],
+    ['another type', file('character.png', TGS_BYTES)],
+    ['a symbolic link', link('linked.tgs', TGS)],
+    ['a .tgs over 64 KB', file('big.tgs', stickerBytes('.tgs', 64 * 1024 + 1))],
+    ['a .webp over 512 KB', file('big.webp', stickerBytes('.webp', 512 * 1024 + 1))],
+    ['a .webm over 256 KB', file('big.webm', stickerBytes('.webm', 256 * 1024 + 1))],
+    ['a .tgs that is not gzip', file('plain.tgs', '{"layers":[],"marker":"SECRET"}')],
+    ['a .tgs with no JSON inside', file('text.tgs', gzipSync('SECRET=1'))],
+    ['a .tgs with a JSON array inside', file('array.tgs', gzipSync('[{"layers":[]}]'))],
+    ['a .tgs without layers', file('other.tgs', gzipSync('{"marker":"SECRET"}'))],
+    ['a .tgs whose layers are not an array', file('layers.tgs', gzipSync('{"layers":"SECRET"}'))],
+    ['a .tgs that unpacks to 10 MB', file('bomb.tgs', gzipSync(JSON.stringify({ layers: [], pad: 'a'.repeat(10 * 1024 * 1024) })))],
+    ['a .webp that is not RIFF/WEBP', file('fake.webp', 'RIFF0000WAVE SECRET')],
+    ['a .webm without the EBML header', file('fake.webm', 'SECRET SECRET SECRET')],
+    ['an empty file', file('empty.webp', '')],
     ['not a string', 5],
   ]
   for (const [name, path] of unusable) {
@@ -324,6 +432,7 @@ describe('the file', () => {
       expect(lines).toHaveLength(1)
       expect(lines[0]).toContain('sticker')
       expect(lines[0]).not.toContain(dir)
+      expect(lines[0]).not.toContain('SECRET')
       await iconsGone(rig)
       await asked(rig)
       expect(rig.api.methods()).toEqual(['sendMessage'])
@@ -331,14 +440,25 @@ describe('the file', () => {
     })
   }
 
-  for (const [name, bytes] of [['exact.tgs', 64 * 1024], ['character.webp', 100_000], ['character.webm', 100_000]] as const) {
-    test(`${name} of ${bytes} bytes is used`, async () => {
-      const rig = rigWith(file(name, bytes))
+  for (const [ext, size] of [['.tgs', 64 * 1024], ['.webp', 512 * 1024], ['.webm', 256 * 1024]] as const) {
+    test(`a ${ext} of ${size} bytes is used`, async () => {
+      const bytes = stickerBytes(ext, size)
+      const rig = rigWith(file(`exact${ext}`, bytes))
       await iconsGone(rig)
       await asked(rig)
-      expect(stickers(rig)).toEqual([{ path: join(dir, name) }])
+      expect(stickers(rig)).toEqual([{ bytes, filename: `sticker${ext}` }])
     })
   }
+
+  test('read once at start: a file replaced by a link afterwards is not opened again', async () => {
+    const path = file('swapped.tgs', TGS_BYTES)
+    const rig = rigWith(path)
+    rmSync(path)
+    symlinkSync(file('private.txt', 'SECRET'), path)
+    await iconsGone(rig)
+    await asked(rig)
+    expect(stickers(rig)).toEqual([UPLOAD])
+  })
 
   test('live phrase off: the file is not looked at', () => {
     const { log, lines } = warnings()

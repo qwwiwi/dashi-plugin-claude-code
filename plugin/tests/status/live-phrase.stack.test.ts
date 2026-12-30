@@ -19,7 +19,7 @@ import { ProgressReporter } from '../../src/status/progress-reporter.js'
 import { StatusManager } from '../../src/status/status-manager.js'
 import { TaskMirror } from '../../src/status/task-mirror.js'
 import { FakeClock, OWNER, bash, silentLog, toolEnd, toolStart } from './helpers/live-rig.js'
-import { ICONS, phraseConfig, prompt, refusal, stop } from './helpers/phrase-rig.js'
+import { ICONS, phraseConfig, prompt, refusal, stickerBytes, stop } from './helpers/phrase-rig.js'
 
 interface Wire {
   method: string
@@ -169,7 +169,8 @@ describe('over the real wrappers', () => {
 
 describe('the sticker over the real wrappers', () => {
   const sticker = join(mkdtempSync(join(tmpdir(), 'live-phrase-stack-')), 'character.tgs')
-  writeFileSync(sticker, 'x')
+  const content = stickerBytes('.tgs')
+  writeFileSync(sticker, content)
   const config = phraseConfig({ enabled: true, states: ICONS, sticker })
 
   test('uploaded as a file, silent, then sent by the file_id Telegram gave', async () => {
@@ -185,9 +186,57 @@ describe('the sticker over the real wrappers', () => {
     }
     expect(fake.stickers).toHaveLength(2)
     expect(fake.stickers[0]).toBeInstanceOf(InputFile)
+    const upload = fake.stickers[0] as InputFile
+    expect(upload.filename).toBe('sticker.tgs')
+    expect((await upload.toRaw()) as Uint8Array).toEqual(content)
     expect(fake.stickers[1]).toBe('from-telegram')
     expect(fake.wire.find((w) => w.method === 'sendSticker')?.other).toEqual({ disable_notification: true })
     expect(fake.wire.slice(-4).map((w) => w.method)).toEqual(['sendSticker', 'sendMessage', 'deleteMessage', 'deleteMessage'])
+  })
+
+  // Shows that icons are stripped, and leaves the chat quiet.
+  async function stripped(clock: FakeClock, fake: FakeBot, phrase: LivePhrase): Promise<void> {
+    fake.premium = false
+    phrase.onQuestion(OWNER)
+    await clock.advance(10_000)
+    phrase.answer(OWNER)()
+    await clock.advance(10_000)
+    fake.wire = []
+  }
+
+  test('ten questions in one instant: one sticker, and a reply at that instant goes at once', async () => {
+    const clock = new FakeClock()
+    const fake = new FakeBot(clock)
+    const api = fake.stack()
+    const phrase = makePhrase(clock, api, config)
+    await stripped(clock, fake, phrase)
+    const start = clock.t
+    for (let i = 0; i < 10; i++) {
+      phrase.onQuestion(OWNER)
+      await clock.advance(0)
+      phrase.answer(OWNER)()
+      await clock.advance(0)
+    }
+    const reply = api.sendMessage(OWNER, 'answer', {})
+    await clock.advance(0)
+    await reply
+    expect(fake.stickers).toHaveLength(1)
+    expect(fake.wire.filter((w) => w.text === 'Думаю')).toHaveLength(10)
+    expect(fake.wire.at(-1)).toMatchObject({ text: 'answer', at: start })
+  })
+
+  test('a reply on its way: the line opens without a sticker, and gets none later', async () => {
+    const clock = new FakeClock()
+    const fake = new FakeBot(clock)
+    const api = fake.stack()
+    const phrase = makePhrase(clock, api, config)
+    await stripped(clock, fake, phrase)
+    const reply = api.sendMessage(OWNER, 'earlier answer', {})
+    phrase.onQuestion(OWNER)
+    await reply
+    await clock.advance(30_000)
+    expect(fake.stickers).toHaveLength(0)
+    expect(fake.wire.map((w) => w.text)).toEqual(['earlier answer', 'Думаю'])
   })
 
   test('its 429 closes the send gate for the line and does not delay a reply', async () => {
