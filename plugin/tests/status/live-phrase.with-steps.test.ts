@@ -159,9 +159,57 @@ describe('live phrase with steps', () => {
     expect(rig.api.methods()).toEqual(['sendMessage', 'editMessageText', 'editMessageText'])
     expect(rig.api.texts().at(-1)).toContain('Ищу в интернете · 2 шага')
     rig.event({ ...toolStart('Read', {}, { toolUseId: 'read' }), turnId: 'turn' })
-    await rig.clock.advance(6000)
+    await rig.clock.advance(9999)
+    expect(rig.api.methods()).toHaveLength(3)
+    await rig.clock.advance(1)
     expect(rig.api.methods()).toHaveLength(4)
     expect(rig.api.texts().at(-1)).toContain('Читаю файл · 2 шага')
+  })
+
+  test('quiet tools coalesce their phrase changes until ten seconds after the last edit', async () => {
+    const rig = setup()
+    rig.ask()
+    rig.event(prompt('turn'))
+    await rig.clock.advance(0)
+    rig.event({ ...bash('Проверить настройки', 'step'), turnId: 'turn' })
+    await rig.clock.advance(6000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'editMessageText'])
+    rig.event({ ...toolStart('Read', {}, { toolUseId: 'read' }), turnId: 'turn' })
+    await rig.clock.advance(6000)
+    expect(rig.api.methods()).toHaveLength(2)
+    rig.event({ ...toolStart('ToolSearch', {}, { toolUseId: 'lookup' }), turnId: 'turn' })
+    await rig.clock.advance(2000)
+    expect(rig.api.methods()).toHaveLength(2)
+    rig.event({ ...toolStart('Read', {}, { toolUseId: 'later-read' }), turnId: 'turn' })
+    await rig.clock.advance(1999)
+    expect(rig.api.methods()).toHaveLength(2)
+    await rig.clock.advance(1)
+    expect(rig.api.methods()).toHaveLength(3)
+    expect(rig.api.texts().at(-1)).toContain('Читаю файл · 1 шаг')
+    await rig.clock.advance(10_000)
+    expect(rig.api.methods()).toHaveLength(3)
+    rig.event({ ...toolStart('ToolSearch', {}, { toolUseId: 'later-lookup' }), turnId: 'turn' })
+    await rig.clock.advance(0)
+    expect(rig.api.methods()).toHaveLength(4)
+    expect(rig.api.texts().at(-1)).toContain('Думаю · 1 шаг')
+  })
+
+  test('the next step update carries a pending phrase before the ten-second wait', async () => {
+    const rig = setup()
+    rig.ask()
+    rig.event(prompt('turn'))
+    await rig.clock.advance(0)
+    rig.event({ ...bash('Проверить настройки', 'step'), turnId: 'turn' })
+    await rig.clock.advance(6000)
+    rig.event({ ...toolStart('Read', {}, { toolUseId: 'read' }), turnId: 'turn' })
+    await rig.clock.advance(6000)
+    expect(rig.api.methods()).toHaveLength(2)
+    rig.event({ ...toolEnd('Bash', 'step'), turnId: 'turn' })
+    await rig.clock.advance(0)
+    expect(rig.api.methods()).toHaveLength(3)
+    expect(rig.api.texts().at(-1)).toContain('Читаю файл · 1 шаг')
+    await rig.clock.advance(4000)
+    expect(rig.api.methods()).toHaveLength(3)
   })
 
   test('phrase-only changes consume the same rolling-minute budget', async () => {
@@ -197,6 +245,55 @@ describe('live phrase with steps', () => {
     expect(rig.api.visible().map(stripMarkup)).toEqual([expect.stringContaining('2 шага')])
   })
 
+  test('off retries deletion after consecutive Telegram flood limits without another event', async () => {
+    const rig = setup()
+    rig.ask()
+    rig.event(prompt('turn'))
+    await rig.clock.advance(0)
+    rig.api.fail.deleteMessage = [flood(15), flood(20)]
+    rig.live.setRuntimeEnabled(false)
+    await rig.clock.advance(6000)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage'])
+    await rig.clock.advance(14_999)
+    expect(rig.api.methods()).toHaveLength(2)
+    await rig.clock.advance(1)
+    expect(rig.api.methods()).toHaveLength(3)
+    await rig.clock.advance(19_999)
+    expect(rig.api.methods()).toHaveLength(3)
+    expect(rig.api.visible().map(stripMarkup)).toEqual(['🤔 Думаю'])
+    await rig.clock.advance(1)
+    expect(rig.api.methods()).toEqual(['sendMessage', 'deleteMessage', 'deleteMessage', 'deleteMessage'])
+    expect(rig.api.visible()).toEqual([])
+  })
+
+  for (const boundary of ['delivery', 'Stop'] as const) {
+    test(`an owner reply keeps the text and sticker until ${boundary}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'phrase-with-steps-reply-'))
+      const sticker = join(dir, 'default.tgs')
+      writeFileSync(sticker, stickerBytes('.tgs'))
+      const rig = setup({ phrase: { sticker } })
+      rig.phrase.progressIconsUnavailable()
+      rig.ask()
+      rig.event(prompt('turn'))
+      rig.event({ ...bash('Проверить настройки', 'step'), turnId: 'turn' })
+      await rig.clock.advance(0)
+      const display = rig.api.visible()
+      expect(display).toEqual([STICKER, expect.stringContaining('1 шаг')])
+
+      rig.event({
+        ...toolStart('mcp__dashi-channel__reply', { chat_id: OWNER, text: 'Готово' }, { toolUseId: 'reply' }),
+        turnId: 'turn',
+      })
+      const delivered = rig.phrase.answer(OWNER)
+      await rig.clock.advance(6000)
+      expect(rig.api.visible()).toEqual(display)
+      if (boundary === 'delivery') delivered()
+      else rig.event(stop('turn'))
+      await rig.clock.advance(6000)
+      expect(rig.api.visible()).toEqual([])
+    })
+  }
+
   test('guest answers, group messages and a prompt nobody sent leave the owner display alone', async () => {
     const rig = setup()
     rig.event(prompt('unasked'))
@@ -231,6 +328,27 @@ describe('live phrase with steps', () => {
     await rig.clock.advance(6000)
     expect(rig.api.visible()).toEqual(display)
     expect(rig.api.methods()).toEqual(['sendMessage'])
+  })
+
+  test('a guest reply discards pending guest text before the next owner step', async () => {
+    const rig = setup()
+    rig.ask()
+    rig.event(prompt('turn'))
+    rig.live.handleDisplayText(OWNER, {
+      messageId: 'guest-text', delta: 'Это сообщение для гостя.', turnId: 'turn',
+    })
+    const reply = toolStart('mcp__dashi-channel__reply', {
+      chat_id: GROUP, guest_query_id: 'guest',
+    }, { toolUseId: 'guest-answer' })
+    rig.event({ ...reply, turnId: 'turn' })
+    rig.event({ ...reply, kind: 'tool_end', turnId: 'turn' })
+    rig.live.handleDisplayText(OWNER, {
+      messageId: 'owner-text', delta: 'Это сообщение для владельца.', turnId: 'turn',
+    })
+    rig.event({ ...bash('Проверить настройки', 'step'), turnId: 'turn' })
+    await rig.clock.advance(6000)
+    expect(rig.api.visible().join('')).toContain('Это сообщение для владельца.')
+    expect(rig.api.visible().join('')).not.toContain('Это сообщение для гостя.')
   })
 
   test('permission and question waits pause typing and retain the same text message', async () => {

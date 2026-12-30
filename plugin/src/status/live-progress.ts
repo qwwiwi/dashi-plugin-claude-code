@@ -22,8 +22,8 @@
 //     rate-limited layer, which refuses it locally while a reply waits or the
 //     chat has no spare budget. A refusal is tried again a little later and
 //     is not counted as a call. A 429 pauses the chat for the real
-//     retry_after; the failed call is not repeated.
-//   * Edits are event-driven (no timer edits), at least `min_edit_interval_ms`
+//     retry_after. Deletion of a discarded combined message keeps retrying.
+//   * Edits are event-driven (timers can defer them), at least `min_edit_interval_ms`
 //     apart, at most `max_edits_per_min` a minute and `max_edits_per_hour` an
 //     hour per chat. Folds, deletes and recovery are paced the same way.
 //   * Private owner chat only (see `enabledFor`).
@@ -36,7 +36,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-import { shouldLiveProgressForChat } from '../chats/policy-loader.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import { resolveDisplayRecipient, resolveLiveProgressConfig } from '../config.js'
 import type { AppConfig, LiveProgressConfig } from '../config.js'
@@ -47,7 +46,7 @@ import { redactSecrets } from '../safety/redact.js'
 import { escapeHtml } from '../format/html.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import type { LivePhrase, ProgressSticker } from './live-phrase.js'
-import { isForeignLiveReply } from './live-phrase-chat.js'
+import { isForeignLiveReply, isLiveProgressChat } from './live-phrase-chat.js'
 import {
   INTERRUPTED_TEXT,
   isHelperTool,
@@ -138,10 +137,11 @@ export interface LiveStatus {
 const QUIET_TOOL_NAMES: ReadonlySet<string> = new Set(['Read', 'Grep', 'Glob', 'ToolSearch'])
 const QUIET_TOOL_PREFIXES: ReadonlyArray<string> = ['mcp__dashi-gbrain-recall__']
 const CHANNEL_TOOL_PREFIX = 'mcp__dashi-channel__'
-// Channel tools that put a new message into the chat: they close the segment,
-// so work after them shows up below that message.
+const REPLY_TOOL = `${CHANNEL_TOOL_PREFIX}reply`
+// Channel tools that put a new message into the chat: work after them shows
+// up below that message. A combined reply closes at confirmed delivery.
 const CHANNEL_TOOLS_THAT_POST: ReadonlySet<string> = new Set([
-  `${CHANNEL_TOOL_PREFIX}reply`,
+  REPLY_TOOL,
   `${CHANNEL_TOOL_PREFIX}send_widget`,
   `${CHANNEL_TOOL_PREFIX}send_component`,
 ])
@@ -154,7 +154,6 @@ function isServiceCall(toolName: string): boolean {
   return mcp.server.startsWith('dashi-gbrain') && (mcp.action === 'ack' || mcp.action === 'swarm_ack')
 }
 
-const PRIVATE_CHAT_ID_RE = /^[1-9]\d*$/
 // Pause applied when a 429 carried no retry_after.
 const DEFAULT_FLOOD_PAUSE_MS = 30_000
 // A top-level tool that started this long before the next one and never
@@ -162,6 +161,8 @@ const DEFAULT_FLOOD_PAUSE_MS = 30_000
 const STALE_RUNNING_MS = 1500
 const MINUTE_MS = 60 * 1000
 const HOUR_MS = 60 * MINUTE_MS
+const PHRASE_EDIT_GAP_MS = 10_000
+const MAX_DISCARD_BACKOFF_MS = MINUTE_MS
 // Displayed text kept while it waits for the tool call that proves it was not
 // the answer: a bound per message and on the number of messages.
 const PENDING_TEXT_MAX_CHARS = 4000
@@ -213,7 +214,10 @@ interface Segment {
   earlierSteps: number
   messageId?: number
   lastText?: string
+  lastTextAtMs?: number
+  lastPhraseKey?: string
   dirty: boolean
+  phraseDirty?: boolean
   // The message is gone or the chat refuses us: no more calls for it.
   dead: boolean
   // Fold attempts that were not local refusals.
@@ -225,6 +229,7 @@ interface Segment {
   sticker?: ProgressSticker
   moveText?: boolean
   discard?: boolean
+  discardBackoffMs?: number
 }
 
 interface ChatState {
@@ -277,6 +282,7 @@ interface Recovery {
   record: OpenRecord
   floodRetried: boolean
   busyTries: number
+  discardBackoffMs?: number
 }
 
 interface PersistedState {
@@ -387,7 +393,11 @@ export class LiveProgress {
     this.phrase?.connectProgress({
       changed: () => {
         const chat = this.chats.get(this.recipientChat)
-        if (chat !== undefined) this.markDirty(chat)
+        const segment = chat?.segment
+        if (chat === undefined || segment == null) return
+        segment.phraseDirty = true
+        segment.busyTries = 0
+        this.kick(chat)
       },
       closed: () => {
         const chat = this.chats.get(this.recipientChat)
@@ -426,9 +436,7 @@ export class LiveProgress {
 
   /** True when the chat is the one that also gets the terminal mirror (and the policy allows it). */
   eligibleChat(chatId: string): boolean {
-    if (!PRIVATE_CHAT_ID_RE.test(chatId)) return false
-    if (chatId !== this.recipientChat) return false
-    return shouldLiveProgressForChat(this.policy, chatId)
+    return isLiveProgressChat(chatId, this.recipientChat, this.policy)
   }
 
   status(chatId: string): LiveStatus {
@@ -512,7 +520,13 @@ export class LiveProgress {
     try {
       if (!this.acceptsEvents(chatId)) return
       if (this.combinedFor(chatId) && (event.kind === 'tool_start' || event.kind === 'tool_end')
-        && isForeignLiveReply(chatId, event.toolName, event.toolInput)) return
+        && isForeignLiveReply(chatId, event.toolName, event.toolInput)) {
+        const chat = this.chats.get(chatId)
+        if (chat !== undefined && (event.turnId === undefined || event.turnId === chat.turnId)) {
+          chat.pendingText.clear()
+        }
+        return
+      }
       const chat = this.chatState(chatId)
       switch (event.kind) {
         case 'tool_start':
@@ -761,7 +775,7 @@ export class LiveProgress {
         // that the reply repeats must not be read twice.
         chat.pendingText.clear()
         this.dropRepeatedSentences(chat.segment, toolInput)
-        this.closeSegment(chat)
+        if (toolName !== REPLY_TOOL || !this.combinedFor(chat.chatId)) this.closeSegment(chat)
       }
       return
     }
@@ -839,7 +853,6 @@ export class LiveProgress {
     )
     if (kept.length !== segment.items.length) {
       segment.items = kept
-      segment.dirty = true
     }
   }
 
@@ -902,8 +915,10 @@ export class LiveProgress {
 
   private markDirty(chat: ChatState): void {
     if (chat.segment === null) return
+    const wakeForStep = chat.segment.phraseDirty && !chat.segment.dirty
     chat.segment.dirty = true
     chat.segment.busyTries = 0
+    if (wakeForStep) chat.wake?.()
     this.kick(chat)
   }
 
@@ -981,7 +996,7 @@ export class LiveProgress {
   private hasWork(chat: ChatState): boolean {
     if (chat.closing.length > 0 || chat.recovering.length > 0) return true
     const segment = chat.segment
-    return !this.switchedOff && segment !== null && segment.dirty && !segment.dead
+    return !this.switchedOff && segment !== null && (segment.dirty || segment.phraseDirty === true) && !segment.dead
   }
 
   private async runPump(chat: ChatState): Promise<void> {
@@ -999,7 +1014,9 @@ export class LiveProgress {
         }
         chat.recovering.shift()
         const outcome = await this.recoverRecord(chat, recovery.record)
-        if (outcome === 'busy' && recovery.busyTries < BUSY_MAX_TRIES) {
+        if (recovery.record.delete_on_recovery && this.retryDiscard(chat, recovery, outcome)) {
+          chat.recovering.unshift(recovery)
+        } else if (outcome === 'busy' && recovery.busyTries < BUSY_MAX_TRIES) {
           recovery.busyTries += 1
           chat.recovering.unshift(recovery)
         } else if (outcome === 'flood' && !recovery.floodRetried) {
@@ -1027,10 +1044,11 @@ export class LiveProgress {
       }
 
       const segment = chat.segment
-      if (this.switchedOff || segment === null || !segment.dirty || segment.dead) return
+      if (this.switchedOff || segment === null || segment.dead || (!segment.dirty && !segment.phraseDirty)) return
       const wait = Math.max(
         pauseWait,
         segment.messageId === undefined ? 0 : this.gapWait(chat, now),
+        !segment.dirty && segment.lastTextAtMs !== undefined ? segment.lastTextAtMs + PHRASE_EDIT_GAP_MS - now : 0,
         this.capWait(chat, now),
       )
       if (wait > 0) {
@@ -1103,7 +1121,7 @@ export class LiveProgress {
           cls.retryAfterSec !== undefined ? Math.ceil(cls.retryAfterSec * 1000) : DEFAULT_FLOOD_PAUSE_MS
         chat.pausedUntilMs = Math.max(chat.pausedUntilMs, this.now() + pauseMs)
         if (this.combinedFor(chat.chatId)) this.phrase?.pauseProgressUntil(chat.pausedUntilMs)
-        this.log.warn('live message paused by a 429 (no retry)', {
+        this.log.warn('live message paused by a 429', {
           chat_id: chat.chatId,
           call: what,
           pause_ms: pauseMs,
@@ -1117,7 +1135,13 @@ export class LiveProgress {
   }
 
   private async runFlush(chat: ChatState, segment: Segment): Promise<void> {
+    const updateSteps = segment.dirty
     segment.dirty = false
+    segment.phraseDirty = false
+    const reschedule = (): void => {
+      if (updateSteps) segment.dirty = true
+      else segment.phraseDirty = true
+    }
     const phrase = this.combinedFor(chat.chatId) ? this.phrase : undefined
     if (phrase !== undefined) {
       if (phrase.hasQuestion()) {
@@ -1130,7 +1154,7 @@ export class LiveProgress {
         if (chat.segment !== segment) return
       }
       if (phrase.progressPausedUntil() > this.now()) {
-        segment.dirty = true
+        reschedule()
         return
       }
       if (segment.moveText && segment.messageId !== undefined) {
@@ -1142,6 +1166,7 @@ export class LiveProgress {
     const view = this.view(segment)
     const steps = viewSteps(view)
     const phraseView = phrase?.progressView()
+    if (!updateSteps && segment.messageId !== undefined && phraseView?.key === segment.lastPhraseKey) return
     const icon = phraseView?.entities?.[0]
     let phraseHtml = phraseView === undefined ? undefined : escapeHtml(this.redact(phraseView.text))
     if (phraseView !== undefined && icon !== undefined) {
@@ -1151,6 +1176,13 @@ export class LiveProgress {
     }
     const text = renderWorking(view, this.now(), this.redact, phraseHtml)
     if (text === segment.lastText) return
+    const rememberText = (): void => {
+      segment.lastText = text
+      if (phraseView !== undefined) {
+        segment.lastPhraseKey = phraseView.key
+        segment.lastTextAtMs = this.now()
+      }
+    }
     const disableIcons = (): void => {
       phrase?.progressIconsUnavailable()
       if (chat.segment === segment) this.markDirty(chat)
@@ -1186,7 +1218,7 @@ export class LiveProgress {
           skipOutboundStamp: true,
         })
         segment.messageId = sent.message_id
-        segment.lastText = text
+        rememberText()
         this.rememberOpen(chat.chatId, sent.message_id, segment.startedAtMs,
           segment.discard === true || (phrase !== undefined && steps === 0))
       }))
@@ -1202,7 +1234,7 @@ export class LiveProgress {
         this.api.editMessageText(chat.chatId, messageId, text, opts),
       ))
       if (outcome === 'ok') {
-        segment.lastText = text
+        rememberText()
         if (phrase !== undefined && steps > 0 && !segment.discard) this.markDiscarded(chat.chatId, messageId, false)
       }
       if (outcome === 'gone') {
@@ -1219,7 +1251,7 @@ export class LiveProgress {
     // after the short pause `call` set, without waiting for a new event.
     if (outcome === 'busy' && chat.segment === segment) {
       segment.busyTries += 1
-      if (segment.busyTries <= BUSY_MAX_TRIES) segment.dirty = true
+      if (segment.busyTries <= BUSY_MAX_TRIES) reschedule()
       else if (segment.messageId === undefined) {
         segment.sticker?.close()
         delete segment.sticker
@@ -1319,6 +1351,10 @@ export class LiveProgress {
       this.forgetOpen(chat.chatId, messageId)
       return
     }
+    if (segment.discard && this.retryDiscard(chat, segment, outcome)) {
+      chat.closing.unshift(segment)
+      return
+    }
     if (outcome === 'busy') {
       segment.busyTries += 1
       if (segment.busyTries <= BUSY_MAX_TRIES) {
@@ -1337,6 +1373,19 @@ export class LiveProgress {
     // record stays on disk: the next owner message or the next start folds it.
     chat.parked.push(segment)
     if (chat.parked.length > PARKED_MAX) chat.parked.shift()
+  }
+
+  private retryDiscard(
+    chat: ChatState,
+    cleanup: { discardBackoffMs?: number },
+    outcome: CallOutcome,
+  ): boolean {
+    if (outcome !== 'flood' && outcome !== 'busy') return false
+    const backoff = cleanup.discardBackoffMs ?? 1000
+    cleanup.discardBackoffMs = Math.min(MAX_DISCARD_BACKOFF_MS, backoff * 2)
+    // Keep retry_after when it is longer than the local backoff.
+    chat.pausedUntilMs = Math.max(chat.pausedUntilMs, this.now() + backoff)
+    return true
   }
 
   // Recover the records in order, one call at a time, paced like edits. When

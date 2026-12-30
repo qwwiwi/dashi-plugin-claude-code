@@ -277,7 +277,7 @@ describe('autonomyReminder (registry injection)', () => {
 
   // The live phrase stands instead of the live message: nobody sees the steps.
   describe('next to the live phrase', () => {
-    const OWNER = 164795011
+    const OWNER = 701
     const on = {
       live_progress: { enabled: true },
       live_phrase: { enabled: true },
@@ -310,6 +310,38 @@ describe('autonomyReminder (registry injection)', () => {
       const line = await lineWith({ ...on, live_phrase: { enabled: true, with_steps: true } })
       expect(line).toContain('Bash and Agent')
       expect(line).toContain('`description` in Russian')
+    })
+
+    test('the combined reminder requires a verified and allowed recipient', async () => {
+      const config = { ...on, live_phrase: { enabled: true, with_steps: true } }
+      expect(await lineWith({ ...config, allowed_user_ids: [OWNER, 702], allowed_chat_ids: [OWNER, 702] }))
+        .toBeUndefined()
+      expect(await lineWith({ ...config, owner_chat_ids: [702], allowed_chat_ids: [OWNER, 702] }))
+        .toBeUndefined()
+      expect(await lineWith({ ...config, allowed_chat_ids: [702] })).toBeUndefined()
+    })
+
+    test('the combined reminder requires the recipient policy to allow live steps', async () => {
+      const config = {
+        ...on,
+        live_phrase: { enabled: true, with_steps: true },
+        multichat: { enabled: true, policy_path: 'policy.yaml' },
+      }
+      const policy = (liveProgress: boolean, streaming: string): string => JSON.stringify({
+        version: 1,
+        allowlist: { chats: [String(OWNER)], users: [String(OWNER)] },
+        mention_allowlist: [],
+        chats: {
+          [OWNER]: {
+            mode: 'private', streaming, live_progress: liveProgress, tmux_mirror: false,
+            edit_message_progress: false, delivery: 'final_only',
+            persona_file: 'p.md', handoff_file: 'h.md', system_reminder: '',
+          },
+        },
+      })
+      expect(await lineWith(config, { policy: policy(false, 'off') })).toBeUndefined()
+      expect(await lineWith(config, { policy: policy(false, 'progress') })).toBeUndefined()
+      expect(await lineWith(config, { policy: policy(true, 'progress') })).toContain('description')
     })
 
     test('the chat has the phrase → no line about the steps', async () => {

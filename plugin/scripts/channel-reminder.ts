@@ -203,15 +203,20 @@ const LIVE_STEPS_REMINDER =
   'no commands, paths, file names, ids or addresses in it.'
 
 /**
- * Does the plugin show the live phrase in this chat? Asked of the plugin's own
+ * Can the plugin show steps alongside the live phrase? Use the plugin's own
  * code over the plugin's own settings (its `.env` and config file, the owner,
  * the chat policy): a raw look at `live_phrase.enabled` would hide the line
  * about the steps in a chat that has no phrase. Asked only when the config
  * switches the phrase on, so nobody else pays for loading the code.
  */
-async function phraseReplacesSteps(settings: NodeJS.ProcessEnv, cwd: string, chatId: string): Promise<boolean> {
+async function showStepsAlongsidePhrase(
+  settings: NodeJS.ProcessEnv,
+  cwd: string,
+  chatId: string,
+  withSteps: boolean,
+): Promise<boolean> {
   try {
-    const [{ loadConfig }, { loadPolicyFromPath, resolveMultichatPaths, shouldLiveProgressForChat }, { livePhraseChat }] = await Promise.all([
+    const [{ loadConfig, resolveDisplayRecipient }, { loadPolicyFromPath, resolveMultichatPaths }, { isLiveProgressChat, livePhraseChat }] = await Promise.all([
       import('../src/config.js'),
       import('../src/chats/policy-loader.js'),
       import('../src/status/live-phrase-chat.js'),
@@ -227,12 +232,10 @@ async function phraseReplacesSteps(settings: NodeJS.ProcessEnv, cwd: string, cha
       }
     }
     const policy = loadPolicy()
-    return livePhraseChat(config, policy) === chatId && (
-      config.live_phrase?.with_steps !== true || config.live_progress?.enabled !== true
-      || !shouldLiveProgressForChat(policy, chatId)
-    )
+    if (!withSteps) return livePhraseChat(config, policy) !== chatId
+    return config.live_progress?.enabled === true && isLiveProgressChat(chatId, resolveDisplayRecipient(config).chat, policy)
   } catch {
-    return false
+    return !withSteps
   }
 }
 
@@ -257,7 +260,7 @@ export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): P
     const settings = bootEnv(env, cwd)
     const config = JSON.parse(readFileSync(settings.TELEGRAM_CONFIG_FILE, 'utf8')) as {
       live_progress?: { enabled?: unknown }
-      live_phrase?: { enabled?: unknown }
+      live_phrase?: { enabled?: unknown; with_steps?: unknown }
     } | null
     if (config?.live_progress?.enabled !== true) return undefined
     try {
@@ -266,7 +269,8 @@ export async function liveStepsReminder(env: NodeJS.ProcessEnv = process.env): P
     } catch {
       // No state file yet: the switch is on.
     }
-    if (config.live_phrase?.enabled === true && (await phraseReplacesSteps(settings, cwd, chatId))) return undefined
+    if (config.live_phrase?.enabled === true
+      && !await showStepsAlongsidePhrase(settings, cwd, chatId, config.live_phrase.with_steps === true)) return undefined
     return LIVE_STEPS_REMINDER
   } catch {
     return undefined

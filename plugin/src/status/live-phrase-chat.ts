@@ -1,10 +1,15 @@
 // Which chat shows the live phrase. One rule for the plugin and for the
 // reminder hook (scripts/channel-reminder.ts), so they cannot disagree.
 
-import { shouldStreamForChat, type MultichatPolicy } from '../chats/policy-loader.js'
+import { shouldLiveProgressForChat, shouldStreamForChat, type MultichatPolicy } from '../chats/policy-loader.js'
 import { resolveDisplayRecipient, type AppConfig } from '../config.js'
 
 const PRIVATE_CHAT_ID_RE = /^[1-9]\d*$/
+
+/** Whether the verified recipient can see live steps under the chat policy. */
+export function isLiveProgressChat(chatId: string, recipient: string | null, policy: MultichatPolicy | null): boolean {
+  return chatId === recipient && PRIVATE_CHAT_ID_RE.test(chatId) && shouldLiveProgressForChat(policy, chatId)
+}
 
 /** Hooks may carry the session's chat while a reply goes to a different chat. */
 export function isForeignLiveReply(chatId: string, toolName: string, toolInput: Record<string, unknown>): boolean {

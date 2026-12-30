@@ -743,7 +743,7 @@ describe('live_phrase config', () => {
   test('absent section stays absent; an empty one is off', () => {
     expect(loadConfig(env()).live_phrase).toBeUndefined()
     expect(load({}).live_phrase).toEqual({
-      enabled: false, typing: true, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {},
+      enabled: false, with_steps: false, typing: true, min_edit_interval_ms: 2000, ttl_ms: 600_000, states: {},
       topics: [], topic_hold_ms: 2500, topic_min_gap_ms: 8000,
     })
   })
