@@ -73,6 +73,7 @@ export type FakeCall =
   | { method: 'editMessageText'; chatId: string; messageId: number; text: string; opts: Record<string, unknown>; at: number }
   | { method: 'editRichMessage'; chatId: string; messageId: number; text: string; opts: Record<string, unknown>; at: number }
   | { method: 'deleteMessage'; chatId: string; messageId: number; opts: Record<string, unknown>; at: number }
+  | { method: 'sendSticker'; chatId: string; sticker: Record<string, unknown>; opts: Record<string, unknown>; at: number }
 
 export function flood(retryAfter: number): Error {
   const err = new Error('Too Many Requests: retry after ' + retryAfter) as Error & {
@@ -103,9 +104,9 @@ export class FakeApi {
   // When set, sendMessage waits for this promise (a slow Telegram).
   sendGate: Promise<void> | null = null
 
-  constructor(private readonly clock: FakeClock) {}
+  constructor(protected readonly clock: FakeClock) {}
 
-  private maybeFail(method: FakeCall['method']): void {
+  protected maybeFail(method: FakeCall['method']): void {
     const queue = this.fail[method]
     const err = queue?.shift()
     if (err !== undefined) throw err

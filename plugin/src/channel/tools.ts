@@ -217,6 +217,13 @@ export interface BackgroundCallOpts {
   ignoreBudget?: boolean
 }
 
+// A sticker to send: a file of this machine, or one Telegram already has.
+export type StickerSource = { path: string } | { fileId: string }
+
+export interface SendStickerOpts extends BackgroundCallOpts {
+  disable_notification?: boolean
+}
+
 export interface SendDocumentOpts {
   reply_to_message_id?: number
   caption?: string
@@ -324,6 +331,10 @@ export interface TelegramApi {
   editWidgetData(chatId: string, messageId: number, chatData: string): Promise<void>
   setMessageReaction(chatId: string, messageId: number, emoji: string): Promise<void>
   sendChatAction(chatId: string, action: ChatAction): Promise<void>
+  // The sticker of the live phrase. `file_id` is what a later send may pass in
+  // place of the file; absent when Telegram did not take it as a sticker.
+  // Optional: nothing else sends stickers.
+  sendSticker?(chatId: string, sticker: StickerSource, opts: SendStickerOpts): Promise<{ message_id: number; file_id?: string }>
   sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   downloadFile(fileId: string, destDir: string): Promise<DownloadResult>
@@ -480,6 +491,12 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
     },
     async sendChatAction(chatId, action) {
       await bot.api.sendChatAction(chatId, action)
+    },
+    async sendSticker(chatId, sticker, opts) {
+      const other = opts.disable_notification === true ? { disable_notification: true } : {}
+      const sent = await bot.api.sendSticker(chatId, 'path' in sticker ? new InputFile(sticker.path) : sticker.fileId, other)
+      const fileId = sent.sticker?.file_id
+      return { message_id: sent.message_id, ...(fileId !== undefined ? { file_id: fileId } : {}) }
     },
     async sendDocument(chatId, filePath, opts) {
       const other: Record<string, unknown> = {}

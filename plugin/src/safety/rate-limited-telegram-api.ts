@@ -50,7 +50,9 @@ import type {
   SendMessageOpts,
   SendRichMessageOpts,
   SendRichMessageResult,
+  SendStickerOpts,
   SendWidgetParams,
+  StickerSource,
   TelegramApi,
 } from '../channel/tools.js'
 
@@ -420,7 +422,20 @@ export function createRateLimitedTelegramApi(
     }
   }
 
+  // A sticker is one more outbound bubble, sent by the live phrase only, so as
+  // a rule it takes the progress path.
+  const rawSendSticker = raw.sendSticker?.bind(raw)
+  const sendSticker = rawSendSticker === undefined
+    ? undefined
+    : (chatId: string, sticker: StickerSource, stickerOpts: SendStickerOpts) => {
+        const op = () => rawSendSticker(chatId, sticker, stickerOpts)
+        if (isProgress(stickerOpts)) return runProgress(chatId, 'sendSticker', op)
+        return enqueueSend(chatId, op, stickerOpts.background === true ? 'background' : 'normal')
+      }
+
   return {
+    ...(sendSticker !== undefined ? { sendSticker } : {}),
+
     async sendMessage(
       chatId: string,
       text: string,

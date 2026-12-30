@@ -30,6 +30,10 @@ export function phraseConfig(
   })
 }
 
+/** How a sticker on screen reads in `visible()`. */
+export const STICKER = '<sticker>'
+export const FILE_ID = 'uploaded-file-id'
+
 /** 'premium' keeps the icon, 'stripped' accepts the call and drops it. */
 export type IconMode = 'premium' | 'stripped'
 
@@ -39,8 +43,25 @@ export class PhraseApi extends FakeApi {
   editGate: Promise<void> | null = null
   /** While set, deleteMessage waits for it. */
   deleteGate: Promise<void> | null = null
-  /** Message ids on screen, with their text. */
+  /** While set, sendSticker waits for it (an upload in flight). */
+  stickerGate: Promise<void> | null = null
+  /** Absent = Telegram's answer carries no sticker. */
+  fileId: string | undefined = FILE_ID
+  /** Message ids on screen, with their text, in the order they landed. */
   screen = new Map<number, string>()
+
+  async sendSticker(
+    chatId: string,
+    sticker: Record<string, unknown>,
+    opts: Record<string, unknown>,
+  ): Promise<{ message_id: number; file_id?: string }> {
+    this.calls.push({ method: 'sendSticker', chatId, sticker, opts, at: this.clock.t })
+    if (this.stickerGate !== null) await this.stickerGate
+    this.maybeFail('sendSticker')
+    const messageId = this.nextId++
+    this.screen.set(messageId, STICKER)
+    return { message_id: messageId, ...(this.fileId !== undefined ? { file_id: this.fileId } : {}) }
+  }
 
   private report(opts: Record<string, unknown>): void {
     const onDelivered = opts.onDelivered as ((sent: { customEmoji: boolean }) => void) | undefined

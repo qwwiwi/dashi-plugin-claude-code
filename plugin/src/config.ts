@@ -531,11 +531,16 @@ export const AppConfigSchema = z.object({
   //     the number of edits in the last hour (flood control).
   //   ttl_ms: a line with no event for this long is removed.
   //   typing: also show «печатает…» under the bot's name while the turn works.
+  //   sticker: absolute path of a .tgs, .webp or .webm file, shown above the
+  //     phrase when Telegram does not let the bot send custom emoji. The file
+  //     is checked at start; a value that cannot be used is warned about and
+  //     ignored, hence the catch.
   live_phrase: z.object({
     enabled: z.boolean().default(false),
     typing: z.boolean().default(true),
     min_edit_interval_ms: z.number().int().min(2000).default(2000),
     ttl_ms: z.number().int().min(10_000).default(600_000),
+    sticker: z.string().optional().catch(''),
     states: z.object({
       thinking: LivePhraseStateSchema,
       reading: LivePhraseStateSchema,

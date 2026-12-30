@@ -23,6 +23,12 @@
 // So work after the answer and a turn nobody asked for show nothing, and an
 // event of a finished turn is ignored.
 //
+// A bot that may not send custom emoji can show a sticker instead (`sticker`,
+// off by default): once the icons are off, a new line sends it first and the
+// phrase under it. One sticker per line; it goes when the line goes. It is
+// never worth a delay: the phrase waits `STICKER_WAIT_MS` for it at most, and
+// after a failure it is not tried again until the next start.
+//
 // «печатает…» under the bot's name (`typing`, on by default) has a longer life
 // than the line: from the accepted message to the end of the turn that took it.
 // An answer sent in the middle of a turn pauses it until the next tool call, so
@@ -37,17 +43,18 @@
 //     own loop, one call at a time; whether the line is still wanted is checked
 //     right before every call, and the wrappers below do not repeat a call
 //     (`once`), so nothing can show the line after the answer.
-//   * Deletes do not wait for the loop. A known message id is deleted with
-//     growing pauses until Telegram confirms it or says there is no message.
-//     The ids are on disk until then, with the bot they belong to.
+//   * Deletes do not wait for the loop. A known message id (the sticker's too)
+//     is deleted with growing pauses until Telegram confirms it or says there
+//     is no message. The ids are on disk until then, with the bot they belong
+//     to.
 //   * One edit per `min_edit_interval_ms`, the last state wins, and the gap
 //     grows with the edits of the last hour. A 429 pauses for its retry_after.
 //   * All calls are `progress`: they never enter the queue of the replies.
 //   * Limit: when the answer to the first send is lost there is no id, and a
 //     bot cannot list its messages. Such a line is logged, not deleted.
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, extname, isAbsolute } from 'node:path'
 import { z } from 'zod'
 
 import type { CustomEmojiEntity, TelegramApi } from '../channel/tools.js'
@@ -109,9 +116,14 @@ const MAX_DELETE_PAUSE_MS = 10 * 60 * 1000
 const DEFAULT_FLOOD_PAUSE_MS = 30_000
 const REMEMBERED_IDS = 256
 const STOP_DEADLINE_MS = 1500
+// The longest the phrase waits for its sticker.
+const STICKER_WAIT_MS = 3000
+const STICKER_TYPES: ReadonlySet<string> = new Set(['.tgs', '.webp', '.webm'])
+// Telegram's limit for an animated sticker.
+const MAX_TGS_BYTES = 64 * 1024
 
 export type LivePhraseApi = Pick<TelegramApi, 'sendMessage' | 'editMessageText' | 'deleteMessage'>
-  & Partial<Pick<TelegramApi, 'sendChatAction'>>
+  & Partial<Pick<TelegramApi, 'sendChatAction' | 'sendSticker'>>
 
 export interface LivePhraseDeps {
   telegramApi: LivePhraseApi
@@ -155,6 +167,10 @@ type TypingState = 'off' | 'on' | 'answered' | 'quiet'
 
 interface Line {
   messageId?: number
+  /** The sticker above the phrase. */
+  stickerId?: number
+  /** This line has had its one try at a sticker. */
+  stickerTried: boolean
   /** Key of the content on screen (see View). */
   shown?: string
   shownWithIcon: boolean
@@ -214,6 +230,11 @@ export class LivePhrase {
   private typingState: TypingState = 'off'
   private stopped = false
   private iconsOff = false
+  // The sticker: the file to upload (null = none, or it failed), what Telegram
+  // calls it once uploaded, and whether the upload is on its way.
+  private stickerPath: string | null = null
+  private stickerFileId: string | undefined
+  private stickerUploading = false
   private lineCalls: number[] = []
   private pausedUntilMs = 0
   private readonly tasks = new Set<Promise<void>>()
@@ -229,6 +250,7 @@ export class LivePhrase {
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
     this.chatId = livePhraseChat(deps.config, deps.policy)
+    this.stickerPath = this.usableSticker()
     this.typing = this.settings?.typing === true && this.api.sendChatAction !== undefined
       ? new TypingLoop({
           send: async (chatId) => this.api.sendChatAction?.(chatId, 'typing'),
@@ -544,7 +566,7 @@ export class LivePhrase {
   private openLine(): void {
     this.running.clear()
     this.between = 'thinking'
-    this.line = { shownWithIcon: false, dead: false, failures: 0, notBeforeMs: 0, looping: false, wake: null }
+    this.line = { stickerTried: false, shownWithIcon: false, dead: false, failures: 0, notBeforeMs: 0, looping: false, wake: null }
     this.kick()
   }
 
@@ -554,8 +576,10 @@ export class LivePhrase {
     this.line = null
     this.stopTtl()
     line.wake?.()
-    // A send still in flight has no id yet: `show` removes it when it lands.
-    if (line.messageId !== undefined) this.track(this.remove(this.recordOf(line.messageId)))
+    // A send still in flight has no id yet: whoever sends removes it when it lands.
+    for (const id of [line.messageId, line.stickerId]) {
+      if (id !== undefined) this.track(this.remove(this.recordOf(id)))
+    }
   }
 
   private touch(): void {
@@ -607,6 +631,7 @@ export class LivePhrase {
         if (line.shown === view.key) return
         const waitMs = this.waitMs(line)
         if (waitMs > 0) await this.pause(waitMs, line)
+        else if (this.stickerDue(line)) await this.showSticker(line)
         else await this.show(line, view)
       }
     } finally {
@@ -639,6 +664,102 @@ export class LivePhrase {
       const timer = this.setTimer(done, ms)
       if (line !== undefined) line.wake = done
     })
+  }
+
+  // ───── the sticker of a line ─────
+
+  // The file of the `sticker` setting, or null when there is none to send.
+  private usableSticker(): string | null {
+    const path = this.settings?.sticker
+    if (path === undefined || this.chatId === '') return null
+    const problem = stickerProblem(path)
+    if (problem === null) return path
+    // No path in the log, only what is wrong with it.
+    this.log.warn('live phrase sticker is not used', { reason: problem })
+    return null
+  }
+
+  // Before the phrase of a line that is not on screen yet, so that it stands above.
+  private stickerDue(line: Line): boolean {
+    return line.messageId === undefined && !line.stickerTried && this.iconsOff
+      && this.stickerPath !== null && !this.stickerUploading
+  }
+
+  // Returns when the sticker is sent, or has failed, or took too long: then the
+  // phrase goes without it, and a sticker that lands later is removed.
+  private async showSticker(line: Line): Promise<void> {
+    line.stickerTried = true
+    let overdue = false
+    const send = this.sendSticker(line, () => overdue)
+    this.track(send)
+    let timer: NodeJS.Timeout | undefined
+    const deadline = new Promise<void>((resolve) => {
+      timer = this.setTimer(() => {
+        overdue = true
+        resolve()
+      }, STICKER_WAIT_MS)
+    })
+    await Promise.race([send, deadline])
+    if (timer !== undefined) this.clearTimer(timer)
+  }
+
+  private async sendSticker(line: Line, overdue: () => boolean): Promise<void> {
+    const path = this.stickerPath
+    if (path === null || this.api.sendSticker === undefined) return
+    const fileId = this.stickerFileId
+    const startedAt = this.now()
+    this.lineCalls.push(startedAt)
+    if (fileId === undefined) this.stickerUploading = true
+    try {
+      const sent = await this.api.sendSticker(this.chatId, fileId !== undefined ? { fileId } : { path }, {
+        background: true,
+        progress: true,
+        disable_notification: true,
+      })
+      const record = this.recordOf(sent.message_id)
+      this.updateRecords((all) => [...all, record])
+      if (sent.file_id === undefined) {
+        this.stickerFailed('Telegram did not take the file as a sticker')
+        this.track(this.remove(record))
+        return
+      }
+      this.stickerFileId = sent.file_id
+      // Closed meanwhile, or the phrase did not wait: it is not for the chat.
+      if (this.line !== line || overdue()) this.track(this.remove(record))
+      else line.stickerId = sent.message_id
+    } catch (err) {
+      this.onStickerError(line, startedAt, err)
+    } finally {
+      if (fileId === undefined) this.stickerUploading = false
+    }
+  }
+
+  private onStickerError(line: Line, startedAt: number, err: unknown): void {
+    const local = isProgressBusyError(err) || isFloodGateError(err)
+    if (local) {
+      // It never reached Telegram: not counted, and this line may try again.
+      const at = this.lineCalls.lastIndexOf(startedAt)
+      if (at >= 0) this.lineCalls.splice(at, 1)
+      line.stickerTried = false
+    }
+    if (isProgressBusyError(err)) {
+      line.notBeforeMs = this.now() + pauseMs(err.parameters.retry_after)
+      return
+    }
+    const cls = classifyEditError(err)
+    if (cls.kind === 'flood') {
+      // Telegram's own 429 pauses the line; this line then goes without.
+      this.noteFlood(cls.retryAfterSec)
+      return
+    }
+    // Never the message of a file or network error: it may carry the path.
+    const e = err as { description?: unknown; code?: unknown; error?: { code?: unknown }; name?: unknown } | null
+    this.stickerFailed(String(e?.description ?? e?.error?.code ?? e?.code ?? e?.name ?? 'unknown error'))
+  }
+
+  private stickerFailed(reason: string): void {
+    this.stickerPath = null
+    this.log.warn('live phrase sticker failed, not used until the next start', { reason })
   }
 
   private async show(line: Line, view: View): Promise<void> {
@@ -858,6 +979,22 @@ export class LivePhrase {
   private warn(message: string, err: unknown): void {
     this.log.warn(message, { chat_id: this.chatId, error: err instanceof Error ? err.message : String(err) })
   }
+}
+
+// Why this file cannot be sent as the sticker, or null when it can.
+function stickerProblem(path: string): string | null {
+  if (!isAbsolute(path)) return 'not an absolute path'
+  const type = extname(path).toLowerCase()
+  if (!STICKER_TYPES.has(type)) return 'not a .tgs, .webp or .webm file'
+  let file: ReturnType<typeof statSync>
+  try {
+    file = statSync(path)
+  } catch (err) {
+    return `cannot be read (${(err as NodeJS.ErrnoException).code ?? 'unknown'})`
+  }
+  if (!file.isFile()) return 'not a regular file'
+  if (type === '.tgs' && file.size > MAX_TGS_BYTES) return 'a .tgs file over 64 KB'
+  return null
 }
 
 function pauseMs(seconds: number): number {

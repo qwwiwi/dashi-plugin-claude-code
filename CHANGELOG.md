@@ -15,6 +15,15 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-30
+
+### Added
+- `live_phrase.sticker`: an optional sticker (`.tgs` up to 64 KB, `.webp` or `.webm`) shown
+  above the live phrase when Telegram refuses or strips the custom emoji. It is sent silently
+  before the phrase of a new line, goes away with the line (also after a restart), is uploaded
+  once and then reused by `file_id`. The phrase waits for it 3 seconds at most; after a failed
+  send it stays off until the next start. Without the setting nothing changes.
+
 ## [1.8.0] — 2026-12-29
 
 ### Added
