@@ -59,6 +59,9 @@ function options(args) {
   if (values.action === 'install' && values.runner.startsWith(resolve(source, '../..') + sep)) {
     throw new SetupError('STATE_DIR', 'Choose an agent state directory outside the plugin checkout.')
   }
+  if (values.configPath.startsWith(values.runner + sep)) {
+    throw new SetupError('OPTIONS', 'Keep the agent config outside the gigaam folder: removal deletes that folder.')
+  }
   return values
 }
 

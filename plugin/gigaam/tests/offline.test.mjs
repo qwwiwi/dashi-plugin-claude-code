@@ -193,6 +193,19 @@ for (const yes of [false, true]) {
   })
 }
 
+test('F1 setup refuses a config inside the folder it cleans', (t) => {
+  const state = fixture(t)
+  mkdirSync(state.runner, { recursive: true })
+  const inside = join(state.runner, 'config.json')
+  writeFileSync(inside, '{}')
+  for (const action of ['install', 'remove']) {
+    const result = cli(state, node, [setup, action, ...state.args, '--config', inside, '--yes'])
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /outside the gigaam folder/)
+    assert.equal(readFileSync(inside, 'utf8'), '{}')
+  }
+})
+
 test('F3 removal restores the provider selected before the latest activation', async (t) => {
   const { configure, unconfigure } = await import('../setup.mjs')
   const { config, runner } = fixture(t)
