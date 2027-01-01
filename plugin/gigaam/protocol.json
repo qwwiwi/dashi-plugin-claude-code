@@ -1,0 +1,11 @@
+{
+  "maxDurationSec": 240,
+  "timeoutMs": 60000,
+  "minAvailableBytes": 1200000000,
+  "exit": {
+    "low_memory": 21,
+    "too_long": 22,
+    "busy": 23,
+    "empty": 24
+  }
+}

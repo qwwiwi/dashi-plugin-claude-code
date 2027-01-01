@@ -97,6 +97,7 @@ export function parseLivePhraseTopics(value: unknown, warn?: (reason: string) =>
 }
 
 const LocalVoiceArgSchema = z.string().refine((arg) => !arg.includes('\0'), 'argument contains a NUL byte')
+const GigaamPathSchema = LocalVoiceArgSchema.refine(isAbsolute, 'GigaAM paths must be absolute')
 
 export const AppConfigSchema = z.object({
   // The bot this installation belongs to; the poller refuses to start when
@@ -150,9 +151,16 @@ export const AppConfigSchema = z.object({
   }).default({}),
   voice: z.object({
     // auto: Loore when LOORE_API_KEY is set, otherwise Groq when GROQ_API_KEY is set.
-    provider: z.enum(['auto', 'loore', 'groq', 'none']).default('auto'),
+    provider: z.enum(['auto', 'loore', 'groq', 'gigaam', 'none']).default('auto'),
     language: z.string().default('ru'),
     model: z.string().default('whisper-large-v3-turbo'),
+    gigaam: z.object({
+      node_path: GigaamPathSchema.optional(),
+      runner_dir: GigaamPathSchema.optional(),
+      ffmpeg_path: GigaamPathSchema.optional(),
+      fallback: z.enum(['auto', 'none']).default('auto'),
+      threads: z.number().int().positive().safe().optional(),
+    }).optional(),
     local: z.object({
       command: z.tuple([LocalVoiceArgSchema.refine(isAbsolute, 'the executable must be an absolute path')])
         .rest(LocalVoiceArgSchema),
