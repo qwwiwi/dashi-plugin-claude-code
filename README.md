@@ -158,7 +158,15 @@ Every command in detail: [guide, section 5](docs/GUIDE.md#channel-control-comman
 
 ### Voice messages
 
-The agent reads a transcribed voice message as ordinary text. Set `voice.local` in `config.json` to try a local command first. For cloud recognition, we recommend Loore, which takes 1 coin per started minute with the default model. [Loore](https://loore.ai/register)
+The agent reads a transcribed voice message as ordinary text. GigaAM-Dev runs on your CPU and made fewer errors than Whisper Large V3 Turbo in our Russian Telegram voice-message test. Run the command from the plugin checkout with your agent's name in place of `myagent`.
+
+```bash
+./install-gigaam.sh --agent myagent
+```
+
+You need Linux x64 or macOS arm64, Node.js 20+, npm, ffmpeg, curl, disk space for the model and runner, and about 1.2 GB of free memory. Use `--cloud-fallback none` to keep recognition local. [GigaAM setup, measurements and limits](docs/GUIDE.md#gigaam-local-recognition)
+
+For cloud recognition, Loore takes 1 coin per started minute with the default model. [Loore](https://loore.ai/register)
 
 1. Sign up at <https://loore.ai/register>, open <https://app.loore.ai/cabinet/management-keys>, press «Создать ключ» (create key) and choose «Ключ агента» (agent key). The key is shown once. Set a spending limit for it.
 2. Add it to `~/.claude/channels/myagent/channel.env` as a new line without spaces: `LOORE_API_KEY=your_key`.

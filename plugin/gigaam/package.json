@@ -1,0 +1,10 @@
+{
+  "name": "dashi-channel-gigaam-runner",
+  "version": "1.10.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "transcribe-cpp": "0.6.0"
+  }
+}

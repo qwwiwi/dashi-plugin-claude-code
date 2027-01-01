@@ -14,6 +14,9 @@
 // Voice transcription is optional. With no local command or cloud key, the
 // descriptor carries `transcription_status="missing_key"`.
 
+import { join } from 'node:path'
+
+import gigaamProtocol from '../../gigaam/protocol.json'
 import { escapeHtmlAttr } from '../format/html.js'
 import { redactSecrets } from '../safety/redact.js'
 import { acquireLocalVoiceSlot, runLocalVoice, type LocalVoiceResult } from './voice-local.js'
@@ -233,7 +236,7 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Voice transcription (Whisper through Loore or Groq).
+// Local and cloud voice transcription.
 //
 // Ports gateway.py:904-931. Key differences from the Python version:
 //   - We never write API key into log or error message (gateway.py:927
@@ -252,6 +255,46 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 // 25MB limit of Loore and Groq. Conservative: include HTTP overhead margin.
 const VOICE_MAX_BYTES = 25 * 1024 * 1024
 const LOCAL_VOICE_FAILURE = 'Local voice transcription failed. Send the voice message again'
+
+const gigaamErrors: Readonly<Record<string, string>> = {
+  not_installed: 'Run the GigaAM setup command for this agent.',
+  too_long: 'Send a voice message of four minutes or less.',
+  low_memory: 'Free about 1.2 GB of memory and try again.',
+  empty: 'No speech was recognised. Send the voice message again.',
+  timeout: 'Recognition timed out. Try a shorter voice message.',
+  queue_timeout: 'Recognition was busy. Send the voice message again.',
+  busy: 'Recognition was busy. Send the voice message again.',
+  spawn_error: 'Check the GigaAM installation with the status command.',
+  exit_nonzero: 'Check the GigaAM installation with the status command.',
+}
+
+function gigaamLocalCommand(config: AppConfig['voice']['gigaam']): AppConfig['voice']['local'] {
+  if (!config?.node_path || !config.runner_dir) return undefined
+  return {
+    command: [
+      config.node_path, join(config.runner_dir, 'transcribe.mjs'),
+      ...(config.ffmpeg_path === undefined ? [] : ['--ffmpeg', config.ffmpeg_path]),
+      ...(config.threads === undefined ? [] : ['--threads', String(config.threads)]),
+      '--',
+    ],
+    timeout_ms: gigaamProtocol.timeoutMs,
+  }
+}
+
+function gigaamFailureMessage(reason: string | undefined, cloudDisabled: boolean): string {
+  const hint = (reason && gigaamErrors[reason]) || 'Send the voice message again.'
+  const cloud = cloudDisabled ? ' Cloud fallback is off.' : ''
+  return `GigaAM could not transcribe the recording. ${hint}${cloud}`
+}
+
+function gigaamFailureReason(attempt: Exclude<LocalVoiceResult, { transcript: string }>): string {
+  if (attempt.reason === 'exit_nonzero') {
+    for (const [reason, code] of Object.entries(gigaamProtocol.exit)) {
+      if (code === attempt.exitCode) return reason
+    }
+  }
+  return attempt.reason
+}
 
 export interface VoiceTranscriptionInput {
   fileId: string
@@ -316,12 +359,13 @@ function selectVoiceService(
   return undefined
 }
 
-function voiceTooLarge(size: number | undefined, loore: boolean): VoiceTranscriptionResult | undefined {
+function voiceTooLarge(size: number | undefined, loore: boolean, gigaam: boolean): VoiceTranscriptionResult | undefined {
   if (size !== undefined && size > VOICE_MAX_BYTES) {
     return {
       status: 'skipped',
-      errorMessage: `file too large for whisper (${size} > ${VOICE_MAX_BYTES} bytes)`,
-      ...(loore ? { userError: LOORE_TOO_LARGE_REASON } : {}),
+      errorMessage: `file too large for ${gigaam ? 'voice transcription' : 'whisper'} (${size} > ${VOICE_MAX_BYTES} bytes)`,
+      ...(gigaam ? { userError: 'The voice file is larger than 25 MB. Send a shorter recording.' }
+        : loore ? { userError: LOORE_TOO_LARGE_REASON } : {}),
     }
   }
   return undefined
@@ -343,8 +387,30 @@ export async function maybeTranscribeVoice(
     return { status: 'skipped', errorMessage: 'voice provider disabled in config' }
   }
 
-  const { local, model } = config.voice
-  const selected = selectVoiceService(config.voice.provider, env)
+  const { provider, gigaam, model } = config.voice
+  const isGigaam = provider === 'gigaam'
+  const cloudDisabled = isGigaam && gigaam?.fallback === 'none'
+  const selected = cloudDisabled ? undefined : selectVoiceService(isGigaam ? 'auto' : provider, env)
+  let local = config.voice.local
+  let localFailure: string | undefined
+  if (isGigaam) {
+    local = gigaamLocalCommand(gigaam)
+    if (!local) localFailure = 'not_installed'
+    else if (input.durationSec !== undefined && input.durationSec > gigaamProtocol.maxDurationSec) {
+      local = undefined
+      localFailure = 'too_long'
+    }
+    if (localFailure) {
+      input.log?.info('voice transcription route', {
+        route: selected ? 'cloud' : 'local', provider: selected?.service ?? 'gigaam',
+        ...(selected ? { localProvider: 'gigaam' } : {}),
+        localFailure, ...(cloudDisabled ? { fallback: 'disabled' } : {}),
+      })
+      if (!selected) {
+        return { status: 'failed', errorMessage: localFailure, userError: gigaamFailureMessage(localFailure, cloudDisabled) }
+      }
+    }
+  }
   if (!local && !selected) return { status: 'missing_key' }
   const usesLoore = selected?.service === 'loore'
   // Keep the cloud-only preflight before download. With local enabled,
@@ -352,7 +418,7 @@ export async function maybeTranscribeVoice(
   let loore = !local && usesLoore ? checkLooreSetup(selected.key, model) : undefined
   if (loore && !loore.ok) return loore.result
 
-  const reportedOversize = voiceTooLarge(input.size, usesLoore)
+  const reportedOversize = voiceTooLarge(input.size, usesLoore, isGigaam)
   if (reportedOversize) return reportedOversize
 
   const fetchFn = input.fetchImpl ?? fetch
@@ -362,11 +428,10 @@ export async function maybeTranscribeVoice(
     localError = 'transcription_error'
 
     // Re-check actual size after download — Telegram metadata can lag.
-    const downloadedOversize = voiceTooLarge(downloaded.size, usesLoore)
+    const downloadedOversize = voiceTooLarge(downloaded.size, usesLoore, isGigaam)
     if (downloadedOversize) return downloadedOversize
 
     let bytes: Uint8Array | undefined
-    let localFailure: string | undefined
     if (local) {
       let attempt: LocalVoiceResult = { reason: 'queue_timeout' }
       const release = await acquireLocalVoiceSlot()
@@ -377,7 +442,7 @@ export async function maybeTranscribeVoice(
           localError = 'file_read_error'
           bytes = await readVoiceFile(input, downloaded.path)
           localError = 'transcription_error'
-          const oversize = voiceTooLarge(bytes.byteLength, usesLoore)
+          const oversize = voiceTooLarge(bytes.byteLength, usesLoore, isGigaam)
           if (oversize) return oversize
           attempt = await runLocalVoice(local, downloaded.path)
         } finally {
@@ -386,24 +451,26 @@ export async function maybeTranscribeVoice(
       }
 
       if ('transcript' in attempt) {
-        input.log?.info('voice transcription route', { route: 'local' })
+        input.log?.info('voice transcription route', { route: 'local', ...(isGigaam ? { provider: 'gigaam' } : {}) })
         return { status: 'ok', transcript: attempt.transcript }
       }
 
-      localFailure = attempt.reason
+      localFailure = isGigaam ? gigaamFailureReason(attempt) : attempt.reason
       input.log?.info('voice transcription route', {
         route: selected ? 'cloud' : 'local',
-        provider: selected?.service,
+        provider: selected?.service ?? (isGigaam ? 'gigaam' : undefined),
+        ...(isGigaam && selected ? { localProvider: 'gigaam' } : {}),
+        ...(cloudDisabled ? { fallback: 'disabled' } : {}),
         localFailure,
         exitCode: attempt.exitCode,
       })
     }
 
     if (!selected) {
-      if (localFailure === 'empty') return { status: 'ok', transcript: '' }
+      if (!isGigaam && localFailure === 'empty') return { status: 'ok', transcript: '' }
       return {
         status: 'failed',
-        userError: LOCAL_VOICE_FAILURE,
+        userError: isGigaam ? gigaamFailureMessage(localFailure, cloudDisabled) : LOCAL_VOICE_FAILURE,
         ...(localFailure !== undefined ? { errorMessage: localFailure } : {}),
       }
     }
@@ -418,7 +485,7 @@ export async function maybeTranscribeVoice(
     localError = 'file_read_error'
     bytes ??= await readVoiceFile(input, downloaded.path)
     localError = 'transcription_error'
-    const oversize = local && voiceTooLarge(bytes.byteLength, usesLoore)
+    const oversize = (local || isGigaam) && voiceTooLarge(bytes.byteLength, usesLoore, isGigaam)
     if (oversize) return oversize
 
     // Groq Whisper validates by FILENAME extension and rejects `.oga` even
@@ -436,10 +503,12 @@ export async function maybeTranscribeVoice(
       ? await transcribeWithLoore(upload, selected.key, loore.model, config.voice.language, fetchFn, input.timeoutMs)
       : await transcribeWithGroq(upload, selected.key, config, fetchFn)
   } catch (err) {
-    const userError = usesLoore ? LOORE_LOCAL_FAILURE_REASON : local && !selected ? LOCAL_VOICE_FAILURE : undefined
+    const userError = isGigaam
+      ? 'Could not download or read the voice file. Send the voice message again.'
+      : usesLoore ? LOORE_LOCAL_FAILURE_REASON : local && !selected ? LOCAL_VOICE_FAILURE : undefined
     return {
       status: 'failed',
-      errorMessage: local
+      errorMessage: local || isGigaam
         ? localError
         : redactSecrets(err instanceof Error ? err.message : String(err), selected ? [selected.key] : []),
       // Fixed text: the exception may quote a file URL with the bot token.

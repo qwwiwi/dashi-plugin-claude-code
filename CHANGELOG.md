@@ -15,6 +15,14 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.10.0] — 2027-01-01
+
+### Added
+- GigaAM-Dev as a local voice provider with a per-agent installer for Linux x64
+  and macOS arm64, plus status and removal commands.
+- An optional cloud fallback for GigaAM. With fallback enabled, Loore or Groq
+  can transcribe a recording after a local failure.
+
 ## [1.8.0] — 2026-12-29
 
 ### Added

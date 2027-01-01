@@ -596,6 +596,47 @@ When the agent needs the bytes, it calls the `download_attachment(file_id, chat_
 
 The bot turns a voice message into text, and the agent reads it like a normal message. You can run recognition locally or send the audio to Loore or Groq.
 
+#### GigaAM local recognition
+
+[GigaAM-Dev](https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF) is a community fine-tune of Salute Developers' [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) for developer terminology. Both models use the MIT license. The pinned Q8_0 model supports Russian and English and runs on a CPU. The runner uses `transcribe-cpp` (MIT).
+
+Run this from the plugin checkout with your channel agent's name in place of `myagent`.
+
+```bash
+./install-gigaam.sh --agent myagent
+```
+
+Use Linux x64 or macOS arm64 with native Node.js 20+, npm, ffmpeg and curl. Allow disk space for the 255,076,352-byte model, about 71 MB of runner dependencies, and temporary installation files. Keep about 1.2 GB of memory available. Setup downloads the pinned model from Hugging Face, verifies its size and SHA-256, installs the runner in the agent's state directory outside the plugin checkout, and runs it on a short generated sound. The sound checks decoding, model loading and inference. It is expected to contain no speech.
+
+Setup asks before enabling GigaAM, saves a copy of the agent's config, and prints the restart command. `--yes` gives consent from a non-interactive terminal. For a custom agent state directory or config path, pass `--state-dir PATH` or `--config FILE` and use the same options for status and removal.
+
+**Cloud fallback.** With `voice.provider: "gigaam"` the plugin uses the installed runner. If it fails, it sends the same recording once to Loore if its key is set, otherwise to Groq if its key is set. To keep speech recognition local, install with `--cloud-fallback none` or set `voice.gigaam.fallback` to `"none"`, then restart the channel. The recording still arrives through Telegram and the transcript goes to the agent as usual.
+
+**Limits and adjustments.** Each recognition starts a new process and loads the model again. The runner handles one recognition at a time for the OS user. The channel waits in its local queue for up to 60 seconds and allows up to 60 seconds for the command, including model loading. At the timeout it kills the runner and its children. The plugin caps audio files at 25 MB. GigaAM sends recordings over four minutes to the configured fallback, or reports a failure if fallback is unavailable. ffmpeg decodes audio to 16 kHz mono float32. For longer pieces the runner cuts at the quietest 0.2-second window in the final six seconds of each 24-second piece. By default it uses the number of available CPU cores, capped at four threads. Set `voice.gigaam.threads` if you need a different thread count.
+
+For recurring names or English terms written in Cyrillic, put an optional `names.json` in the agent's `gigaam` folder. Use a short JSON object such as `{"гитхаб":"GitHub"}` and leave ordinary words out. When running `transcribe.mjs` directly with Node, supply the audio path last. `--model`, `--names`, `--threads` and `--ffmpeg` override `GIGAAM_MODEL`, `GIGAAM_NAMES`, `GIGAAM_THREADS` and `GIGAAM_FFMPEG`, respectively.
+
+**Our measurements, December 29, 2026.** Three recognizers processed 1,038 real Telegram voice messages from one Russian speaker, in Ogg/Opus and with many product and developer names. Another language model blindly judged the three transcripts for 200 messages. The comparison used no human reference transcript.
+
+| Recognizer | Errors per 100 words |
+|---|---:|
+| GigaAM-Dev | 7.6 |
+| Whisper Large V3 Turbo via Groq | 12.3 |
+| Telegram TinyASR with a list of names as a hint | 12.8 |
+
+On two CPU cores over 100 recordings, GigaAM ran at 6.8× real time with a median of 1.6 seconds per message, including model loading. It processed about 80 seconds of speech in 14 seconds and peaked at 666 MB of memory. The model author's separate FLEURS WER figures are 3.66% for GigaAM-Dev, 3.47% for stock GigaAM v4, and 4.48% for v3.
+
+**Troubleshooting and removal.**
+
+```bash
+./install-gigaam.sh status --agent myagent
+./install-gigaam.sh remove --agent myagent
+```
+
+Status shows whether the runner and verified model are present, whether the agent config selects GigaAM, and the fallback setting. If a download or self-check fails, check disk space, available memory, Node and ffmpeg, and rerun setup. It reuses a verified model. If the agent reports a timeout, send a shorter recording. Empty recognition, insufficient memory and a busy runner count as local failures. The `voice transcription route` log entry shows the route, provider and any local failure reason.
+
+Removal asks for consent and restores the previous voice choice if GigaAM still owns it. Other config fields, saved config copies and the optional names list are preserved. Run the printed restart command to apply the change.
+
 #### Local command (optional)
 
 Set `voice.local` in `config.json`, for example:
@@ -646,6 +687,7 @@ If Groq is already set up, change nothing: with only `GROQ_API_KEY` everything w
 `voice.provider` in `config.json`:
 
 - `auto` (default) – Loore when `LOORE_API_KEY` is set; otherwise Groq when `GROQ_API_KEY` is set;
+- `gigaam` – local GigaAM-Dev with optional Loore or Groq fallback;
 - `loore` or `groq` – that service only;
 - `none` – transcription is off.
 

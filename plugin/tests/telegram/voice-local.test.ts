@@ -64,10 +64,11 @@ function harness(name = 'voice', downloadedSize?: number) {
     downloadFile,
     downloads: () => downloads,
     uploads,
-    run: (cfg: AppConfig, env: VoiceEnv = GROQ, size?: number) => maybeTranscribeVoice(
+    run: (cfg: AppConfig, env: VoiceEnv = GROQ, size?: number, durationSec?: number) => maybeTranscribeVoice(
       {
         fileId: name,
         ...(size === undefined ? {} : { size }),
+        ...(durationSec === undefined ? {} : { durationSec }),
         log,
         downloadFile,
         fetchImpl: (async (url: string | URL, init?: RequestInit) => {
@@ -160,6 +161,81 @@ describe('voice.local config', () => {
   ])('rejects invalid local config %#', (...args) => {
     const parsed = AppConfigSchema.safeParse({ bot_id: 1, allowed_user_ids: [1], voice: { local: args[0] } })
     expect(parsed.success).toBe(false)
+  })
+})
+
+describe('GigaAM preset', () => {
+  function preset(source: string, fallback?: 'auto' | 'none') {
+    writeFileSync(join(dir, 'transcribe.mjs'), source)
+    return config({
+      provider: 'gigaam',
+      gigaam: { node_path: process.execPath, runner_dir: dir, fallback },
+      local: { command: script("console.log('unrelated local command')") },
+    })
+  }
+
+  test('uses the installed GigaAM entry point and the downloaded path', async () => {
+    const h = harness('voice with spaces')
+    const cfg = preset(`
+      import { readFileSync } from 'node:fs'
+      if (readFileSync(process.argv.at(-1), 'utf8') !== ${JSON.stringify(audio)}) process.exit(1)
+      console.log('GigaAM transcript')
+    `)
+    expect(await h.run(cfg, { ...LOORE, ...GROQ })).toEqual({ status: 'ok', transcript: 'GigaAM transcript' })
+    expect(h.uploads).toEqual([])
+    expect(h.lines()).toContain('"provider":"gigaam"')
+  })
+
+  test('defaults to one Loore fallback when both keys are present', async () => {
+    const h = harness()
+    expect(await h.run(preset("console.log('  ')"), { ...LOORE, ...GROQ }))
+      .toEqual({ status: 'ok', transcript: 'cloud transcript' })
+    expect(h.uploads.map(({ url, bytes }) => [url, bytes])).toEqual([
+      ['https://mcp.loore.ai/v1/audio-transcribe', audio],
+    ])
+    expect(h.lines()).toContain('"localFailure":"empty"')
+  })
+
+  test('empty local text fails and never uploads when fallback is off', async () => {
+    const h = harness()
+    expect(await h.run(preset("console.log('  ')", 'none'), { ...LOORE, ...GROQ }))
+      .toMatchObject({ status: 'failed', errorMessage: 'empty', userError: expect.stringContaining('GigaAM') })
+    expect(h.uploads).toEqual([])
+    expect(h.lines()).toContain('"fallback":"disabled"')
+  })
+
+  test('a runner low-memory exit gives the agent a readable error without a key', async () => {
+    const h = harness()
+    expect(await h.run(preset('process.exit(21)'), {}))
+      .toMatchObject({ status: 'failed', errorMessage: 'low_memory', userError: expect.stringContaining('memory') })
+    expect(h.uploads).toEqual([])
+  })
+
+  test('long metadata skips the runner and can go straight to Groq', async () => {
+    const h = harness()
+    expect(await h.run(preset("console.log('should not run')"), GROQ, undefined, 241))
+      .toEqual({ status: 'ok', transcript: 'cloud transcript' })
+    expect(h.uploads.map(({ url }) => url)).toEqual(['https://api.groq.com/openai/v1/audio/transcriptions'])
+    expect(h.lines()).toContain('"localFailure":"too_long"')
+  })
+
+  test('fallback can be disabled before the GigaAM runner is installed', async () => {
+    const h = harness()
+    const cfg = config({ provider: 'gigaam', gigaam: { fallback: 'none' } })
+    expect(await h.run(cfg, { ...LOORE, ...GROQ })).toMatchObject({
+      status: 'failed', errorMessage: 'not_installed', userError: expect.stringContaining('Cloud fallback is off'),
+    })
+    expect(h.uploads).toEqual([])
+    expect(h.downloads()).toBe(0)
+  })
+
+  test('a missing GigaAM setup fails clearly without using voice.local', async () => {
+    const h = harness()
+    const cfg = config({ provider: 'gigaam', local: { command: script("console.log('unrelated')") } })
+    expect(await h.run(cfg, {})).toMatchObject({
+      status: 'failed', errorMessage: 'not_installed', userError: expect.stringContaining('setup'),
+    })
+    expect(h.downloads()).toBe(0)
   })
 })
 
