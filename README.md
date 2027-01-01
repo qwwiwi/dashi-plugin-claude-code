@@ -164,7 +164,7 @@ The agent reads a transcribed voice message as ordinary text. GigaAM-Dev runs on
 ./install-gigaam.sh --agent myagent
 ```
 
-You need Linux x64 or macOS arm64, Node.js 20+, npm, ffmpeg, curl, disk space for the model and runner, and about 1.2 GB of free memory. Use `--cloud-fallback none` to keep recognition local. [GigaAM setup, measurements and limits](docs/GUIDE.md#gigaam-local-recognition)
+You need Linux x64 or macOS arm64, Node.js 22+, npm, ffmpeg, curl, disk space for the model and runner, and about 1.2 GB of free memory. Use `--cloud-fallback none` to keep recognition local. [GigaAM setup, measurements and limits](docs/GUIDE.md#gigaam-local-recognition)
 
 For cloud recognition, Loore takes 1 coin per started minute with the default model. [Loore](https://loore.ai/register)
 

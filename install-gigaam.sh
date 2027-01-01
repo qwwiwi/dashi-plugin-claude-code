@@ -7,8 +7,8 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   echo 'Install is the default. --yes consents to enabling GigaAM or to removing it.'
   exit 0
 fi
-if ! GIGAAM_SETUP_NODE="$(command -v node)" || ! "$GIGAAM_SETUP_NODE" -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)'; then
-  echo 'Install Node.js 20 or newer, open a new terminal, and run this command again.' >&2
+if ! GIGAAM_SETUP_NODE="$(command -v node)" || ! "$GIGAAM_SETUP_NODE" -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
+  echo 'Install Node.js 22 or newer, open a new terminal, and run this command again.' >&2
   exit 1
 fi
 export GIGAAM_SETUP_NODE

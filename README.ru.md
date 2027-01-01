@@ -162,7 +162,7 @@ tmux attach -t channel-myagent
 ./install-gigaam.sh --agent myagent
 ```
 
-Нужны Linux x64 или macOS arm64, Node.js 20+, npm, ffmpeg, curl, место на диске для модели и программы и около 1,2 ГБ свободной памяти. Флаг `--cloud-fallback none` оставит распознавание локальным. [Установка, замеры и ограничения GigaAM](docs/GUIDE.ru.md#gigaam-локальное-распознавание)
+Нужны Linux x64 или macOS arm64, Node.js 22+, npm, ffmpeg, curl, место на диске для модели и программы и около 1,2 ГБ свободной памяти. Флаг `--cloud-fallback none` оставит распознавание локальным. [Установка, замеры и ограничения GigaAM](docs/GUIDE.ru.md#gigaam-локальное-распознавание)
 
 В облаке модель Loore по умолчанию стоит 1 монету за начатую минуту. [Loore](https://loore.ai/register)
 

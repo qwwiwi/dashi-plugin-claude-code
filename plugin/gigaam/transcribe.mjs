@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync } from 'node:fs'
 import { availableParallelism, freemem, homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -87,25 +87,54 @@ function processIsAlive(pid) {
   }
 }
 
+function processStart(pid) {
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      // The command name can contain spaces and closing parentheses.
+      const start = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]
+      if (/^\d+$/.test(start ?? '')) return Buffer.from(start).toString('hex')
+    } else if (process.platform === 'darwin') {
+      const start = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2_000,
+        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+      }).trim()
+      if (start) return Buffer.from(start).toString('hex')
+    }
+  } catch { /* Fall back to the marker age when start time is unavailable. */ }
+}
+
+function removeSlot(marker) {
+  try {
+    rmdirSync(marker)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
 // Publish a unique PID directory before looking for other contenders. If two
 // start together they may both yield, but both cannot enter. SIGKILL can leave
-// a directory behind, so the next contender ignores and clears dead PIDs.
-export function claimSlot(root) {
+// a directory behind. Keep an alphanumeric suffix readable by older runners.
+export function claimSlot(root, maxAgeMs = 10 * 60_000) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
-  const marker = mkdtempSync(join(root, `pid-${process.pid}-`))
-  const release = () => rmdirSync(marker)
+  const start = processStart(process.pid)
+  const marker = mkdtempSync(join(root, `pid-${process.pid}-${start ? `i${start}Z` : ''}`))
+  const release = () => removeSlot(marker)
   let acquired = false
   try {
     for (const entry of readdirSync(root)) {
-      const match = /^pid-([1-9]\d*)-[A-Za-z0-9]+$/.exec(entry)
+      const match = /^pid-([1-9]\d{0,8})-(?:i([a-f0-9]+)Z[A-Za-z0-9]{6,}|[A-Za-z0-9]+)$/.exec(entry)
       const other = join(root, entry)
       if (!match || other === marker) continue
-      if (processIsAlive(Number(match[1]))) return undefined
-      try {
-        rmdirSync(other)
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error
+      const info = lstatSync(other, { throwIfNoEntry: false })
+      if (!info?.isDirectory()) continue
+      const pid = Number(match[1])
+      if (processIsAlive(pid)) {
+        const recorded = match[2]
+        const current = recorded && processStart(pid)
+        if (current ? recorded === current : Date.now() - info.mtimeMs < maxAgeMs) return undefined
       }
+      removeSlot(other)
     }
     acquired = true
     return release
@@ -191,6 +220,9 @@ export function claimRecognitionSlot() {
 }
 
 async function transcribe(options) {
+  if (Number(process.versions.node.split('.')[0]) < 22) {
+    throw new RunnerError('GigaAM requires Node.js 22 or newer.', 1)
+  }
   if (!['linux/x64', 'darwin/arm64'].includes(`${process.platform}/${process.arch}`)) {
     throw new Error('GigaAM requires Linux x64 or macOS arm64.')
   }
