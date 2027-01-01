@@ -37,6 +37,10 @@
 | `min_edit_interval_ms` | `2000` (меньше нельзя) | самый короткий промежуток между правками |
 | `ttl_ms` | `600000` | строка без единого события дольше этого времени удаляется |
 | `typing` | `true` | пока идёт работа, Telegram показывает под именем бота «печатает…»: от принятого сообщения до конца хода; молчит, пока сессия ждёт человека, и гаснет через `ttl_ms` без событий |
+| `sticker` | нет | полный путь к файлу стикера `.tgs`, `.webp` или `.webm`. Показывается над фразой, когда значки недоступны, см. [ниже](#стикер-вместо-значка) |
+| `topics` | `[]` | Ordered list of up to 32 [task topics](#task-topics) |
+| `topic_hold_ms` | `2500` | How long the selected topic must stay active before switching stickers (0–60,000 ms) |
+| `topic_min_gap_ms` | `8000` | Minimum time between sticker replacements (0–600,000 ms) |
 | `states.<состояние>.phrase` | см. пример | фраза: одна строка, до 64 знаков |
 | `states.<состояние>.custom_emoji_id` | нет | номер custom emoji, цифры **в кавычках**. Нет номера – фраза без значка |
 | `states.<состояние>.fallback` | см. пример | обычный эмодзи, к которому Telegram привязывает значок: ровно один, без текста, пробелов и переносов строки |
@@ -52,9 +56,9 @@
 | `command` | `Bash` |
 | `writing` | агент вызвал инструмент ответа. Если включён ещё и показ фраз «Хода работы» (`live_progress` и `--live-sentences`) – то и когда он показывает текст |
 
-- Фразу меняют только события самого Claude Code. По таймеру она не меняется, процентов и выдуманного прогресса нет.
+- Claude Code events and `show_topic` select the phrase. A timer can apply an already selected sticker once its hold and gap expire.
 - В строку попадает только фраза из настроек. Команды, пути, имена файлов, адреса и аргументы туда не попадают никогда.
-- О чтении и поиске по файлам (`Read`, `Grep`, `Glob`) хук передаёт плагину только название события, название инструмента и служебные номера. Путь, запрос и содержимое файла из хука не выходят.
+- The hooks for `Read`, `Grep` and `Glob` send the tool name and event identifiers. The `Read` start also sends the file extension. Paths, queries and file contents stay in the session.
 - Шаги помощников (subagent) фразу не меняют.
 - Правка уходит только при смене состояния и не чаще раза в 2 секунды, побеждает последнее состояние. При долгой работе промежуток растёт: за час непрерывной смены шагов выходит около 200 правок. На 429 строка молчит столько, сколько просит Telegram.
 - Ответы строку не ждут: её вызовы не встают в очередь ответов.
@@ -89,11 +93,69 @@
 ### Чего плагин не может
 
 - **Ответ Telegram на первую отправку потерялся.** Если связь оборвалась после отправки, строка могла встать в чат, но её номера плагин не знает, а искать свои сообщения бот не умеет. Удалить такую строку может только человек. Второй строки плагин не ставит, а в журнал пишет одно предупреждение: `Telegram did not confirm the line`.
+- **То же со стикером.** Если связь оборвалась во время его отправки (или плагин остановили ровно в этот момент), он мог остаться в чате, и убрать его может только человек. При обрыве связи в журнале будет `live phrase sticker failed`.
 - **Строке больше 48 часов.** Telegram не даёт боту удалять такие старые сообщения. Это возможно, только если плагин был выключен или без связи двое суток. В журнале тоже будет одно предупреждение.
 
 ## Значок и Telegram Premium
 
 Бот может отправлять custom emoji, только если у владельца бота есть Telegram Premium. Если Telegram отказал или принял сообщение, но убрал значок, плагин сразу показывает фразу без значка и обычного эмодзи не оставляет. До следующего запуска значки больше не пробует. Купили Premium – перезапустите плагин.
+
+## Стикер вместо значка
+
+Без Premium вместо маленького значка можно показывать анимированный стикер вашего персонажа. Он стоит отдельным тихим сообщением над фразой.
+
+1. Положите файл стикера на тот компьютер, где работает агент. Подходят `.tgs` (анимированный, не больше 64 КБ), `.webp` (не больше 512 КБ) и `.webm` (не больше 256 КБ). Это должен быть сам файл, а не ссылка (symlink) на него.
+2. Добавьте в раздел `live_phrase` полный путь к нему (начинается с `/`):
+
+```json
+{
+  "live_phrase": {
+    "enabled": true,
+    "sticker": "/полный/путь/character.tgs",
+    "states": {
+      "thinking": { "custom_emoji_id": "<номер значка>" }
+    }
+  }
+}
+```
+
+3. Перезапустите сессию агента.
+
+Как это работает:
+
+- Стикер появляется, только когда Telegram отказал в значке или убрал его. Значит, хотя бы у одного состояния должен быть `custom_emoji_id`: без него плагин значки не пробует и об отсутствии Premium не узнаёт. Лучше задать значок для `thinking`: с него начинается каждая строка. С Premium стикера нет.
+- **Самая первая строка после запуска остаётся без стикера**, если Telegram принял её, но убрал значок: фраза уже в чате, а стикер встал бы под неё. Со следующего вопроса стикер есть. Если же Telegram отказал сразу, стикер есть уже в первой строке.
+- The sticker is deleted with its phrase, including after a restart. If the opening phrase fails to send or a later edit finds it gone, the sticker is deleted. A 429 postpones the send.
+- **Не у каждой строки есть стикер.** Он уступает место ответам: строка открывается без него, если в этот момент или только что в чат уходил ответ агента, либо предыдущий стикер был меньше `min_edit_interval_ms` назад (обычно это 2 секунды, при долгой работе промежуток растёт). Десять вопросов подряд не дадут десять стикеров.
+- Each configured sticker file is checked at startup. After a successful upload, the plugin reuses that file’s Telegram `file_id` until the next restart. Restart after replacing a file.
+- Фраза ждёт стикер не дольше 3 секунд. Если он не успел, строка идёт без него, а опоздавший стикер удаляется.
+- A sticker send failure disables that file until the next restart. A 429 pauses sending for Telegram’s retry interval. A new line can then open without the sticker, and a replacement retries while the previous pair stays visible.
+- Неподходящий файл (путь не полный, файла нет, это папка или ссылка, другой тип, файл больше предела, внутри не стикер этого типа) – одно предупреждение в журнале при запуске: `live phrase sticker is not used`. Фраза работает как обычно.
+
+## Task topics
+
+Set an ordered list under `live_phrase.topics`. Rerun the hook installer and restart the agent after changing it.
+
+```json
+{
+  "live_phrase": {
+    "enabled": true,
+    "topics": [
+      { "name": "search", "phrase": "Searching the web", "tools": ["Web*"], "sticker": "/path/to/search.tgs" },
+      { "name": "sheets", "phrase": "Working on a spreadsheet", "files": ["xlsx", "ods"], "sticker": "/path/to/sheets.webp" },
+      { "name": "mail", "phrase": "Working on email", "tools": ["*__send_email"], "sticker": "/path/to/mail.webp" },
+      { "name": "code", "phrase": "Building the project", "commands": ["make", "cargo"], "sticker": "/path/to/code.webm" }
+    ]
+  }
+}
+```
+
+- A topic needs a unique `name` and a one-line `phrase` of up to 64 characters. Each invalid entry is skipped with a warning. Only the first 32 entries are considered.
+- Rules within an entry are alternatives. `tools` matches exact tool names, prefixes with a final `*`, or suffixes with an initial `*`. `files` matches the final extension of `Read`, `Edit`, `Write` and `NotebookEdit`, ignoring case and an optional leading dot. `commands` matches the first program word of a `Bash` call after leading assignments, `cd … &&` and a `sudo` wrapper. Shell expressions are never expanded.
+- The first matching entry applies to the newest running tool. When the tools finish, the last topic stays until another tool starts or the turn ends. When a tool finishes, any earlier tool that has been running for over 10 minutes is treated as finished too. An unmatched tool uses the six built-in states and the top-level sticker. Topic tracking subscribes to all tool starts, successes and failures so an unmatched or failed tool can update the selection.
+- An omitted or unusable topic `sticker` falls back to the top-level file if available. A topic can set `icon` to a custom emoji ID as a quoted string and `fallback` to a single ordinary emoji. With Premium, topic changes edit the text and icon in place. Configure an icon on an active state or topic so the plugin can detect when Telegram strips custom emoji.
+- Sticker replacement waits for the hold and gap shown above and stops after 12 changes per turn. Each invalid delay uses its default. Text can still update. The plugin sends the new sticker, sends the new phrase silently, and then deletes the old messages. The state file tracks the known IDs of both pairs until cleanup is confirmed.
+- The agent can call `show_topic` with `chat_id` and `name` while the active turn owns an unanswered question. The selection clears when that turn has no unanswered questions, a tool matches a different topic, or the turn ends. An unknown name returns the available names. An entry without matching rules can be selected manually.
 
 ## Какая настройка главнее
 

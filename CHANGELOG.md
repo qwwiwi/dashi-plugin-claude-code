@@ -15,6 +15,24 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-30
+
+### Added
+- `live_phrase.sticker`: an optional sticker (`.tgs` up to 64 KB, `.webp` or `.webm`) shown
+  above the live phrase when Telegram refuses or strips the custom emoji. It is sent silently
+  before the phrase of a new line, goes away with the line (also after a restart), is uploaded
+  once and then reused by `file_id`. The phrase waits for it 3 seconds at most; after a failed
+  send it stays off until the next start. Without the setting nothing changes.
+  The file is read once at start and those bytes are uploaded: it must be a regular file (not
+  a symlink) of that type, `.webp` up to 512 KB and `.webm` up to 256 KB. The sticker is
+  deleted at once when the phrase fails to send or is gone, and a line opens without it when
+  replies need the send budget or the previous sticker was moments ago.
+
+- `live_phrase.topics` matches tools, file extensions, and commands to an ordered list of
+  phrases, custom emoji, and stickers. Sticker replacements are silent and rate-limited,
+  and their message IDs are recoverable after a restart. The agent can select a configured
+  topic with `show_topic`.
+
 ## [1.8.0] — 2026-12-29
 
 ### Added

@@ -3,6 +3,7 @@
 // 11 tools: reply, react, download_attachment, edit_message, status, autonomy,
 // send_widget, edit_widget_data, send_component, update_component,
 // component_schema.
+// show_topic is available when live phrase topics are configured.
 // `autonomy` (PR-1) is a READ + resolve surface over the durable autonomy
 // registry (leases + open questions); it can never GRANT a lease.
 //
@@ -217,6 +218,14 @@ export interface BackgroundCallOpts {
   ignoreBudget?: boolean
 }
 
+// A sticker to send: the content of a file and its name, or one Telegram
+// already has. Never a path: nothing below opens a file for it.
+export type StickerSource = { bytes: Uint8Array; filename: string } | { fileId: string }
+
+export interface SendStickerOpts extends BackgroundCallOpts {
+  disable_notification?: boolean
+}
+
 export interface SendDocumentOpts {
   reply_to_message_id?: number
   caption?: string
@@ -324,6 +333,10 @@ export interface TelegramApi {
   editWidgetData(chatId: string, messageId: number, chatData: string): Promise<void>
   setMessageReaction(chatId: string, messageId: number, emoji: string): Promise<void>
   sendChatAction(chatId: string, action: ChatAction): Promise<void>
+  // The sticker of the live phrase. `file_id` is what a later send may pass in
+  // place of the file; absent when Telegram did not take it as a sticker.
+  // Optional: nothing else sends stickers.
+  sendSticker?(chatId: string, sticker: StickerSource, opts: SendStickerOpts): Promise<{ message_id: number; file_id?: string }>
   sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
   downloadFile(fileId: string, destDir: string): Promise<DownloadResult>
@@ -480,6 +493,12 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
     },
     async sendChatAction(chatId, action) {
       await bot.api.sendChatAction(chatId, action)
+    },
+    async sendSticker(chatId, sticker, opts) {
+      const other = opts.disable_notification === true ? { disable_notification: true } : {}
+      const sent = await bot.api.sendSticker(chatId, 'bytes' in sticker ? new InputFile(sticker.bytes, sticker.filename) : sticker.fileId, other)
+      const fileId = sent.sticker?.file_id
+      return { message_id: sent.message_id, ...(fileId !== undefined ? { file_id: fileId } : {}) }
     },
     async sendDocument(chatId, filePath, opts) {
       const other: Record<string, unknown> = {}
@@ -800,9 +819,25 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
 ]
 
-export function listTools(): ToolDefinition[] {
+const SHOW_TOPIC_TOOL: ToolDefinition = {
+  name: 'show_topic',
+  description: 'Show a configured live phrase topic until a tool matches another topic or the turn ends.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      chat_id: { type: 'string' },
+      name: { type: 'string' },
+    },
+    required: ['chat_id', 'name'],
+  },
+}
+
+const ShowTopicArgsSchema = z.object({ chat_id: z.string(), name: z.string() })
+
+export function listTools(config?: AppConfig): ToolDefinition[] {
   // Return a shallow copy so callers cannot mutate our canonical list.
-  return TOOL_DEFINITIONS.map(t => ({ ...t }))
+  const hasTopics = (config?.live_phrase?.topics.length ?? 0) > 0
+  return [...TOOL_DEFINITIONS, ...(hasTopics ? [SHOW_TOPIC_TOOL] : [])].map(t => ({ ...t }))
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -818,7 +853,11 @@ export interface ToolDeps {
   // Live phrase: `answer` is asked at the start of a tool that answers, its
   // result is called at the first confirmed delivery (later calls do nothing).
   // Synchronous, never throws, never waits for Telegram. Absent = not wired.
-  livePhrase?: { answer(chatId: string): () => void; finish(chatId: string, reason: string): void }
+  livePhrase?: {
+    answer(chatId: string): () => void
+    finish(chatId: string, reason: string): void
+    showTopic?(chatId: string, name: string): readonly string[] | undefined
+  }
   // H4 fix (2026-05-23): when multichat is enabled, the policy is the
   // authoritative outbound allowlist. Omitted in legacy DM-only mode.
   policy?: MultichatPolicy
@@ -1612,6 +1651,17 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         const cut = sentPlain && plainBody.length < unquoted.length
         const note = cut ? `, as plain text cut to ${TELEGRAM_MAX_MESSAGE} chars` : ''
         return { content: [{ type: 'text', text: `edited (id: ${args.message_id}${note})` }] }
+      }
+
+      case 'show_topic': {
+        const parsed = ShowTopicArgsSchema.safeParse(rawArgs)
+        if (!parsed.success) return toolError(name, zodErrorMessage(parsed.error))
+        const args = parsed.data
+        if (config.live_phrase?.enabled !== true) return { content: [{ type: 'text', text: 'ok' }] }
+        assertAllowedChat(args.chat_id, config, deps.policy)
+        const names = deps.livePhrase?.showTopic?.(args.chat_id, args.name)
+        if (names !== undefined) return toolError(name, `Available topics: ${names.join(', ')}`)
+        return { content: [{ type: 'text', text: 'ok' }] }
       }
 
       case 'status': {

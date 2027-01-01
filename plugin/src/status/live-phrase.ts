@@ -2,10 +2,8 @@
 // while an answer is prepared. It appears right after the question, follows
 // the real step and is deleted when the answer goes out.
 //
-// What may change it: hook events only. A timer never moves the phrase; timers
-// exist for the gap between edits, for retries and for the TTL. The phrase is
-// one of six fixed texts, so no argument, path, command or address can get
-// into it.
+// Hooks and show_topic select the phrase. The text comes from the built-in
+// states or configuration, so tool arguments never get into it.
 //
 // One owner for the life of a line: the list `open` of questions that have no
 // answer yet. The line is on screen exactly while the list is not empty, and
@@ -23,6 +21,15 @@
 // So work after the answer and a turn nobody asked for show nothing, and an
 // event of a finished turn is ignored.
 //
+// A bot that may not send custom emoji can show a sticker instead (`sticker`,
+// off by default): once the icons are off, a new line sends it first and the
+// phrase under it. Topics may replace both messages once they have held long
+// enough. A sticker goes when its phrase is gone or fails to send. The
+// phrase waits `STICKER_WAIT_MS` for it at most. It is extra weight, so a line
+// opens without it when another one had it within the gap between two calls, or
+// the budget of the chat is taken. Each file is checked once and disabled
+// independently on failure, see sticker-file.ts.
+//
 // «печатает…» under the bot's name (`typing`, on by default) has a longer life
 // than the line: from the accepted message to the end of the turn that took it.
 // An answer sent in the middle of a turn pauses it until the next tool call, so
@@ -37,9 +44,10 @@
 //     own loop, one call at a time; whether the line is still wanted is checked
 //     right before every call, and the wrappers below do not repeat a call
 //     (`once`), so nothing can show the line after the answer.
-//   * Deletes do not wait for the loop. A known message id is deleted with
-//     growing pauses until Telegram confirms it or says there is no message.
-//     The ids are on disk until then, with the bot they belong to.
+//   * Deletes do not wait for the loop. A known message id (the sticker's too)
+//     is deleted with growing pauses until Telegram confirms it or says there
+//     is no message. The ids are on disk until then, with the bot they belong
+//     to.
 //   * One edit per `min_edit_interval_ms`, the last state wins, and the gap
 //     grows with the edits of the last hour. A 429 pauses for its retry_after.
 //   * All calls are `progress`: they never enter the queue of the replies.
@@ -52,13 +60,15 @@ import { z } from 'zod'
 
 import type { CustomEmojiEntity, TelegramApi } from '../channel/tools.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
-import type { AppConfig, LivePhraseConfig } from '../config.js'
-import type { ActivityStatusEvent } from '../hooks/claude-events.js'
+import type { AppConfig, LivePhraseConfig, LivePhraseTopic } from '../config.js'
+import type { ActivityStatusEvent, ToolStartEvent } from '../hooks/claude-events.js'
 import type { Logger } from '../log.js'
 import { isFloodGateError, isProgressBusyError } from '../safety/rate-limited-telegram-api.js'
 import { classifySendError } from '../safety/reliable-telegram-api.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import { livePhraseChat } from './live-phrase-chat.js'
+import { matchPhraseTopic } from './phrase-topics.js'
+import { readStickerFile, type StickerFile } from './sticker-file.js'
 import { TYPING_INTERVAL_MS, TypingLoop } from './typing-loop.js'
 
 export type PhraseState = keyof LivePhraseConfig['states']
@@ -98,9 +108,10 @@ const HOUR_MS = 60 * 60 * 1000
 // Every this many edits within an hour add one more `min_edit_interval_ms` to
 // the gap: quick at first, about 200 edits in an hour of non-stop work.
 const EDITS_PER_GAP_STEP = 15
-// A tool that started this long before the next one and never reported its end
-// (a failed call has no PostToolUse) is treated as finished.
+// The original feeders have no failure hook. In that mode a tool that started
+// this long before the next one and never reported its end is treated as finished.
 const STALE_RUNNING_MS = 1500
+const STALE_TOPIC_TOOL_MS = 10 * 60 * 1000
 const EDIT_RETRY_MS = 5000
 const MAX_LINE_FAILURES = 3
 // Pauses between the tries of a delete: 2 s, 4 s, 8 s … 10 min.
@@ -109,9 +120,12 @@ const MAX_DELETE_PAUSE_MS = 10 * 60 * 1000
 const DEFAULT_FLOOD_PAUSE_MS = 30_000
 const REMEMBERED_IDS = 256
 const STOP_DEADLINE_MS = 1500
+// The longest the phrase waits for its sticker.
+const STICKER_WAIT_MS = 3000
+const MAX_TOPIC_CHANGES = 12
 
 export type LivePhraseApi = Pick<TelegramApi, 'sendMessage' | 'editMessageText' | 'deleteMessage'>
-  & Partial<Pick<TelegramApi, 'sendChatAction'>>
+  & Partial<Pick<TelegramApi, 'sendChatAction' | 'sendSticker'>>
 
 export interface LivePhraseDeps {
   telegramApi: LivePhraseApi
@@ -153,8 +167,36 @@ interface Question {
  */
 type TypingState = 'off' | 'on' | 'answered' | 'quiet'
 
-interface Line {
+interface StickerAsset {
+  file: StickerFile
+  fileId?: string
+  uploading: boolean
+  failed: boolean
+}
+
+interface Pair {
   messageId?: number
+  sticker?: { id: number; asset: StickerAsset }
+}
+
+interface TopicChoice {
+  topic: LivePhraseTopic | undefined
+  since: number
+}
+
+interface Replacement extends Pair {
+  choice: TopicChoice
+  questionRevision: number
+}
+
+interface Line extends Pair {
+  choice: TopicChoice
+  replacement?: Replacement
+  /** Deletes from a previous replacement are still in flight. */
+  retiring: boolean
+  skippedChoice?: TopicChoice
+  /** This line has had its one try at a sticker. */
+  stickerTried: boolean
   /** Key of the content on screen (see View). */
   shown?: string
   shownWithIcon: boolean
@@ -203,8 +245,13 @@ export class LivePhrase {
   private session: { id: string; over: boolean } | null = null
 
   // The step: running tools in start order, and what is true between them.
-  private running = new Map<string, { state: PhraseState; atMs: number }>()
+  private running = new Map<string, { state: PhraseState; topic: LivePhraseTopic | undefined; atMs: number }>()
   private between: PhraseState = 'thinking'
+  private betweenTopic: LivePhraseTopic | undefined
+  private manualTopic: LivePhraseTopic | undefined
+  private questionRevision = 0
+  private topicChanges = 0
+  private lastTopicChangeMs = Number.NEGATIVE_INFINITY
   private readonly endedTools = new Set<string>()
 
   // Telegram side.
@@ -214,6 +261,8 @@ export class LivePhrase {
   private typingState: TypingState = 'off'
   private stopped = false
   private iconsOff = false
+  private readonly stickers = new Map<string, StickerAsset | undefined>()
+  private stickerTriedAtMs = Number.NEGATIVE_INFINITY
   private lineCalls: number[] = []
   private pausedUntilMs = 0
   private readonly tasks = new Set<Promise<void>>()
@@ -229,6 +278,10 @@ export class LivePhrase {
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms))
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
     this.chatId = livePhraseChat(deps.config, deps.policy)
+    if (this.chatId !== '') {
+      this.loadSticker(this.settings?.sticker)
+      for (const topic of this.settings?.topics ?? []) this.loadSticker(topic.sticker)
+    }
     this.typing = this.settings?.typing === true && this.api.sendChatAction !== undefined
       ? new TypingLoop({
           send: async (chatId) => this.api.sendChatAction?.(chatId, 'typing'),
@@ -259,13 +312,32 @@ export class LivePhrase {
     this.guard('question', () => {
       if (!this.owns(chatId) || this.stopped) return
       this.open.push({ messageId, turn: null, taken: false })
+      this.questionRevision += 1
       // A line that gave up (deleted by the owner, a lost send) was for the
       // questions before this one.
       if (this.line?.dead === true) this.closeLine()
       if (this.line === null) this.openLine()
+      else if (this.line.replacement !== undefined) this.kick()
       this.touch()
       this.typingOn()
     })
+  }
+
+  /** Select a configured topic, or return the valid names on a miss. */
+  showTopic(chatId: string, name: string): readonly string[] | undefined {
+    let names: readonly string[] | undefined
+    this.guard('show topic', () => {
+      if (!this.owns(chatId) || this.stopped) return
+      const topics = this.settings?.topics ?? []
+      const topic = topics.find((entry) => entry.name === name)
+      if (topic === undefined) names = topics.map((entry) => entry.name)
+      else if (this.turn !== null && this.open.some((q) => q.turn === this.turn)) {
+        this.manualTopic = topic
+        this.touch()
+        this.kick()
+      }
+    })
+    return names
   }
 
   /** These messages did not reach the agent: nobody will answer them. */
@@ -340,12 +412,24 @@ export class LivePhrase {
         case 'tool_start':
           if (!this.isCurrent(turnId) || this.endedTools.has(event.toolUseId)) return
           this.adoptTurn(turnId)
-          this.startTool(event.toolUseId, phraseStateForTool(event.toolName))
+          this.startTool(event)
           break
         case 'tool_end':
           if (!this.isCurrent(turnId)) return
           this.adoptTurn(turnId)
+          const ended = this.running.get(event.toolUseId)
+          if (ended !== undefined && this.settings?.topics.length) {
+            const now = this.now()
+            // Start order separates tools even when their timestamps are equal.
+            for (const [id, tool] of this.running) {
+              if (tool === ended) break
+              if (now - tool.atMs <= STALE_TOPIC_TOOL_MS) continue
+              this.running.delete(id)
+              remember(this.endedTools, id)
+            }
+          }
           this.running.delete(event.toolUseId)
+          if (ended !== undefined && this.running.size === 0) this.betweenTopic = ended.topic
           remember(this.endedTools, event.toolUseId)
           this.between = 'thinking'
           break
@@ -432,7 +516,10 @@ export class LivePhrase {
 
   private takeOff(gone: (q: Question) => boolean): void {
     this.open = this.open.filter((q) => !gone(q))
+    const lostManualTopic = this.manualTopic !== undefined && !this.open.some((q) => q.turn === this.turn)
+    if (lostManualTopic) this.manualTopic = undefined
     if (this.open.length === 0) this.closeLine()
+    else if (lostManualTopic) this.kick()
   }
 
   private startTurn(id: string | undefined): void {
@@ -453,6 +540,7 @@ export class LivePhrase {
     else this.typingPause('off')
     this.running.clear()
     this.between = 'thinking'
+    this.betweenTopic = undefined
     this.touch()
     this.kick()
   }
@@ -472,14 +560,26 @@ export class LivePhrase {
     if (id !== undefined) remember(this.doneTurns, id)
     const turn = this.turn
     // The late Stop of an earlier turn says nothing about the running one.
-    if (turn === null || (id !== undefined && turn.id !== undefined && turn.id !== id)) return
+    if (turn === null) {
+      this.endTurn()
+      this.kick()
+      return
+    }
+    if (id !== undefined && turn.id !== undefined && turn.id !== id) return
     this.endTurn()
     // A question that came during the turn and got no answer waits for its own.
     this.takeOff((q) => q.turn === turn)
     if (this.open.length === 0) this.typingPause('off')
+    else this.kick()
   }
 
   private endTurn(): void {
+    this.manualTopic = undefined
+    this.betweenTopic = undefined
+    this.running.clear()
+    this.topicChanges = 0
+    this.between = 'thinking'
+    if (this.line !== null) this.line.choice = { topic: undefined, since: this.now() }
     if (this.turn === null) return
     if (this.turn.id !== undefined) remember(this.doneTurns, this.turn.id)
     this.lastTurn = this.turn
@@ -503,13 +603,19 @@ export class LivePhrase {
     return turn === undefined ? [] : this.open.filter((q) => q.turn === turn)
   }
 
-  private startTool(id: string, state: PhraseState): void {
+  private startTool(event: ToolStartEvent): void {
+    if (this.running.has(event.toolUseId)) return
     const now = this.now()
-    for (const [other, tool] of this.running) {
-      if (now - tool.atMs >= STALE_RUNNING_MS) this.running.delete(other)
+    const topics = this.settings?.topics ?? []
+    if (topics.length === 0) {
+      for (const [other, tool] of this.running) {
+        if (now - tool.atMs >= STALE_RUNNING_MS) this.running.delete(other)
+      }
     }
     this.between = 'thinking'
-    this.running.set(id, { state, atMs: now })
+    const topic = matchPhraseTopic(topics, event)
+    if (topic !== undefined && this.manualTopic !== topic) this.manualTopic = undefined
+    this.running.set(event.toolUseId, { state: phraseStateForTool(event.toolName), topic, atMs: now })
   }
 
   // ───── «печатает…» ─────
@@ -544,7 +650,11 @@ export class LivePhrase {
   private openLine(): void {
     this.running.clear()
     this.between = 'thinking'
-    this.line = { shownWithIcon: false, dead: false, failures: 0, notBeforeMs: 0, looping: false, wake: null }
+    this.betweenTopic = undefined
+    this.line = {
+      choice: { topic: undefined, since: this.now() }, stickerTried: false, retiring: false,
+      shownWithIcon: false, dead: false, failures: 0, notBeforeMs: 0, looping: false, wake: null,
+    }
     this.kick()
   }
 
@@ -554,8 +664,16 @@ export class LivePhrase {
     this.line = null
     this.stopTtl()
     line.wake?.()
-    // A send still in flight has no id yet: `show` removes it when it lands.
+    // A send still in flight has no id yet: whoever sends removes it when it lands.
     if (line.messageId !== undefined) this.track(this.remove(this.recordOf(line.messageId)))
+    this.dropSticker(line)
+    this.discardReplacement(line)
+  }
+
+  private dropSticker(pair: Pair): void {
+    if (pair.sticker === undefined) return
+    this.track(this.remove(this.recordOf(pair.sticker.id)))
+    delete pair.sticker
   }
 
   private touch(): void {
@@ -574,13 +692,15 @@ export class LivePhrase {
     this.ttlTimer = null
   }
 
-  private view(): View {
+  private view(topic: LivePhraseTopic | undefined): View {
     const state = [...this.running.values()].at(-1)?.state ?? this.between
     const custom = this.settings?.states[state]
-    const phrase = custom?.phrase ?? DEFAULTS[state].phrase
-    const emojiId = custom?.custom_emoji_id
+    const phrase = topic?.phrase ?? custom?.phrase ?? DEFAULTS[state].phrase
+    const emojiId = topic === undefined ? custom?.custom_emoji_id : topic.icon
     if (emojiId === undefined || this.iconsOff) return { key: phrase, text: phrase }
-    const icon = custom?.fallback ?? DEFAULTS[state].fallback
+    const icon = topic === undefined
+      ? custom?.fallback ?? DEFAULTS[state].fallback
+      : topic.fallback ?? DEFAULTS.thinking.fallback
     return {
       key: `${emojiId} ${icon} ${phrase}`,
       text: `${icon} ${phrase}`,
@@ -593,6 +713,9 @@ export class LivePhrase {
   private kick(): void {
     const line = this.line
     if (line === null) return
+    const running = [...this.running.values()].at(-1)
+    const topic = this.manualTopic ?? (running === undefined ? this.betweenTopic : running.topic)
+    if (topic !== line.choice.topic) line.choice = { topic, since: this.now() }
     if (line.looping) line.wake?.()
     else this.track(this.loop(line))
   }
@@ -603,30 +726,48 @@ export class LivePhrase {
       // The check, and the call right after it, run in one go: nothing can
       // close the line in between.
       while (this.line === line && !line.dead) {
-        const view = this.view()
-        if (line.shown === view.key) return
-        const waitMs = this.waitMs(line)
+        const view = this.view(line.choice.topic)
+        const asset = this.stickerFor(line.choice.topic)
+        const now = this.now()
+        const paused = Math.max(0, this.pausedUntilMs - now, line.notBeforeMs - now)
+        const replacement = line.replacement
+        if (replacement !== undefined) {
+          if (!this.replacementCurrent(line, replacement)) this.discardReplacement(line)
+          else if (paused > 0) await this.pause(paused, line)
+          else await this.sendReplacement(line, replacement, view)
+          continue
+        }
+        const changeWait = Math.max(paused, this.replacementWait(line, asset, now))
+        // An ordinary emoji left where Telegram dropped the icon goes at once.
+        const atOnce = line.messageId === undefined || (line.shownWithIcon && this.iconsOff)
+        const textWait = line.shown === view.key
+          ? Number.POSITIVE_INFINITY
+          : Math.max(paused, atOnce ? 0 : this.gapWait(now))
+        const waitMs = Math.min(changeWait, textWait)
+        if (!Number.isFinite(waitMs)) return
         if (waitMs > 0) await this.pause(waitMs, line)
-        else await this.show(line, view)
+        else if (changeWait === 0) await this.beginReplacement(line, asset)
+        else if (asset !== undefined && this.initialStickerDue(line, asset)) {
+          line.stickerTried = true
+          await this.showSticker(line, asset, () => this.line === line, line)
+        } else await this.show(line, view)
       }
     } finally {
       line.looping = false
     }
   }
 
-  private waitMs(line: Line): number {
-    const now = this.now()
-    // An ordinary emoji left where Telegram dropped the icon goes at once.
-    const atOnce = line.messageId === undefined || (line.shownWithIcon && this.iconsOff)
-    return Math.max(this.pausedUntilMs - now, line.notBeforeMs - now, atOnce ? 0 : this.gapWait(now))
+  private gapWait(now: number): number {
+    const gap = this.gapMs(now)
+    const last = this.lineCalls.at(-1)
+    return last === undefined ? 0 : last + gap - now
   }
 
-  private gapWait(now: number): number {
+  // The gap between two calls, by the calls of the last hour.
+  private gapMs(now: number): number {
     this.lineCalls = this.lineCalls.filter((t) => t > now - HOUR_MS)
-    const last = this.lineCalls.at(-1)
-    if (last === undefined) return 0
     const steps = 1 + Math.floor(this.lineCalls.length / EDITS_PER_GAP_STEP)
-    return last + steps * (this.settings?.min_edit_interval_ms ?? 0) - now
+    return steps * (this.settings?.min_edit_interval_ms ?? 0)
   }
 
   private pause(ms: number, line?: Line): Promise<void> {
@@ -639,6 +780,209 @@ export class LivePhrase {
       const timer = this.setTimer(done, ms)
       if (line !== undefined) line.wake = done
     })
+  }
+
+  // ───── the sticker of a line ─────
+
+  private loadSticker(path: string | undefined): void {
+    if (path === undefined || this.stickers.has(path)) return
+    const file = readStickerFile(path)
+    if ('problem' in file) {
+      this.stickers.set(path, undefined)
+      this.log.warn('live phrase sticker is not used', { reason: file.problem })
+    } else {
+      this.stickers.set(path, { file, failed: false, uploading: false })
+    }
+  }
+
+  private stickerFor(topic: LivePhraseTopic | undefined): StickerAsset | undefined {
+    if (!this.iconsOff || this.api.sendSticker === undefined) return undefined
+    const custom = this.stickers.get(topic?.sticker ?? '')
+    if (custom !== undefined && !custom.failed) return custom
+    const standard = this.stickers.get(this.settings?.sticker ?? '')
+    return standard?.failed === false ? standard : undefined
+  }
+
+  private initialStickerDue(line: Line, asset: StickerAsset): boolean {
+    // First sends skip the edit gap, their stickers do not.
+    return line.messageId === undefined && !line.stickerTried && !asset.uploading
+      && this.now() - this.stickerTriedAtMs >= this.gapMs(this.now())
+  }
+
+  private replacementWait(line: Line, asset: StickerAsset | undefined, now: number): number {
+    if (line.messageId === undefined || asset === line.sticker?.asset || asset?.uploading === true
+      || line.retiring || line.skippedChoice === line.choice || this.topicChanges >= MAX_TOPIC_CHANGES
+      // An icon stripped from the first line still leaves that line text-only
+      // until an actual topic requests a sticker.
+      || (line.choice.topic === undefined && line.sticker === undefined)) return Number.POSITIVE_INFINITY
+    return Math.max(
+      line.choice.since + (this.settings?.topic_hold_ms ?? 0) - now,
+      this.lastTopicChangeMs + (this.settings?.topic_min_gap_ms ?? 0) - now,
+    )
+  }
+
+  private replacementCurrent(line: Line, replacement: Replacement): boolean {
+    return this.line === line && line.choice === replacement.choice
+      && replacement.questionRevision === this.questionRevision
+  }
+
+  private async beginReplacement(line: Line, asset: StickerAsset | undefined): Promise<void> {
+    const replacement: Replacement = { choice: line.choice, questionRevision: this.questionRevision }
+    line.replacement = replacement
+    if (asset === undefined) return
+    const retry = await this.showSticker(line, asset, () => this.replacementCurrent(line, replacement), replacement)
+    if (replacement.sticker !== undefined) return
+    delete line.replacement
+    if (!retry && !asset.failed && this.replacementCurrent(line, replacement)) line.skippedChoice = replacement.choice
+  }
+
+  private discardReplacement(line: Line, messageId?: number): void {
+    const replacement = line.replacement
+    delete line.replacement
+    this.retirePair(line, messageId, replacement?.sticker?.id)
+  }
+
+  private retirePair(line: Line, messageId?: number, stickerId?: number): void {
+    const deletes = [messageId, stickerId].flatMap((id) =>
+      id === undefined ? [] : [this.remove(this.recordOf(id))],
+    )
+    if (deletes.length === 0) return
+    line.retiring = true
+    this.track(Promise.all(deletes).then(() => {
+      line.retiring = false
+      if (this.line === line) this.kick()
+    }))
+  }
+
+  private async sendReplacement(line: Line, replacement: Replacement, view: View): Promise<void> {
+    const startedAt = this.now()
+    this.lineCalls.push(startedAt)
+    let id: number
+    try {
+      id = await this.sendPhrase(view, { background: true, progress: true, once: true })
+    } catch (err) {
+      if (this.callPostponed(line, startedAt, err)) return
+      line.skippedChoice = replacement.choice
+      this.discardReplacement(line)
+      this.warn('live phrase replacement send failed; the previous phrase stays', err)
+      return
+    }
+
+    if (!this.replacementCurrent(line, replacement)) {
+      this.discardReplacement(line, id)
+      return
+    }
+
+    const oldMessageId = line.messageId
+    const oldStickerId = line.sticker?.id
+    delete line.replacement
+    line.messageId = id
+    if (replacement.sticker !== undefined) line.sticker = replacement.sticker
+    else delete line.sticker
+    this.markShown(line, view)
+    this.topicChanges += 1
+    this.lastTopicChangeMs = this.now()
+    this.retirePair(line, oldMessageId, oldStickerId)
+  }
+
+  // A slow sticker may arrive after its deadline. Record it before removing
+  // it so a restart can still finish the cleanup.
+  private async showSticker(
+    line: Line, asset: StickerAsset, current: () => boolean, target: Pair,
+  ): Promise<boolean> {
+    let overdue = false
+    const send = this.sendSticker(line, asset, () => !overdue && current(), target)
+    this.track(send.then(() => {}))
+    let timer: NodeJS.Timeout | undefined
+    const deadline = new Promise<false>((resolve) => {
+      timer = this.setTimer(() => {
+        overdue = true
+        resolve(false)
+      }, STICKER_WAIT_MS)
+    })
+    try {
+      return await Promise.race([send, deadline])
+    } finally {
+      if (timer !== undefined) this.clearTimer(timer)
+    }
+  }
+
+  private async sendSticker(
+    line: Line, asset: StickerAsset, current: () => boolean, target: Pair,
+  ): Promise<boolean> {
+    if (this.api.sendSticker === undefined) return false
+    const fileId = asset.fileId
+    const startedAt = this.now()
+    this.stickerTriedAtMs = startedAt
+    this.lineCalls.push(startedAt)
+    if (fileId === undefined) asset.uploading = true
+    try {
+      const sent = await this.api.sendSticker(this.chatId, fileId !== undefined ? { fileId } : asset.file, {
+        background: true,
+        progress: true,
+        disable_notification: true,
+      })
+      const record = this.recordOf(sent.message_id)
+      this.updateRecords((all) => [...all, record])
+      if (sent.file_id === undefined) {
+        this.stickerFailed(asset, 'Telegram did not take the file as a sticker')
+        this.track(this.remove(record))
+      } else {
+        asset.fileId = sent.file_id
+        if (current()) target.sticker = { id: sent.message_id, asset }
+        else this.track(this.remove(record))
+      }
+    } catch (err) {
+      // An initial sticker may yield to a reply and let the phrase make its
+      // own attempt. A replacement keeps the old pair and retries later.
+      if (isProgressBusyError(err) && target === line) {
+        this.uncountCall(startedAt)
+        return false
+      }
+      if (this.callPostponed(line, startedAt, err)) return true
+      // Network exception text can carry a path or address.
+      const e = err as { description?: unknown; code?: unknown; error?: { code?: unknown }; name?: unknown } | null
+      this.stickerFailed(asset, String(e?.description ?? e?.error?.code ?? e?.code ?? e?.name ?? 'unknown error'))
+    } finally {
+      if (fileId === undefined) {
+        asset.uploading = false
+        // The current choice may have been waiting for this upload to finish.
+        if (!current()) this.kick()
+      }
+    }
+    return false
+  }
+
+  private stickerFailed(asset: StickerAsset, reason: string): void {
+    asset.failed = true
+    this.log.warn('live phrase sticker failed, not used until the next start', { reason })
+  }
+
+  private uncountCall(startedAt: number): void {
+    const at = this.lineCalls.lastIndexOf(startedAt)
+    if (at >= 0) this.lineCalls.splice(at, 1)
+  }
+
+  private callPostponed(line: Line, startedAt: number, err: unknown): boolean {
+    if (isProgressBusyError(err) || isFloodGateError(err)) this.uncountCall(startedAt)
+    if (isProgressBusyError(err)) {
+      line.notBeforeMs = this.now() + pauseMs(err.parameters.retry_after)
+      return true
+    }
+    const cls = classifyEditError(err)
+    if (cls.kind !== 'flood') return false
+    this.noteFlood(cls.retryAfterSec)
+    return true
+  }
+
+  private async sendPhrase(view: View, opts: Parameters<LivePhraseApi['sendMessage']>[2]): Promise<number> {
+    const sent = await this.api.sendMessage(this.chatId, view.text, {
+      ...opts,
+      disable_notification: true,
+      skipOutboundStamp: true,
+    })
+    this.updateRecords((all) => [...all, this.recordOf(sent.message_id)])
+    return sent.message_id
   }
 
   private async show(line: Line, view: View): Promise<void> {
@@ -660,16 +1004,9 @@ export class LivePhrase {
     this.lineCalls.push(startedAt)
     try {
       if (line.messageId === undefined) {
-        const sent = await this.api.sendMessage(this.chatId, view.text, {
-          ...opts,
-          disable_notification: true,
-          skipOutboundStamp: true,
-        })
-        line.messageId = sent.message_id
-        const record = this.recordOf(sent.message_id)
-        this.updateRecords((all) => [...all, record])
+        line.messageId = await this.sendPhrase(view, opts)
         // Closed while the send was in flight.
-        if (this.line !== line) this.track(this.remove(record))
+        if (this.line !== line) this.track(this.remove(this.recordOf(line.messageId)))
       } else {
         await this.api.editMessageText(this.chatId, line.messageId, view.text, opts)
       }
@@ -682,20 +1019,8 @@ export class LivePhrase {
   }
 
   private onShowFailed(line: Line, view: View, startedAt: number, err: unknown): void {
-    if (isProgressBusyError(err) || isFloodGateError(err)) {
-      // A local refusal never reached Telegram and is not counted.
-      const at = this.lineCalls.lastIndexOf(startedAt)
-      if (at >= 0) this.lineCalls.splice(at, 1)
-    }
-    if (isProgressBusyError(err)) {
-      line.notBeforeMs = this.now() + pauseMs(err.parameters.retry_after)
-      return
-    }
+    if (this.callPostponed(line, startedAt, err)) return
     const cls = classifyEditError(err)
-    if (cls.kind === 'flood') {
-      this.noteFlood(cls.retryAfterSec)
-      return
-    }
     if (cls.kind === 'benign') {
       this.markShown(line, view)
       return
@@ -710,6 +1035,8 @@ export class LivePhrase {
     line.failures += 1
     line.notBeforeMs = this.now() + EDIT_RETRY_MS
     if (line.messageId === undefined) {
+      // No phrase under it now, so no sticker either, also if the send is retried.
+      this.dropSticker(line)
       // Only a send that provably never left may be made again: any other one
       // may stand in the chat, and a second would leave two lines.
       const refused = typeof code === 'number' && code >= 400 && code < 500
@@ -723,7 +1050,10 @@ export class LivePhrase {
     } else {
       // The owner deleted the line: it is not brought back for this question.
       line.dead = cls.kind === 'message_gone' || cls.kind === 'forbidden' || line.failures >= MAX_LINE_FAILURES
-      if (cls.kind === 'message_gone') this.forget(this.recordOf(line.messageId))
+      if (cls.kind === 'message_gone') {
+        this.forget(this.recordOf(line.messageId))
+        this.dropSticker(line)
+      }
     }
     this.warn('live phrase call failed (ignored)', err)
   }

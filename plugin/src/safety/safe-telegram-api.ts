@@ -7,8 +7,9 @@
 //      body is invalid Telegram HTML, we downgrade by removing parse_mode
 //      and shipping the body as plain text. Telegram will accept it.
 //
-// Methods that don't accept user text (sendDocument, sendPhoto, downloadFile,
-// setMessageReaction, deleteMessage, sendChatAction) are forwarded verbatim.
+// Methods that don't accept user text (sendDocument, sendPhoto, sendSticker,
+// downloadFile, setMessageReaction, deleteMessage, sendChatAction) are forwarded
+// verbatim.
 // Captions on document/photo sends DO contain user text — Phase A1 keeps the
 // scope tight to text-only methods; PR-A2 can extend to captions if needed
 // (most callers route formatted text through sendMessage with attachment
@@ -334,6 +335,8 @@ export function createSafeTelegramApi(
     async sendChatAction(chatId: string, action: ChatAction): Promise<void> {
       return raw.sendChatAction(chatId, action)
     },
+
+    ...(raw.sendSticker !== undefined ? { sendSticker: raw.sendSticker.bind(raw) } : {}),
 
     async sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }> {
       // Caption is plain text on Telegram unless parse_mode is set on the

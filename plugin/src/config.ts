@@ -46,12 +46,55 @@ function isOneEmoji(text: string): boolean {
 // One state of the live phrase line. Everything is optional: a missing phrase
 // is the Russian default, a missing id means the phrase stands without an icon.
 // The id has 19 digits, more than a JSON number holds, hence a string.
+const PhraseTextSchema = z.string().trim().min(1).max(64).regex(/^[^\r\n]*$/, 'live_phrase: a phrase is one line')
+const PhraseIconSchema = z.string().regex(/^\d{1,32}$/, 'live_phrase: an icon id is a string of digits, in quotes')
+// The ordinary emoji the icon is attached to (the Bot API wants one).
+const PhraseFallbackSchema = z.string().max(32).refine(isOneEmoji, 'live_phrase: fallback is one emoji and nothing else')
 const LivePhraseStateSchema = z.object({
-  phrase: z.string().trim().min(1).max(64).regex(/^[^\r\n]*$/, 'live_phrase: a phrase is one line').optional(),
-  custom_emoji_id: z.string().regex(/^\d{1,32}$/, 'live_phrase: custom_emoji_id is a string of digits, in quotes').optional(),
-  // The ordinary emoji the icon is attached to (the Bot API wants one).
-  fallback: z.string().max(32).refine(isOneEmoji, 'live_phrase: fallback is one emoji and nothing else').optional(),
+  phrase: PhraseTextSchema.optional(),
+  custom_emoji_id: PhraseIconSchema.optional(),
+  fallback: PhraseFallbackSchema.optional(),
 }).optional()
+
+const TopicToolSchema = z.string().min(1).max(128).regex(/^(?:\*[^\s*]+|[^\s*]+\*?)$/)
+const TopicExtensionSchema = z.string().regex(/^\.?[\p{L}\p{N}_+-]{1,32}$/u)
+  .transform((extension) => extension.replace(/^\./, '').toLowerCase())
+const LivePhraseTopicSchema = z.object({
+  name: z.string().trim().min(1).max(64).regex(/^[^\r\n]+$/),
+  phrase: PhraseTextSchema,
+  sticker: z.string().min(1).optional(),
+  fallback: PhraseFallbackSchema.optional(),
+  icon: PhraseIconSchema.optional(),
+  tools: z.array(TopicToolSchema).optional(),
+  files: z.array(TopicExtensionSchema).optional(),
+  commands: z.array(z.string().min(1).max(128).regex(/^[^\s]+$/)).optional(),
+})
+export type LivePhraseTopic = z.infer<typeof LivePhraseTopicSchema>
+
+const MAX_PHRASE_TOPICS = 32
+
+export function parseLivePhraseTopics(value: unknown, warn?: (reason: string) => void): LivePhraseTopic[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    warn?.('expected an ordered list')
+    return []
+  }
+  if (value.length > MAX_PHRASE_TOPICS) warn?.(`only the first ${MAX_PHRASE_TOPICS} entries are considered`)
+  const names = new Set<string>()
+  return value.slice(0, MAX_PHRASE_TOPICS).flatMap((entry, index) => {
+    const parsed = LivePhraseTopicSchema.safeParse(entry)
+    if (!parsed.success) {
+      warn?.(`entry ${index + 1} has an invalid ${parsed.error.issues[0]?.path[0] ?? 'value'}`)
+      return []
+    }
+    if (names.has(parsed.data.name)) {
+      warn?.(`entry ${index + 1} has a duplicate name`)
+      return []
+    }
+    names.add(parsed.data.name)
+    return [parsed.data]
+  })
+}
 
 const LocalVoiceArgSchema = z.string().refine((arg) => !arg.includes('\0'), 'argument contains a NUL byte')
 
@@ -531,11 +574,20 @@ export const AppConfigSchema = z.object({
   //     the number of edits in the last hour (flood control).
   //   ttl_ms: a line with no event for this long is removed.
   //   typing: also show «печатает…» under the bot's name while the turn works.
+  //   sticker: absolute path of a .tgs, .webp or .webm file, shown above the
+  //     phrase when Telegram does not let the bot send custom emoji. The file
+  //     is checked at start; a value that cannot be used is warned about and
+  //     ignored, hence the catch.
   live_phrase: z.object({
     enabled: z.boolean().default(false),
     typing: z.boolean().default(true),
     min_edit_interval_ms: z.number().int().min(2000).default(2000),
     ttl_ms: z.number().int().min(10_000).default(600_000),
+    sticker: z.string().optional().catch(''),
+    topics: z.unknown().transform((value) =>
+      parseLivePhraseTopics(value, (reason) => console.warn(`live_phrase.topics: ${reason}`))),
+    topic_hold_ms: z.number().int().nonnegative().max(60_000).catch(2500),
+    topic_min_gap_ms: z.number().int().nonnegative().max(600_000).catch(8000),
     states: z.object({
       thinking: LivePhraseStateSchema,
       reading: LivePhraseStateSchema,

@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { buildHookRequest } from '../../scripts/post-hook.js'
+import { toLookupEvent } from '../../src/hooks/claude-events.js'
+import { ClaudeLookupHookSchema } from '../../src/schemas.js'
 
 const TOKEN = 'unit-test-token'
 
@@ -62,7 +64,7 @@ describe('buildHookRequest', () => {
   })
 
   test('a lookup of a live feeder: the event, the tool and ids, nothing of the payload', () => {
-    const lookup = (tool: string, source?: string): Record<string, unknown> => {
+    const lookup = (tool: string, source?: string, hookEvent = 'PostToolUse'): Record<string, unknown> => {
       const result = buildHookRequest({
         env: {
           TELEGRAM_HOOK_CHAT_ID: '1',
@@ -73,7 +75,7 @@ describe('buildHookRequest', () => {
         },
         hook: {
           ...baseHook(),
-          hook_event_name: 'PostToolUse',
+          hook_event_name: hookEvent,
           prompt_id: 'turn-1',
           agent_id: 'a1',
           tool_name: tool,
@@ -99,6 +101,19 @@ describe('buildHookRequest', () => {
         tool_use_id: 'toolu_1',
       })
     }
+    const read = lookup('Read', 'live', 'PreToolUse')
+    expect(read).toEqual({
+      ...lookup('Read', 'live'), hook_event_name: 'PreToolUse', file_extension: 'md',
+    })
+    expect(toLookupEvent(ClaudeLookupHookSchema.parse(read))).toMatchObject({
+      kind: 'tool_start', toolName: 'Read', fileExtension: 'md', toolInput: {},
+    })
+    expect(lookup('Grep', 'live', 'PreToolUse')).not.toHaveProperty('file_extension')
+    expect(lookup('CustomTool', 'live', 'PreToolUse')).not.toHaveProperty('tool_input')
+    const failed = lookup('Bash', 'live', 'PostToolUseFailure')
+    expect(toLookupEvent(ClaudeLookupHookSchema.parse(failed))).toMatchObject({
+      kind: 'tool_end', toolName: 'Bash', toolInput: {},
+    })
     // Everything else goes as before.
     expect(lookup('Bash', 'live')).toHaveProperty('tool_input')
     expect(lookup('Read')).toHaveProperty('tool_input')

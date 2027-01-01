@@ -31,6 +31,8 @@ export interface ToolStartEvent {
   readonly kind: 'tool_start'
   readonly toolName: string
   readonly toolInput: Record<string, unknown>
+  /** The reduced Read hook exposes only this part of the path. */
+  readonly fileExtension?: string
   readonly toolUseId: string
   readonly chatId?: string
   // The Claude Code session the hook fired in. Only the live phrase reads it.
@@ -249,12 +251,15 @@ export function toActivityEvent(payload: ClaudeHookPayload): ActivityStatusEvent
   }
 }
 
-/** The same event for a lookup, whose feeder sends no input and no result. */
+/** The event for a lookup whose feeder sends no full input or result. */
 export function toLookupEvent(hook: ClaudeLookupHook): ToolStartEvent | ToolEndEvent {
   return {
     kind: hook.hook_event_name === 'PreToolUse' ? 'tool_start' : 'tool_end',
     toolName: hook.tool_name,
     toolInput: {},
+    ...(hook.hook_event_name === 'PreToolUse' && hook.file_extension !== undefined
+      ? { fileExtension: hook.file_extension }
+      : {}),
     toolUseId: hook.tool_use_id,
     chatId: hook.chatId,
     sessionId: hook.session_id,

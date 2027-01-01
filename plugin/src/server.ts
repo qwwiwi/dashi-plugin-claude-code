@@ -848,7 +848,7 @@ const toolDeps: ToolDeps = {
 }
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: listTools(),
+  tools: listTools(config),
 }))
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req): Promise<ServerResult> => {

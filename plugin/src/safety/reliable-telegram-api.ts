@@ -58,7 +58,7 @@
 //
 // ISOLATION: pass-through methods that never carry an owner reply
 // (setMessageReaction / sendChatAction / deleteMessage / downloadFile /
-// answerGuestQuery) are forwarded verbatim — no retry, no dead-letter — so
+// answerGuestQuery / sendSticker) are forwarded verbatim — no retry, no dead-letter — so
 // this layer only governs primary delivery and never changes their semantics.
 //
 // Test seams: `now` and `sleep` replace the clock + setTimeout so the retry
@@ -538,6 +538,9 @@ export function createReliableTelegramApi(
     },
 
     // ─── pass-through (never carry an owner reply) ───────────────────────
+    // A sticker is decoration of the live phrase: one attempt, no dead letter,
+    // and it does not count as «the owner heard from us».
+    ...(raw.sendSticker !== undefined ? { sendSticker: raw.sendSticker.bind(raw) } : {}),
     async setMessageReaction(chatId, messageId, emoji): Promise<void> {
       return raw.setMessageReaction(chatId, messageId, emoji)
     },
