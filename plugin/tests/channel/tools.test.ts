@@ -231,7 +231,7 @@ describe('callTool', () => {
     const deps = makeDeps({
       telegramApi: makeStubApi({
         sendMessage: async (_chatId, _text, opts) =>
-          opts.keepOnFlood === true ? { message_id: 0, held_s: 6775 } : { message_id: 1 },
+          opts.keepOnFlood === 'reply' ? { message_id: 0, held_s: 6775 } : { message_id: 1 },
       }),
     })
     for (const format of ['html', 'text']) {

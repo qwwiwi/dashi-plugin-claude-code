@@ -407,7 +407,7 @@ if (!(await acquireTokenLock(statePaths, 5_000, log))) {
     redactToken(
       `telegram channel: another instance running, ${description} holds bot.pid at ${statePaths.pid}\n` +
         `  refusing to start a second consumer (Telegram would 409 anyway)\n` +
-        `  if you believe this is a stale lock, stop the holder manually or remove the file\n`,
+        `  stop that process and start again: its lock is freed when it exits\n`,
       crashSecrets,
     ),
   )
@@ -475,7 +475,7 @@ const heldOutbox = new HeldOutbox({
   log,
   botId,
   bans: floodBans,
-  isAllowed: (chatId) => isAnswerableChat(chatId, config, multichatPolicy),
+  isAllowed: (chatId, route) => isAnswerableChat(chatId, route, config, multichatPolicy),
   redact: (text) => redactSecrets(text, apiSecrets),
 })
 const telegramApi = createReliableTelegramApi(safeTelegramApi, log, {
@@ -1318,7 +1318,7 @@ if (
         // router never edits or deletes messages.
         // keepOnFlood: these are answers, they wait out a flood ban on disk.
         sendMessage: (chatId, text, opts) =>
-          telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: true }),
+          telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: 'outbox' }),
         // Wave 3: rich delivery for group answers. Goes through the same
         // safe-wrapped instance, so redaction + the session latch apply
         // exactly as they do on the DM path.
@@ -1339,9 +1339,9 @@ if (
         // Outbox attachments — the safe-wrapped API holds the token; the
         // router validates each path before calling this.
         sendDocument: (chatId, filePath, opts) =>
-          telegramApi.sendDocument(chatId, filePath, { ...opts, keepOnFlood: true }),
+          telegramApi.sendDocument(chatId, filePath, { ...opts, keepOnFlood: 'outbox' }),
         sendPhoto: (chatId, filePath, opts) =>
-          telegramApi.sendPhoto(chatId, filePath, { ...opts, keepOnFlood: true }),
+          telegramApi.sendPhoto(chatId, filePath, { ...opts, keepOnFlood: 'outbox' }),
       },
       logger: log,
       redact: (text) => redactSecrets(text, apiSecrets),
@@ -1737,7 +1737,7 @@ try {
     // telegramApi so the fallback shares the per-chat rate budget. Drops the
     // returned message_id (the route only needs Promise<void>).
     sendMessage: (chatId, text, opts) =>
-      telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: true }).then(() => undefined),
+      telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: 'fallback' }).then(() => undefined),
     redact: (text) => redactSecrets(text, apiSecrets),
     // Permission gate (2026-06-09): interactive confirm relay + Allow/Deny UI.
     // The route gates on config.permission_gate.enabled internally.

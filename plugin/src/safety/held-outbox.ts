@@ -15,15 +15,18 @@
 //     disk cannot strand it.
 //   * n > 0: the message may be on the screen already (the process was killed
 //     or the answer to the call was lost). It is sent once more with a mark,
-//     because nobody is there any more to decide; n = 2 is given up.
+//     because nobody is there any more to decide; n = 2 is given up. A text so
+//     long that the mark would exceed Telegram's limit is repeated without it:
+//     better whole than cut.
 //   * Nothing of a chat is sent before its ban has ended (flood-bans.ts), and a
 //     new reply queues behind the ones that wait.
 //   * A message goes out only from the bot it was written for and to a chat
-//     that is allowed at that moment. Otherwise it stays on disk unsent until a
-//     start at which both are true.
+//     that the route which accepted it may write to at that moment. Otherwise it
+//     stays on disk unsent until a start at which both are true; each process
+//     that refuses the chat writes one dead letter about it.
 //   * Given up: a dead letter, and the file stays as `.dead` with its text.
-//     Whatever cannot be sent is removed after KEEP_UNSENT_MS, but never a
-//     record that the disk did not let us read.
+//     Whatever cannot be sent is removed after KEEP_UNSENT_MS, at a start and
+//     once a day, but never a record that the disk did not let us read.
 //   * The queue is limited. When it is full or the disk fails, `hold` returns
 //     null and the send fails loudly, as it does without the queue.
 
@@ -42,6 +45,8 @@ import { basename, join } from 'node:path'
 
 import { z } from 'zod'
 
+import type { AnswerRoute } from '../channel/tools.js'
+import { TELEGRAM_MAX_MESSAGE } from '../format/chunk.js'
 import { htmlChunkToPlain } from '../format/guest-layout.js'
 import type { Logger } from '../log.js'
 import { writeFileAtomic } from '../state/store.js'
@@ -55,15 +60,19 @@ const MARGIN_MS = 1000
 // The wait after a network or disk failure.
 const RETRY_MS = 30_000
 const MAX_SENDS = 2
-const KEEP_UNSENT_MS = 30 * 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+const KEEP_UNSENT_MS = 30 * DAY_MS
 // The longest delay setTimeout takes; a longer one would fire at once.
 const MAX_TIMER_MS = 2 ** 31 - 1
 const REPEAT_MARK = 'Возможный повтор:\n'
+const CAPTION_MAX = 1024
 
 const RecordSchema = z.object({
   version: z.literal(1),
   botId: z.string(),
   kind: z.enum(['message', 'document', 'photo']),
+  /** Who accepted it: the gate of this route is asked again before the send. */
+  route: z.enum(['reply', 'fallback', 'outbox']),
   chatId: z.string().min(1),
   /** Body of a message, caption of a file. */
   text: z.string(),
@@ -78,7 +87,7 @@ type HeldRecord = z.infer<typeof RecordSchema>
 /** What `hold` takes: a send as its caller made it. */
 export type HeldItem = Pick<
   HeldRecord,
-  'kind' | 'chatId' | 'text' | 'parseMode' | 'replyTo' | 'silent'
+  'kind' | 'route' | 'chatId' | 'text' | 'parseMode' | 'replyTo' | 'silent'
 > & { filePath?: string }
 
 export interface HeldOutboxOptions {
@@ -88,8 +97,8 @@ export interface HeldOutboxOptions {
   redact: (text: string) => string
   botId: string
   bans: FloodBans
-  /** May this bot write to the chat now? */
-  isAllowed: (chatId: string) => boolean
+  /** May this route write to the chat now? */
+  isAllowed: (chatId: string, route: AnswerRoute) => boolean
   maxItems?: number
   maxFileBytes?: number
   now?: () => number
@@ -99,7 +108,7 @@ export interface HeldOutboxOptions {
 
 export interface HeldOutboxSender {
   deliver(item: HeldItem): Promise<void>
-  /** The message is given up for good. */
+  /** Not delivered, and not tried again by this process: a dead letter. */
   giveUp(item: HeldItem, err: unknown, errorClass: OutboundErrorClass): void
 }
 
@@ -127,6 +136,7 @@ export class HeldOutbox {
   private readonly inFlight = new Set<Promise<void>>()
   private sender: HeldOutboxSender | null = null
   private stopped = false
+  private sweepTimer: NodeJS.Timeout | null = null
   private seq = 0
   private lastMs = 0
 
@@ -144,13 +154,25 @@ export class HeldOutbox {
   /** Read what an earlier process left and begin to send. */
   start(sender: HeldOutboxSender): void {
     this.sender = sender
-    this.load()
+    this.scan(true)
     for (const chatId of this.chats.keys()) this.arm(chatId)
+    this.armSweep()
+  }
+
+  private armSweep(): void {
+    this.sweepTimer = this.o.setTimer(() => {
+      this.scan(false)
+      this.armSweep()
+    }, DAY_MS)
+    // Not a reason to keep the process alive.
+    this.sweepTimer.unref?.()
   }
 
   /** No more sends; resolves when the one in flight is settled. */
   async stop(): Promise<void> {
     this.stopped = true
+    if (this.sweepTimer !== null) this.o.clearTimer(this.sweepTimer)
+    this.sweepTimer = null
     for (const q of this.chats.values()) {
       if (q.timer !== null) this.o.clearTimer(q.timer)
       q.timer = null
@@ -224,7 +246,11 @@ export class HeldOutbox {
     this.chats.set(chatId, queue)
   }
 
-  private load(): void {
+  /**
+   * At a start: queue what an earlier process left. Then, as once a day, remove
+   * what is too old and cannot be sent.
+   */
+  private scan(atStart: boolean): void {
     const { dir, log, now } = this.o
     let names: string[]
     try {
@@ -236,8 +262,8 @@ export class HeldOutbox {
       }
       return
     }
-    // Not to be removed: queued, or nobody knows what it holds.
-    const kept = new Set<string>()
+    // Not to be removed: queued, still sendable, or nobody knows what it holds.
+    const kept = new Set([...this.chats.values()].flatMap((q) => q.entries.map((e) => e.id)))
     const old: Array<[id: string, file: string]> = []
     for (const file of names) {
       const m = /^((\d+)-\d+)(?:\.(\d)\.json)?/.exec(file)
@@ -246,17 +272,19 @@ export class HeldOutbox {
       const writtenAt = Number(m[2])
       // A new message sorts after every old one.
       this.lastMs = Math.max(this.lastMs, writtenAt + 1)
-      const entry = m[3] !== undefined ? this.read(id, file, Number(m[3])) : null
+      const tooOld = now() - writtenAt > KEEP_UNSENT_MS
+      if (kept.has(id) || (!atStart && !tooOld)) continue
+      const entry = m[3] !== undefined ? this.read(id, file, Number(m[3]), atStart) : null
       if (entry !== null) {
-        if (entry !== 'unreadable') this.add(entry)
+        if (atStart && entry !== 'unreadable') this.add(entry)
         kept.add(id)
-      } else if (now() - writtenAt > KEEP_UNSENT_MS) old.push([id, file])
+      } else if (tooOld) old.push([id, file])
     }
     for (const [id, file] of old) if (!kept.has(id)) this.remove(id, file)
   }
 
   /** A record that can be sent, or null. */
-  private read(id: string, file: string, sends: number): Entry | 'unreadable' | null {
+  private read(id: string, file: string, sends: number, report: boolean): Entry | 'unreadable' | null {
     const { log } = this.o
     let text: string
     try {
@@ -274,7 +302,14 @@ export class HeldOutbox {
       this.rename(file, `${id}.broken`)
       return null
     }
-    if (!this.sendable(record)) return null
+    if (record.botId !== this.o.botId) {
+      log.warn('held outbox: kept message belongs to another bot, it stays on disk', { chat_id: record.chatId })
+      return null
+    }
+    if (!this.o.isAllowed(record.chatId, record.route)) {
+      if (report) this.refuse(this.item(id, record))
+      return null
+    }
     let fileBytes = 0
     try {
       if (record.fileName !== undefined) fileBytes = statSync(join(this.path(id), record.fileName)).size
@@ -284,13 +319,24 @@ export class HeldOutbox {
     return { id, file, sends, record, fileBytes }
   }
 
-  private sendable({ botId, chatId }: HeldRecord): boolean {
-    if (botId === this.o.botId && this.o.isAllowed(chatId)) return true
-    this.o.log.warn('held outbox: kept message not sent, it stays on disk', {
-      chat_id: chatId,
-      reason: botId === this.o.botId ? 'the chat is not allowed' : 'it belongs to another bot',
-    })
-    return false
+  /** The chat is closed to the route of this message. Its file stays. */
+  private refuse(item: HeldItem): void {
+    const reason = `chat ${item.chatId} is not allowed for the route '${item.route}', the message stays on disk`
+    this.o.log.warn('held outbox: kept message not sent', { chat_id: item.chatId, reason })
+    this.sender?.giveUp(item, new Error(reason), 'refused')
+  }
+
+  private item(id: string, record: HeldRecord): HeldItem {
+    return {
+      kind: record.kind,
+      route: record.route,
+      chatId: record.chatId,
+      text: record.text,
+      parseMode: record.parseMode,
+      replyTo: record.replyTo,
+      silent: record.silent,
+      ...(record.fileName !== undefined ? { filePath: join(this.path(id), record.fileName) } : {}),
+    }
   }
 
   // Everything new in a chat counts as `send` for Telegram's limits.
@@ -335,16 +381,13 @@ export class HeldOutbox {
   /** One send. True when the message leaves the queue. */
   private async attempt(queue: ChatQueue, entry: Entry, sender: HeldOutboxSender): Promise<boolean> {
     const { record, id } = entry
-    if (!this.sendable(record)) return true
-    const item: HeldItem = {
-      kind: record.kind,
-      chatId: record.chatId,
-      text: (entry.sends > 0 ? REPEAT_MARK : '') + record.text,
-      parseMode: record.parseMode,
-      replyTo: record.replyTo,
-      silent: record.silent,
-      ...(record.fileName !== undefined ? { filePath: join(this.path(id), record.fileName) } : {}),
+    const item = this.item(id, record)
+    if (!this.o.isAllowed(record.chatId, record.route)) {
+      this.refuse(item)
+      return true
     }
+    const limit = record.kind === 'message' ? TELEGRAM_MAX_MESSAGE : CAPTION_MAX
+    if (entry.sends > 0 && REPEAT_MARK.length + item.text.length <= limit) item.text = REPEAT_MARK + item.text
     const giveUp = (err: unknown, errorClass: OutboundErrorClass): true => {
       sender.giveUp(item, err, errorClass)
       this.rename(entry.file, `${id}.dead`)

@@ -30,6 +30,13 @@ function readJson(): Record<string, unknown> {
   return JSON.parse(readFileSync(settings, 'utf8')) as Record<string, unknown>
 }
 
+// A state folder of our own: without one the installer reads the config of the
+// real agent of this host, and its live message adds feeders.
+function hostFreeEnv(): NodeJS.ProcessEnv {
+  const { TELEGRAM_CONFIG_FILE: _host, ...env } = process.env
+  return { ...env, TELEGRAM_STATE_DIR: join(tmp, 'state') }
+}
+
 function runInstall(
   extraArgs: string[] = [],
   extraEnv: Record<string, string> = {},
@@ -50,7 +57,7 @@ function runInstall(
       '--agent-id', 'dashi-channel',
       ...extraArgs,
     ],
-    { encoding: 'utf8', env: { ...process.env, PATH: pathPrefix, ...extraEnv } },
+    { encoding: 'utf8', env: { ...hostFreeEnv(), PATH: pathPrefix, ...extraEnv } },
   )
   return { code: r.status ?? -1, stderr: r.stderr }
 }
@@ -109,7 +116,7 @@ describe('install-hooks.sh — URL validation (L3)', () => {
         '--webhook-url', badUrl,
         '--agent-id', 'dashi-channel',
       ],
-      { encoding: 'utf8', env: { ...process.env, PATH: pathPrefix } },
+      { encoding: 'utf8', env: { ...hostFreeEnv(), PATH: pathPrefix } },
     )
     return { code: r.status ?? -1, stderr: r.stderr }
   }

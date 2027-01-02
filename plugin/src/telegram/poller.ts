@@ -340,7 +340,11 @@ export function takeSystemLock(pidFile: string, lock: typeof lockFile = lockFile
   } catch {
     // No proof against the lock: somebody holds it.
   } finally {
-    rmSync(probe, { force: true })
+    try {
+      rmSync(probe, { force: true })
+    } catch {
+      // An empty file stays behind; the answer about the lock stands.
+    }
   }
   return { state: 'busy' }
 }

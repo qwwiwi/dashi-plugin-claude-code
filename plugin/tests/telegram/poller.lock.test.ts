@@ -359,4 +359,16 @@ describe('tokenLock: the lock of the operating system', () => {
       await child.exited
     }
   })
+
+  test('a probe that cannot be removed does not change the answer', () => {
+    // rmSync without `recursive` throws on a folder, as it would with EACCES.
+    const stuck = (second: 'busy' | Error) => (file: string): 'busy' => {
+      if (file.endsWith('.lock')) return 'busy'
+      mkdirSync(file, { recursive: true })
+      if (second !== 'busy') throw second
+      return second
+    }
+    expect(takeSystemLock(paths.pid, stuck('busy'))).toMatchObject({ state: 'unavailable' })
+    expect(takeSystemLock(paths.pid, stuck(new Error('EACCES')))).toEqual({ state: 'busy' })
+  })
 })

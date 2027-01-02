@@ -166,10 +166,13 @@ describe('install-hooks.sh --permission-request', () => {
 
   function run(extra: string[]): number {
     const bunBin = process.env.BUN_INSTALL_BIN ?? join(process.env.HOME ?? '', '.bun', 'bin')
+    // A state folder of our own: without one the installer reads the config of
+    // the real agent of this host, and its live message adds feeders.
+    const { TELEGRAM_CONFIG_FILE: _host, ...env } = process.env
     const r = spawnSync(
       'bash',
       [INSTALL_SH, '--settings', settings, '--chat-id', '111222333', '--webhook-url', 'http://127.0.0.1:8093/hooks/agent', ...extra],
-      { encoding: 'utf8', env: { ...process.env, PATH: `${bunBin}:${process.env.PATH ?? ''}` } },
+      { encoding: 'utf8', env: { ...env, TELEGRAM_STATE_DIR: join(tmp, 'state'), PATH: `${bunBin}:${process.env.PATH ?? ''}` } },
     )
     return r.status ?? -1
   }

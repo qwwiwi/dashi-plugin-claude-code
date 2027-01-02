@@ -20,7 +20,9 @@
 // is responsible for logging at debug level so authorized-only inboxes
 // don't get spammed by injection attempts.
 import type { MultichatPolicy } from '../chats/policy-loader.js'
+import type { AnswerRoute } from '../channel/tools.js'
 import type { AppConfig } from '../config.js'
+import { chatIdAllowed } from '../webhook/routes/shared.js'
 
 export type GateDropReason =
   | 'not_dm'
@@ -160,8 +162,20 @@ export function assertAllowedChat(
   }
 }
 
-/** May a kept answer still go to this chat? The gate of the live `reply` tool, asked again. */
-export function isAnswerableChat(chatId: string, config: AppConfig, policy?: MultichatPolicy): boolean {
+/**
+ * May a kept answer still go to this chat? The live gate of the route that
+ * accepted it, asked again: they differ. With multichat on, the reply tool obeys
+ * the policy alone, the fallback reply obeys the config (a direct chat need not
+ * be in the policy), and the group outbox is read for the chats of the policy.
+ */
+export function isAnswerableChat(
+  chatId: string,
+  route: AnswerRoute,
+  config: AppConfig,
+  policy?: MultichatPolicy,
+): boolean {
+  if (route === 'fallback') return chatIdAllowed(config, chatId)
+  if (route === 'outbox') return policy?.allowlist.chats.includes(chatId) === true
   try {
     assertAllowedChat(chatId, config, policy)
     return true

@@ -13,7 +13,7 @@ Versions before 1.0.0 were not tracked — the project shipped ~60 merged PRs
 between 2026-05-14 and 2026-06-14 without a version discipline. 1.0.0
 retroactively marks the state of `main` on 2026-06-14.
 
-## [Unreleased]
+## [1.11.0] — 2027-01-02
 
 ### Added
 - Answers survive a flood ban (#123). When Telegram answers 429 with a long
@@ -24,12 +24,16 @@ retroactively marks the state of `main` on 2026-06-14.
   files private; the queue holds up to 500 messages and 200 MB of attachments,
   beyond that a send fails as before, and it never overtakes the answers that
   wait. A message that may have been delivered already is repeated once with the
-  line «Возможный повтор:», never a second time. A kept answer goes only from the
-  bot it was written for and only to a chat that the reply tool may write to at
-  that moment (with multichat on, the policy decides); otherwise it stays on
-  disk, unsent. What could not be delivered keeps its text there as `.dead`.
-  Everything unsent is removed after 30 days, except a record that could not be
-  read.
+  line «Возможный повтор:» (left out when the text has no room for it), never a
+  second time. A kept answer goes only from the bot it was written for and only to
+  a chat that its sender may write to at that moment: the reply tool and group
+  answers obey the policy when multichat is on, the fallback reply obeys
+  `allowed_chat_ids`. Otherwise it stays on disk, unsent. What could not be
+  delivered keeps its text there as `.dead`. Everything unsent is removed after 30
+  days, at a start and once a day, except a record that could not be read.
+- Dead letters of kept answers: the method is `held:message`, `held:document` or
+  `held:photo`, and the new class `refused` marks an answer that Telegram turned
+  down or whose chat is no longer allowed.
 
 ### Changed
 
@@ -45,20 +49,27 @@ retroactively marks the state of `main` on 2026-06-14.
   plugin; a number that another program got after a crash or a container restart
   is taken over, with a line in the log. Where the lock cannot be used (read-only
   file, network disk without locks), the plugin warns once and `bot.pid` alone
-  decides, as before.
+  decides, as before. The message of a refused start no longer advises to remove
+  the file.
+- The pause after a 429 is honoured up to 30 days; it used to be cut to 24 hours.
+- An ordinary rich edit (`editRichMessage`) that meets a 429 is tried again after
+  the pause, like a plain edit. Before, it failed at once.
 
 ### Fixed
 - After a 429 of any call, also of the status card, the same method is no longer
   called in that chat until the full `retry_after` has passed: each further send
   used to make one more call into the active ban (#123). A reply waits for the
   end of a pause of up to 60 seconds. The known bans are saved in
-  `flood-bans.json` and survive a restart.
+  `flood-bans.json` and survive a restart. Guest answers are paused per chat of
+  the question, not all together.
 - When a reply of several parts fails in the middle, the reply tool now says which
   parts were sent, which are queued and which are missing. It used to report only
   the error, and the agent sent everything again.
 - The status card and «печатает…» no longer stop after five minutes of one long
   tool run (#119). `status.ttl_ms` now counts from the last sign of life, and a
-  running tool holds it back for up to an hour. After the first minute
+  running tool holds it back for up to an hour. If the end of a tool is never
+  reported (you interrupted it), the card and «печатает…» can stay for that hour
+  too, where it was five minutes. After the first minute
   of a turn the timer refreshes the card every 30 seconds instead of every tick;
   news from the tools still shows within seconds.
 - The context window of Claude Opus 5.x is 1M without the `[1m]` marker (#122).

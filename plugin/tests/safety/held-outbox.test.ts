@@ -9,16 +9,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { SendMessageOpts, TelegramApi } from '../../src/channel/tools.js'
+import type { MultichatPolicy } from '../../src/chats/policy-loader.js'
+import type { AppConfig } from '../../src/config.js'
 import type { Logger } from '../../src/log.js'
 import { HeldOutbox, type HeldOutboxOptions } from '../../src/safety/held-outbox.js'
 import { FloodBans } from '../../src/safety/flood-bans.js'
+import { isAnswerableChat } from '../../src/telegram/gate.js'
 import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-telegram-api.js'
 import { createReliableTelegramApi, type OutboundDeadLetter } from '../../src/safety/reliable-telegram-api.js'
 
 const log = { debug() {}, info() {}, warn() {}, error() {} } as unknown as Logger
 const CHAT = '100'
 const BAN_S = 6775
-const KEEP: SendMessageOpts = { keepOnFlood: true }
+const KEEP: SendMessageOpts = { keepOnFlood: 'reply' }
 
 function tgError(code: number, description: string, retryAfter?: number): Error {
   return Object.assign(new Error(description), {
@@ -212,7 +215,7 @@ describe('a long flood ban', () => {
     writeFileSync(src, 'v1')
     tg.bannedUntil = clock.t + BAN_S * 1000
     await api.sendMessage(CHAT, 'see file', KEEP)
-    await api.sendDocument(CHAT, src, { keepOnFlood: true })
+    await api.sendDocument(CHAT, src, { keepOnFlood: 'reply' })
     writeFileSync(src, 'v2')
     await clock.advance(BAN_S * 1000 + 10_000)
     expect(tg.delivered.map((c) => c.method)).toEqual(['sendMessage', 'sendDocument'])
@@ -350,6 +353,36 @@ describe('the queue on disk', () => {
     await clock.advance(200_000)
     expect(tg.attempts.length).toBe(1)
     expect(files().length).toBe(1)
+    expect(dead).toMatchObject([{ chat_id: CHAT, method: 'held:message', error_class: 'refused' }])
+  })
+
+  test('an answer refused at a start leaves a dead letter too', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await first.api.sendMessage(CHAT, 'a', KEEP)
+    await first.held.stop()
+    boot({ isAllowed: () => false })
+    expect(dead).toMatchObject([{ chat_id: CHAT, error_class: 'refused' }])
+    expect(files().length).toBe(1)
+  })
+
+  test('the gate of the route that accepted the answer decides, also after a restart', async () => {
+    // Multichat: the direct chat is in the config only, the group in the policy.
+    const config = { allowed_chat_ids: [Number(CHAT)] } as unknown as AppConfig
+    const policy = { allowlist: { chats: ['-7'] }, chats: { '-7': {} } } as unknown as MultichatPolicy
+    const gate = { isAllowed: (c: string, r: 'reply' | 'fallback' | 'outbox') => isAnswerableChat(c, r, config, policy) }
+    const first = boot(gate)
+    tg.bannedUntil = clock.t + 120_000
+    await first.api.sendMessage(CHAT, 'tool, revoked', { keepOnFlood: 'reply' })
+    await first.api.sendMessage(CHAT, 'fallback', { keepOnFlood: 'fallback' })
+    await first.api.sendMessage('-7', 'group', { keepOnFlood: 'outbox' })
+    await first.held.stop()
+    clock.kill()
+    boot(gate)
+    await clock.advance(200_000)
+    expect(texts().sort()).toEqual(['fallback', 'group'])
+    expect(dead.length).toBe(1)
+    expect(files().length).toBe(1)
   })
 
   test('a file that somebody removed does not block the ones behind it', async () => {
@@ -374,12 +407,65 @@ describe('the queue on disk', () => {
     expect(files()).toEqual([])
   })
 
+  test('a process that runs for months removes them too, once a day', async () => {
+    let allowed = true
+    let unrefs = 0
+    const daily = 86_400_000
+    const { api, held } = boot({
+      isAllowed: () => allowed,
+      setTimer: (cb, ms) => {
+        const timer = clock.setTimer(cb, ms)
+        if (ms === daily) Object.assign(timer, { unref: () => (unrefs += 1) })
+        return timer
+      },
+    })
+    expect(unrefs).toBe(1)
+    const src = join(root, 'report.txt')
+    writeFileSync(src, 'v1')
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendDocument(CHAT, src, { keepOnFlood: 'reply' })
+    allowed = false
+    await clock.advance(200_000)
+    // Given up by Telegram: its text is there as .dead.
+    allowed = true
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendMessage(CHAT, 'b', KEEP)
+    tg.next = [tgError(403, 'Forbidden')]
+    await clock.advance(200_000)
+    expect(files().filter((f) => f.endsWith('.dead')).length).toBe(1)
+    const letters = dead.length
+    allowed = false
+    await clock.advance(29 * daily)
+    expect(files().length).toBe(3)
+    await clock.advance(2 * daily)
+    expect(files()).toEqual([])
+    expect(dead.length).toBe(letters)
+    await held.stop()
+    const before = unrefs
+    await clock.advance(3 * daily)
+    expect(unrefs).toBe(before)
+  })
+
+  test('the daily removal leaves alone what waits in the queue', async () => {
+    const { api } = boot()
+    const src = join(root, 'report.txt')
+    writeFileSync(src, 'v1')
+    tg.bannedUntil = clock.t + 29 * 86_400_000
+    await api.sendDocument(CHAT, src, { keepOnFlood: 'reply' })
+    await clock.advance(28 * 86_400_000)
+    tg.bannedUntil = clock.t + 20 * 86_400_000
+    await clock.advance(10 * 86_400_000)
+    expect(files().length).toBe(2)
+    await clock.advance(20 * 86_400_000)
+    expect(tg.delivered.map((c) => c.content)).toEqual(['v1'])
+  })
+
   test('a record that cannot be read is not removed by age, nor is its attachment', async () => {
     const first = boot()
     tg.bannedUntil = clock.t + 100_000
     const file = join(root, 'report.txt')
     writeFileSync(file, 'v1')
-    await first.api.sendDocument(CHAT, file, { keepOnFlood: true })
+    await first.api.sendDocument(CHAT, file, { keepOnFlood: 'reply' })
     await first.held.stop()
     clock.kill()
     clock.t += 31 * 86_400_000
@@ -475,7 +561,7 @@ describe('errors while the queue is sent', () => {
   async function kept(text: string, opts: SendMessageOpts = {}): Promise<void> {
     const { api } = boot()
     tg.bannedUntil = clock.t + 100_000
-    await api.sendMessage(CHAT, text, { ...opts, keepOnFlood: true })
+    await api.sendMessage(CHAT, text, { ...opts, keepOnFlood: 'reply' })
     await api.sendMessage(CHAT, 'next', KEEP)
   }
 
@@ -510,5 +596,29 @@ describe('errors while the queue is sent', () => {
     await clock.advance(300_000)
     expect(tg.attempts.slice(1).map((c) => c.body)).toEqual(['x', 'Возможный повтор:\nx', 'next'])
     expect(dead.length).toBe(1)
+  })
+  test.each([
+    ['message', 4096],
+    ['photo', 1024],
+  ] as const)('the repeat mark never makes a %s longer than Telegram takes', async (kind, limit) => {
+    const { api } = boot()
+    const src = join(root, 'p.png')
+    writeFileSync(src, 'v1')
+    const send = async (text: string): Promise<unknown> =>
+      kind === 'message'
+        ? api.sendMessage(CHAT, text, KEEP)
+        : api.sendPhoto(CHAT, src, { caption: text, keepOnFlood: 'reply' })
+    const mark = 'Возможный повтор:\n'
+    const fits = 'a'.repeat(limit - mark.length)
+    const full = 'b'.repeat(limit)
+    tg.bannedUntil = clock.t + 100_000
+    await send(fits)
+    await send(full)
+    const reset = (): Error => Object.assign(new Error('reset'), { code: 'ECONNRESET' })
+    tg.next = [reset(), undefined, reset()]
+    await clock.advance(300_000)
+    expect(tg.attempts.slice(1).map((c) => (kind === 'message' ? c.body : c.opts.caption)))
+      .toEqual([fits, mark + fits, full, full])
+    expect(dead).toEqual([])
   })
 })

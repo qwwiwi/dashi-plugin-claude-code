@@ -617,7 +617,8 @@ export function createRateLimitedTelegramApi(
       // one-shot by contract — there is never a second send to order after.
       // The 429-retry wrapper still applies (a retry of a FAILED call does
       // not double-answer; Telegram only consumes the query on success).
-      return withRetry('answerGuestQuery', 'guest', () =>
+      // A ban counts for the chat of the query, not for every guest answer.
+      return withRetry('answerGuestQuery', guestOpts.chat_id ?? 'guest', () =>
         raw.answerGuestQuery(guestQueryId, text, guestOpts),
       )
     },

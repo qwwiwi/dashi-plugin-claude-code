@@ -158,6 +158,10 @@ export interface CustomEmojiOpts {
   onDelivered?: (sent: { customEmoji: boolean }) => void
 }
 
+// Who sends an answer. Each has a recipient gate of its own, which is asked
+// again when a kept answer goes out (isAnswerableChat in telegram/gate.ts).
+export type AnswerRoute = 'reply' | 'fallback' | 'outbox'
+
 export interface SendMessageOpts extends CustomEmojiOpts {
   reply_to_message_id?: number
   parse_mode?: 'MarkdownV2' | 'HTML'
@@ -187,9 +191,10 @@ export interface SendMessageOpts extends CustomEmojiOpts {
   once?: boolean
   // An answer the person waits for: when Telegram refuses it with a flood ban,
   // the reliable layer keeps it on disk and sends it after the ban (see
-  // safety/held-outbox.ts). The result then carries `held_s`. Consumed and
-  // STRIPPED there. Not for cards and prompts: hours later they are stale.
-  keepOnFlood?: boolean
+  // safety/held-outbox.ts). The result then carries `held_s`. The value names
+  // the route that accepted the answer. Consumed and STRIPPED there. Not for
+  // cards and prompts: hours later they are stale.
+  keepOnFlood?: AnswerRoute
 }
 
 /** Result of a send that may have been kept for later. */
@@ -243,7 +248,7 @@ export interface SendDocumentOpts {
   reply_to_message_id?: number
   caption?: string
   // See SendMessageOpts.keepOnFlood.
-  keepOnFlood?: boolean
+  keepOnFlood?: AnswerRoute
 }
 
 // Options for the rich-message send. Threading only for M1; M3/M4 extend.
@@ -307,6 +312,10 @@ export interface GuestReplyMarkup {
 }
 
 export interface AnswerGuestQueryOpts {
+  // The chat the query came from: a flood ban is counted per chat. Read by the
+  // rate-limited layer only; the raw adapter builds its params explicitly, so
+  // it never hits the wire.
+  chat_id?: string
   parse_mode?: 'MarkdownV2' | 'HTML'
   // One inline URL button (guest_button) as InlineQueryResultArticle.reply_markup.
   reply_markup?: GuestReplyMarkup
@@ -1139,7 +1148,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // Guest answers never unfurl link previews in a public chat. The
           // optional button was already validated by the schema (before the
           // claim); without guest_button no reply_markup is sent.
-          const noPreview = { link_preview_options: { is_disabled: true } } as const
+          const noPreview = { chat_id: args.chat_id, link_preview_options: { is_disabled: true } } as const
           const guestOpts: AnswerGuestQueryOpts = {
             ...(guestFormat === 'html'
               ? { parse_mode: 'HTML' as const }
@@ -1449,7 +1458,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             const chunks = splitMessage(rendered)
             parts.push(...chunks.map((c) => textPart(htmlChunkToPlain(c))), ...canonicalFiles.map(filePart))
             for (let i = 0; i < chunks.length; i++) {
-              const chunkOpts: SendMessageOpts = { parse_mode: 'HTML', keepOnFlood: true }
+              const chunkOpts: SendMessageOpts = { parse_mode: 'HTML', keepOnFlood: 'reply' }
               if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
               const chunk = chunks[i] as string
               try {
@@ -1464,7 +1473,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                     chunk_index: i,
                     error: err instanceof Error ? err.message : String(err),
                   })
-                  const plainOpts: SendMessageOpts = { keepOnFlood: true }
+                  const plainOpts: SendMessageOpts = { keepOnFlood: 'reply' }
                   if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
                   // A quote cannot exist without markup: send its text, not tags.
                   const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
@@ -1485,7 +1494,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
             const chunks = splitMessage(text)
             parts.push(...chunks.map(textPart), ...canonicalFiles.map(filePart))
             for (let i = 0; i < chunks.length; i++) {
-              const chunkOpts: SendMessageOpts = { keepOnFlood: true }
+              const chunkOpts: SendMessageOpts = { keepOnFlood: 'reply' }
               if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
               if (args.format === 'markdownv2') chunkOpts.parse_mode = 'MarkdownV2'
               const chunk = chunks[i] as string
@@ -1498,7 +1507,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // symlink or relative path inside the workspace becomes the absolute
           // file ultimately handed to grammY's InputFile.
           for (const canonical of canonicalFiles) {
-            const opts: SendDocumentOpts = { keepOnFlood: true }
+            const opts: SendDocumentOpts = { keepOnFlood: 'reply' }
             if (args.reply_to !== undefined) opts.reply_to_message_id = Number(args.reply_to)
             const out = isPhotoExtension(canonical)
               ? await telegramApi.sendPhoto(args.chat_id, canonical, opts)

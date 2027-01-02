@@ -311,6 +311,20 @@ describe('createRateLimitedTelegramApi — global token bucket', () => {
   })
 })
 
+describe('createRateLimitedTelegramApi — guest answers', () => {
+  test('a ban met in one chat does not hold the guest answers of another', async () => {
+    const clock = new FakeClock()
+    const stub = makeStubApi(clock)
+    const api = createRateLimitedTelegramApi(stub.api, stubLog, defaultOpts(clock))
+    stub.queueError('answerGuestQuery', make429Error(600))
+    await expect(api.answerGuestQuery('q1', 'a', { chat_id: '-1' })).rejects.toMatchObject({ error_code: 429 })
+    await api.answerGuestQuery('q2', 'b', { chat_id: '-2' })
+    expect(stub.calls.length).toBe(1)
+    // The banned chat itself is still spared the call.
+    await expect(api.answerGuestQuery('q3', 'c', { chat_id: '-1' })).rejects.toMatchObject({ flood_gate: true })
+  })
+})
+
 describe('createRateLimitedTelegramApi — 429 retry-after', () => {
   test('429 with retry_after triggers single backoff and retries', async () => {
     const clock = new FakeClock()

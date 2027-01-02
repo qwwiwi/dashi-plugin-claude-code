@@ -161,7 +161,7 @@ describe('assertAllowedChat', () => {
   })
 })
 
-describe('isAnswerableChat: a kept answer and the gate of the live reply tool', () => {
+describe('isAnswerableChat: a kept answer and the live gate of its route', () => {
   const policy = {
     allowlist: { chats: ['-100', '-200'] },
     chats: { '-100': {} },
@@ -169,16 +169,29 @@ describe('isAnswerableChat: a kept answer and the gate of the live reply tool', 
   const config = makeConfig({ allowed_chat_ids: ['164795011', '-300'] })
 
   test('without a policy the config decides', () => {
-    expect(isAnswerableChat('164795011', config)).toBe(true)
-    expect(isAnswerableChat('-300', config)).toBe(true)
-    expect(isAnswerableChat('-100', config)).toBe(false)
+    expect(isAnswerableChat('164795011', 'reply', config)).toBe(true)
+    expect(isAnswerableChat('-300', 'reply', config)).toBe(true)
+    expect(isAnswerableChat('-100', 'reply', config)).toBe(false)
   })
 
   test('with a policy it alone decides, also about a direct chat of the config', () => {
-    expect(isAnswerableChat('-100', config, policy)).toBe(true)
-    expect(isAnswerableChat('-200', config, policy)).toBe(false)
-    expect(isAnswerableChat('-300', config, policy)).toBe(false)
-    expect(isAnswerableChat('164795011', config, policy)).toBe(false)
-    expect(isAnswerableChat('999', config, policy)).toBe(false)
+    expect(isAnswerableChat('-100', 'reply', config, policy)).toBe(true)
+    expect(isAnswerableChat('-200', 'reply', config, policy)).toBe(false)
+    expect(isAnswerableChat('-300', 'reply', config, policy)).toBe(false)
+    expect(isAnswerableChat('164795011', 'reply', config, policy)).toBe(false)
+    expect(isAnswerableChat('999', 'reply', config, policy)).toBe(false)
+  })
+
+  test('the fallback reply asks the config, with a policy too', () => {
+    for (const p of [undefined, policy]) {
+      expect(isAnswerableChat('164795011', 'fallback', config, p)).toBe(true)
+      expect(isAnswerableChat('-100', 'fallback', config, p)).toBe(false)
+    }
+  })
+
+  test('the group outbox serves every chat on the list of the policy, and none without one', () => {
+    expect(isAnswerableChat('-200', 'outbox', config, policy)).toBe(true)
+    expect(isAnswerableChat('164795011', 'outbox', config, policy)).toBe(false)
+    expect(isAnswerableChat('-300', 'outbox', config)).toBe(false)
   })
 })

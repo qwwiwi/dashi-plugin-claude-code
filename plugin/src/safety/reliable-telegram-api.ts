@@ -485,9 +485,9 @@ export function createReliableTelegramApi(
     const describe = () => ({ method, chatId, body: filePath })
     const send = (ownsFlood: boolean): Promise<{ message_id: number }> =>
       withRetry(false, () => raw[method](chatId, filePath, rest), describe, ownsFlood)
-    const res: SentMessage = keepOnFlood === true
+    const res: SentMessage = keepOnFlood !== undefined
       ? await sendOrKeep(
-          { kind, chatId, filePath, text: rest.caption ?? '', replyTo: rest.reply_to_message_id },
+          { kind, route: keepOnFlood, chatId, filePath, text: rest.caption ?? '', replyTo: rest.reply_to_message_id },
           describe,
           send,
         )
@@ -535,10 +535,11 @@ export function createReliableTelegramApi(
       const describe = () => ({ method: 'sendMessage', chatId, body: text })
       let res: SentMessage
       if (once === true) res = await send()
-      else if (keepOnFlood === true) {
+      else if (keepOnFlood !== undefined) {
         res = await sendOrKeep(
           {
             kind: 'message',
+            route: keepOnFlood,
             chatId,
             text,
             parseMode: rest.parse_mode,

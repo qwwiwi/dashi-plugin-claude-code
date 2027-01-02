@@ -38,6 +38,16 @@ EXEC_BEFORE_SLEEP_RE = re.compile(
 )
 
 
+# The example is a template: scripts/render-install.ts fills these in.
+PLACEHOLDER_RE = re.compile(r"<(agent|wrapper|plugin-dir|home|path|state-dir)>")
+
+
+def _load_plist_example() -> dict[str, object]:
+    """Parse the template with its placeholders escaped, so they stay readable."""
+    raw = PLIST_EXAMPLE.read_text(encoding="utf-8")
+    return plistlib.loads(PLACEHOLDER_RE.sub(r"&lt;\1&gt;", raw).encode("utf-8"))
+
+
 def _strip_explanatory_text(raw: str) -> str:
     """Remove HTML/shell comments and lines that obviously describe the antipattern
     rather than execute it. Heuristics:
@@ -99,16 +109,14 @@ class LaunchdPlistStructureTest(unittest.TestCase):
     """Verify launchd plist example is valid and uses the wrapper approach."""
 
     def test_plist_example_is_valid_xml(self) -> None:
-        with PLIST_EXAMPLE.open("rb") as fh:
-            data = plistlib.load(fh)
+        data = _load_plist_example()
         self.assertIsInstance(data, dict)
         self.assertIn("Label", data)
         self.assertIn("ProgramArguments", data)
         self.assertIn("WorkingDirectory", data)
 
     def test_plist_program_arguments_invokes_wrapper(self) -> None:
-        with PLIST_EXAMPLE.open("rb") as fh:
-            data = plistlib.load(fh)
+        data = _load_plist_example()
         args = data.get("ProgramArguments")
         self.assertIsInstance(args, list)
         self.assertGreater(len(args), 0)
@@ -124,12 +132,8 @@ class LaunchdPlistStructureTest(unittest.TestCase):
             first,
             "ProgramArguments[0] should be the wrapper script path, not /bin/bash",
         )
-        # Wrapper path should reference launchd-wrapper.sh (allowing any prefix)
-        self.assertIn(
-            "launchd-wrapper.sh",
-            first,
-            f"ProgramArguments[0] should invoke launchd-wrapper.sh, got: {first}",
-        )
+        # The installer puts the path of the rendered launchd-wrapper.sh.example here.
+        self.assertEqual(args, ["<wrapper>"])
 
     def test_plist_keep_alive_is_conditional(self) -> None:
         """KeepAlive must be a dict with SuccessfulExit=false, not bare <true/>.
@@ -142,8 +146,7 @@ class LaunchdPlistStructureTest(unittest.TestCase):
         Crashed=true only fires for signal-deaths (SIGSEGV/SIGABRT), missing
         the case where the wrapper itself detects a dead tmux and exits 1.
         """
-        with PLIST_EXAMPLE.open("rb") as fh:
-            data = plistlib.load(fh)
+        data = _load_plist_example()
         keep_alive = data.get("KeepAlive")
         self.assertIsInstance(
             keep_alive,
@@ -237,21 +240,17 @@ class LaunchdWrapperExampleTest(unittest.TestCase):
             "Wrapper should poll `tmux has-session` to stay supervised by launchd.",
         )
 
-    def test_wrapper_has_expected_shutdown_flag(self) -> None:
+    def test_wrapper_operator_stop_exits_zero(self) -> None:
         """Wrapper must distinguish operator-stop from unexpected tmux death.
 
-        Without an EXPECTED_SHUTDOWN flag, every exit path returns 0 and
-        launchd's SuccessfulExit=false KeepAlive treats unexpected tmux death
-        as a graceful exit — the agent silently stays dead after a claude
-        crash, defeating the supervision setup.
+        Only the trap of an operator stop exits 0; the next test covers the
+        exit 1 of an unexpected death. With SuccessfulExit=false launchd then
+        restarts the agent after a crash and leaves it down after a stop.
         """
         text = WRAPPER_EXAMPLE.read_text(encoding="utf-8")
-        self.assertIn(
-            "EXPECTED_SHUTDOWN",
-            text,
-            "Wrapper must define EXPECTED_SHUTDOWN flag set by trap cleanup, "
-            "so unexpected tmux death can be distinguished from operator stop.",
-        )
+        self.assertRegex(text, r"(?m)^trap cleanup TERM INT$")
+        self.assertRegex(text, r"(?ms)^cleanup\(\) \{$.*?^  exit 0$\n^\}$")
+        self.assertEqual(text.count("exit 0"), 1)
 
     def test_wrapper_exits_nonzero_on_unexpected_death(self) -> None:
         """Wrapper must `exit 1` (not `exit 0`) on unexpected tmux session death.

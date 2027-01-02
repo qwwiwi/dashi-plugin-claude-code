@@ -167,9 +167,18 @@ test('kept answers: one list of bans, this bot, and the recipient gate of the li
   const outbox = source.slice(source.indexOf('new HeldOutbox({'), source.indexOf('const telegramApi = createReliable'))
   expect(outbox).toContain('bans: floodBans')
   expect(outbox).toContain('botId,')
-  expect(outbox).toContain('isAllowed: (chatId) => isAnswerableChat(chatId, config, multichatPolicy)')
+  expect(outbox).toContain('isAllowed: (chatId, route) => isAnswerableChat(chatId, route, config, multichatPolicy)')
+  // Each sender names its route, so that its own gate is asked again.
+  expect([...source.matchAll(/keepOnFlood: '(\w+)'/g)].map((m) => m[1])).toEqual(['outbox', 'outbox', 'outbox', 'fallback'])
   // The list and the queue are read by the holder of the bot only.
   expect(source.indexOf('new FloodBans(')).toBeGreaterThan(source.indexOf('await acquireTokenLock('))
+})
+
+test('a busy lock: the refusal does not advise to delete a file', () => {
+  const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+  const refusal = source.slice(source.indexOf('another instance running'), source.indexOf('process.exit(1)', source.indexOf('another instance running')))
+  expect(refusal).toContain('stop that process')
+  expect(refusal).not.toMatch(/remove|delete/)
 })
 
 describe('update tap in server.ts', () => {

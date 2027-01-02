@@ -634,6 +634,8 @@ describe('reply tool — guest layout (collapsed block, button)', () => {
     expect(call.text).toContain('<b>Подраздел</b>')
     expect(call.opts.parse_mode).toBe('HTML')
     expect(call.opts.link_preview_options).toEqual({ is_disabled: true })
+    // A flood ban met here must not hold the guest answers of other chats.
+    expect(call.opts.chat_id).toBe('-100987')
     expect(call.opts.reply_markup).toBeUndefined()
   })
 
@@ -740,6 +742,8 @@ describe('reply tool — guest layout (collapsed block, button)', () => {
     expect(call.opts.parse_mode).toBeUndefined()
     expect(call.text).not.toContain('<blockquote')
     expect(call.opts.link_preview_options).toEqual({ is_disabled: true })
+    // A flood ban met here must not hold the guest answers of other chats.
+    expect(call.opts.chat_id).toBe('-100987')
   })
 
   test('parse error on wrapped body → plain fallback drops markup too', async () => {
