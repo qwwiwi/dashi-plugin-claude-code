@@ -921,10 +921,66 @@ function flattenIndirection(s: string): string {
   return out
 }
 
+// `echo The operator's words`: one line, one apostrophe inside a word, nothing
+// but words. bash refuses the open quote, so nothing of it can run.
+const PLAIN_ECHO_RE = /^[ \t]*(?:echo|printf)[ \t]+[\w \t.,:!?-]*\w'\w[\w \t.,:!?-]*$/
+// Everything a command may consist of for the proof below. Not in the list, so
+// never proven: globs, braces, `$`, backquotes, backslashes, `<<<`.
+const PLAIN_PART_RE =
+  /[ \t]+|#[^\n]*|<<<|<<-?[ \t]*(?:'\w+'|"\w+"|\w+)(?=[\s;|&<>()]|$)|[\w./:=,@%+~-]+|'[^'\n]*'|"[^"\\\n]*"|[<>&|;()]|\n/y
+
+/**
+ * True only when every quote that does not close is PROVEN to be plain text: in
+ * a comment, in the body of a heredoc that `cat` or `tee` reads, or in the one
+ * shape of `echo` above. The rest must consist of plain words and run no code it
+ * is handed (`bash`, `xargs`, `source`, …). Any doubt → false, the caller asks.
+ * Takes the command as it was typed: a joined line could hide the end of a body.
+ */
+function apostrophesArePlainText(command: string): boolean {
+  if (PLAIN_ECHO_RE.test(command)) return true
+  let rest = ''
+  let heredocs: Array<{ end: string; tabs: boolean }> = []
+  let anyHeredoc = false
+  for (let at = 0; at < command.length; ) {
+    PLAIN_PART_RE.lastIndex = at
+    const part = PLAIN_PART_RE.exec(command)?.[0]
+    if (part === undefined || part === '<<<') return false
+    at += part.length
+    if (part.startsWith('#')) {
+      if (!/(?:^|[\s;|&()])$/.test(rest)) return false // `a#b` is a word
+    } else if (part.startsWith('<<')) {
+      heredocs.push({ end: part.replace(/^<<-?[ \t]*|['"]/g, ''), tabs: part[2] === '-' })
+      anyHeredoc = true
+      rest += ' << '
+    } else if (part === '\n') {
+      for (const { end, tabs } of heredocs) {
+        for (let line: string | undefined; line !== end; ) {
+          if (at >= command.length) return false // no end
+          const eol = command.indexOf('\n', at)
+          line = command.slice(at, eol === -1 ? undefined : eol)
+          at += line.length + 1
+          if (line.endsWith('\\')) return false // may join the next line, or not
+          if (tabs) line = line.replace(/^\t+/, '')
+        }
+      }
+      heredocs = []
+      rest += part
+    } else rest += part
+  }
+  if (heredocs.length > 0) return false
+  return (segmentBashQuoteAware(rest) ?? ['<<']).every((segment) => {
+    const words = tokenizeQuoteAware(segment) ?? []
+    const head = words[0] ?? ''
+    if (words.some((w) => RUNS_GIVEN_CODE.has(w.slice(w.lastIndexOf('/') + 1)))) return false
+    if (words.includes('<<') && head !== 'cat' && head !== 'tee') return false
+    return !(anyHeredoc && head.includes('/')) // `… > run.sh; ./run.sh`
+  })
+}
+
 /** git config/exec surface: value-shape `-c name=value` + long exec flags on the
  *  clean path (position-independent per segment), broad fail-closed under
  *  shell indirection. */
-function gitGlobalDashCSurface(command: string): boolean {
+function gitGlobalDashCSurface(command: string, rawCommand: string): boolean {
   // Shell indirection ($var/$(…)/`…`/wrapper fns) can route argv into git from
   // another segment, and git may be GLUED inside a substitution/assignment
   // (`x=$(git …`, `` `git …` ``) so it isn't even a clean token — positional
@@ -975,10 +1031,12 @@ function gitGlobalDashCSurface(command: string): boolean {
     return /\bgit\b/.test(flat) || /\$'/.test(command)
   }
   const segs = segmentBashQuoteAware(command)
-  // Unbalanced quotes → fail-closed, but only when a git word can be there at
-  // all: an apostrophe in a heredoc body or a comment is not a git surface
-  // (issue #134). Flattened, so a fragmented `g'i't` still counts.
-  if (segs === null) return /\bgit\b/i.test(flattenIndirection(command))
+  // Unbalanced quotes → fail-closed, except when no git word is there
+  // (flattened, so a fragmented `g'i't` still counts) AND the apostrophe is
+  // proven to be plain text (issue #134).
+  if (segs === null) {
+    return /\bgit\b/i.test(flattenIndirection(command)) || !apostrophesArePlainText(rawCommand)
+  }
   return segs.some(segmentGitExecSurface)
 }
 
@@ -1030,7 +1088,7 @@ function gitExecSurface(rawCommand: string): boolean {
   // Position-independent long forms keep their original semantics.
   if (gitLongFormSurface(command)) return true
   // Short `-c` is git's global config option ONLY before the subcommand.
-  return gitGlobalDashCSurface(command)
+  return gitGlobalDashCSurface(command, rawCommand)
 }
 
 // ── systemctl: verb-aware confirm (live FPs 2026-06-10) ─────────────────
@@ -2020,6 +2078,7 @@ const CODE_STRING_FLAG_RE = /^(?:-[A-Za-z]*c|-S|--split-string)$/
 
 // Command words whose quoted arguments are themselves shell code.
 const CODE_RUNNER_HEADS = new Set(['eval', 'ssh', 'su', 'runuser', 'xargs', 'watch', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'parallel', 'flock'])
+const RUNS_GIVEN_CODE = new Set([...CODE_RUNNER_HEADS, 'source', '.'])
 const FORCE_MARKER_RE = /(?:^|[\s=!])(?:-[a-z]{0,16}f[a-z]{0,16}|--force[\w-]{0,32}|--mirror)(?=$|[\s;|&])/i
 const PLUS_REFSPEC_RE = /(?:^|[\s=])\+[\w*/:.@^~-]/
 

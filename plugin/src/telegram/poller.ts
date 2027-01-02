@@ -24,6 +24,7 @@
 //     dead-letter/updates/ and offset advances past the bad update.
 
 import { constants as fsConstants, closeSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from 'fs'
+import { Database } from 'bun:sqlite'
 import type { Bot } from 'grammy'
 import { GrammyError, HttpError } from 'grammy'
 import type { Update } from 'grammy/types'
@@ -140,7 +141,13 @@ const ALLOWED_UPDATES: ReadonlyArray<Exclude<keyof Update, 'update_id'>> = [
 const ALLOWED_WITH_TAP: typeof ALLOWED_UPDATES = [...ALLOWED_UPDATES, 'my_chat_member']
 
 // ─────────────────────────────────────────────────────────────────────
-// Token lock: bot.pid file with PID liveness check.
+// Token lock: a lock of the operating system, and bot.pid that names its holder.
+//
+// The pid file alone is not enough: between the reading of a stale pid and the
+// unlink another process may have taken the lock. So an exclusive SQLite
+// transaction on `bot.pid.lock` comes first: fcntl underneath, freed by the
+// system when the process ends in any way. Bun has no flock of its own. The pid
+// file is written under it; it still keeps out a process of an older version.
 // ─────────────────────────────────────────────────────────────────────
 
 export interface TokenLock {
@@ -285,9 +292,39 @@ export function acquireWithHooks(statePaths: StatePaths, hooks: AcquireHooks): b
   return false
 }
 
+// Kept here for the life of the process: a handle that is garbage collected
+// gives the lock up. The file is never opened twice and never deleted.
+const systemLocks = new Map<string, Database>()
+
+function takeSystemLock(pidFile: string): boolean {
+  if (systemLocks.has(pidFile)) return true
+  const db = new Database(`${pidFile}.lock`, { create: true })
+  try {
+    db.exec('BEGIN EXCLUSIVE')
+  } catch (err) {
+    db.close()
+    if (String((err as { code?: unknown }).code).startsWith('SQLITE_BUSY')) return false
+    throw err
+  }
+  systemLocks.set(pidFile, db)
+  return true
+}
+
+function dropSystemLock(pidFile: string): void {
+  systemLocks.get(pidFile)?.close()
+  systemLocks.delete(pidFile)
+}
+
 export const tokenLock: TokenLock = {
   acquire(statePaths: StatePaths): boolean {
-    return acquireWithHooks(statePaths, realHooks)
+    if (!takeSystemLock(statePaths.pid)) return false
+    let ok = false
+    try {
+      ok = acquireWithHooks(statePaths, realHooks)
+    } finally {
+      if (!ok) dropSystemLock(statePaths.pid)
+    }
+    return ok
   },
 
   held(statePaths: StatePaths): boolean {
@@ -306,6 +343,8 @@ export const tokenLock: TokenLock = {
       const code = (err as NodeJS.ErrnoException).code
       if (code === 'ENOENT') return // Already gone -- nothing to do.
       // Unreadable for another reason -- swallow; release is best-effort.
+    } finally {
+      dropSystemLock(statePaths.pid)
     }
   },
 }

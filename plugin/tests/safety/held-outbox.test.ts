@@ -4,13 +4,14 @@
 // Telegram end, the clock and the timers are fake.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { SendMessageOpts, TelegramApi } from '../../src/channel/tools.js'
 import type { Logger } from '../../src/log.js'
 import { HeldOutbox, type HeldOutboxOptions } from '../../src/safety/held-outbox.js'
+import { FloodBans } from '../../src/safety/flood-bans.js'
 import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-telegram-api.js'
 import { createReliableTelegramApi, type OutboundDeadLetter } from '../../src/safety/reliable-telegram-api.js'
 
@@ -40,6 +41,10 @@ class Clock {
     this.timers = this.timers.filter((x) => x !== (h as unknown))
   }
   sleep = (ms: number): Promise<void> => new Promise((r) => void this.setTimer(r, ms))
+  /** The process is gone: none of its timers fires. */
+  kill(): void {
+    this.timers = []
+  }
   async advance(ms: number): Promise<void> {
     const end = this.t + ms
     await settle()
@@ -98,16 +103,20 @@ let dead: OutboundDeadLetter[]
 let stamps: number
 
 function boot(extra: Partial<HeldOutboxOptions> = {}): { api: TelegramApi; held: HeldOutbox } {
+  const bans = new FloodBans({ file: join(root, 'bans.json'), botId: '1', log, now: clock.now })
   const held = new HeldOutbox({
     dir: join(root, 'held'),
     log,
+    botId: '1',
+    bans,
+    isAllowed: () => true,
     redact: (s) => s.replaceAll('SECRET', '***'),
     now: clock.now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     ...extra,
   })
-  const limited = createRateLimitedTelegramApi(tg.api, log, { now: clock.now, sleep: clock.sleep, jitterMaxMs: 0 })
+  const limited = createRateLimitedTelegramApi(tg.api, log, { now: clock.now, sleep: clock.sleep, jitterMaxMs: 0, bans })
   const api = createReliableTelegramApi(limited, log, {
     now: clock.now,
     sleep: clock.sleep,
@@ -233,18 +242,135 @@ describe('the queue on disk', () => {
     expect(tg.delivered[0]!.opts).not.toHaveProperty('keepOnFlood')
   })
 
-  test('a process killed in the middle of a send repeats it once, marked', async () => {
+  // The process is killed while the call hangs: nobody learns its outcome.
+  async function killedInTheMiddle(): Promise<void> {
+    const send = tg.api.sendMessage
+    tg.api.sendMessage = (c, t, o) => {
+      void send(c, t, o)
+      return new Promise(() => {})
+    }
+    boot()
+    await clock.advance(200_000)
+    tg.api.sendMessage = send
+    clock.kill()
+  }
+
+  test('a process killed in the middle of a send repeats it once, marked; never a third time', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await first.api.sendMessage(CHAT, 'a', KEEP)
+    await first.api.sendMessage(CHAT, 'b', KEEP)
+    await first.held.stop()
+    await killedInTheMiddle()
+    await killedInTheMiddle()
+    expect(texts()).toEqual(['a', 'Возможный повтор:\na'])
+    boot()
+    await clock.advance(200_000)
+    expect(texts()).toEqual(['a', 'Возможный повтор:\na', 'b'])
+    // Given up, but not lost: the text stays on disk.
+    expect(dead.length).toBe(1)
+    expect(files().length).toBe(1)
+    expect(files()[0]).toEndWith('.dead')
+  })
+
+  test('a message has one file at any moment', async () => {
+    const { api } = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendMessage(CHAT, 'a', KEEP)
+    const seen: number[] = [files().length]
+    const send = tg.api.sendMessage
+    tg.api.sendMessage = async (...args) => {
+      seen.push(files().length)
+      return send(...args)
+    }
+    tg.next = [tgError(429, 'Too Many Requests', 300)]
+    await clock.advance(150_000)
+    seen.push(files().length)
+    await clock.advance(400_000)
+    expect(seen).toEqual([1, 1, 1, 1])
+    expect(texts()).toEqual(['a'])
+  })
+
+  test('a disk that takes no new file strands nothing, neither now nor after a restart', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await first.api.sendMessage(CHAT, 'a', KEEP)
+    await first.api.sendMessage(CHAT, 'b', KEEP)
+    // Every new file of this message fails, as with ENOSPC.
+    const id = files()[0]!.split('.')[0]!
+    mkdirSync(join(root, 'held', `${id}.tmp`, 'x'), { recursive: true })
+    tg.next = [tgError(429, 'Too Many Requests', 300)]
+    await clock.advance(150_000)
+    await first.held.stop()
+    boot()
+    await clock.advance(400_000)
+    expect(texts()).toEqual(['a', 'b'])
+    expect(files().filter((f) => !f.endsWith('.tmp'))).toEqual([])
+  })
+
+  test('a record that cannot be read now is left alone, not taken for a broken one', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await first.api.sendMessage(CHAT, 'good', KEEP)
+    await first.held.stop()
+    const unreadable = files()[0]!.replace(/^\d+/, '000000000000001')
+    mkdirSync(join(root, 'held', unreadable)) // read fails with EISDIR
+    boot()
+    await clock.advance(200_000)
+    expect(texts()).toEqual(['good'])
+    expect(files()).toEqual([unreadable])
+  })
+
+  test('nothing goes to a chat that is no longer allowed or from another bot; it waits on disk', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await first.api.sendMessage(CHAT, 'a', KEEP)
+    await first.api.sendMessage('200', 'b', KEEP)
+    await first.held.stop()
+    clock.kill()
+    for (const extra of [{ isAllowed: (c: string) => c !== CHAT }, { botId: '2' }]) {
+      const { held } = boot(extra)
+      await clock.advance(200_000)
+      expect(held.has(CHAT)).toBe(false)
+      expect(texts()).toEqual(['b'])
+      await held.stop()
+    }
+    expect(files().length).toBe(1)
+    boot()
+    await clock.advance(200_000)
+    expect(texts()).toEqual(['b', 'a'])
+  })
+
+  test('the permission is checked at the moment of the send', async () => {
+    let allowed = true
+    const { api } = boot({ isAllowed: () => allowed })
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendMessage(CHAT, 'a', KEEP)
+    allowed = false
+    await clock.advance(200_000)
+    expect(tg.attempts.length).toBe(1)
+    expect(files().length).toBe(1)
+  })
+
+  test('a file that somebody removed does not block the ones behind it', async () => {
+    const { api } = boot()
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendMessage(CHAT, 'a', KEEP)
+    await api.sendMessage(CHAT, 'b', KEEP)
+    rmSync(join(root, 'held', files()[0]!))
+    await clock.advance(200_000)
+    expect(texts()).toEqual(['b'])
+    expect(dead.length).toBe(1)
+  })
+
+  test('what cannot be sent is removed after 30 days', async () => {
     const first = boot()
     tg.bannedUntil = clock.t + 100_000
     await first.api.sendMessage(CHAT, 'a', KEEP)
     await first.held.stop()
-    const name = files()[0]!
-    const path = join(root, 'held', name)
-    writeFileSync(path.replace(/\.json$/, '.sending'), readFileSync(path))
-    rmSync(path)
-    boot()
-    await clock.advance(200_000)
-    expect(texts()).toEqual(['Возможный повтор:\na'])
+    clock.kill()
+    clock.t += 31 * 86_400_000
+    boot({ isAllowed: () => false })
     expect(files()).toEqual([])
   })
 
@@ -253,7 +379,6 @@ describe('the queue on disk', () => {
     tg.bannedUntil = clock.t + 100_000
     await api.sendMessage(CHAT, 'a', KEEP)
     await api.sendMessage(CHAT, 'b', KEEP)
-    expect(held.sending).toBe(false)
     let finish = (): void => {}
     const gate = new Promise<void>((r) => (finish = r))
     const send = tg.api.sendMessage
@@ -262,11 +387,12 @@ describe('the queue on disk', () => {
       return send(...args)
     }
     await clock.advance(102_000)
-    expect(held.sending).toBe(true)
-    const stopped = held.stop()
+    let stopped = false
+    const stop = held.stop().then(() => (stopped = true))
+    await settle()
+    expect(stopped).toBe(false)
     finish()
-    await stopped
-    expect(held.sending).toBe(false)
+    await stop
     await clock.advance(60_000)
     expect(texts()).toEqual(['a'])
     expect(files().length).toBe(1)
@@ -277,7 +403,7 @@ describe('the queue on disk', () => {
     tg.bannedUntil = clock.t + 100_000
     await first.api.sendMessage(CHAT, 'good', KEEP)
     await first.held.stop()
-    writeFileSync(join(root, 'held', '000000000000001-000000.json'), '{oops')
+    writeFileSync(join(root, 'held', '000000000000001-000000.0.json'), '{oops')
     boot()
     await clock.advance(200_000)
     expect(texts()).toEqual(['good'])
@@ -292,6 +418,31 @@ describe('the queue on disk', () => {
     await expect(api.sendMessage(CHAT, 'c', KEEP)).rejects.toMatchObject({ error_code: 429 })
     expect(dead.length).toBe(1)
     expect(tg.attempts.length).toBe(1)
+  })
+})
+
+describe('order', () => {
+  test('a reply that cannot queue behind the waiting ones fails, it does not overtake them', async () => {
+    const { api } = boot({ maxItems: 1 })
+    tg.bannedUntil = clock.t + 100_000
+    await api.sendMessage(CHAT, 'a', KEEP)
+    // The ban is over, the queue has not moved yet (its margin).
+    await clock.advance(100_500)
+    await expect(api.sendMessage(CHAT, 'b', KEEP)).rejects.toMatchObject({ error_code: 429 })
+    expect(dead.length).toBe(1)
+    await clock.advance(10_000)
+    expect(texts()).toEqual(['a'])
+    await api.sendMessage(CHAT, 'c', KEEP)
+    expect(texts()).toEqual(['a', 'c'])
+  })
+
+  test('a reply made while the one before it is refused goes after it', async () => {
+    const { api } = boot()
+    tg.next = [1, 1, 1].map((s) => tgError(429, 'Too Many Requests', s))
+    const both = Promise.all([api.sendMessage(CHAT, 'a', KEEP), api.sendMessage(CHAT, 'b', KEEP)])
+    await clock.advance(60_000)
+    await both
+    expect(texts()).toEqual(['a', 'b'])
   })
 })
 
@@ -317,6 +468,7 @@ describe('errors while the queue is sent', () => {
     await clock.advance(200_000)
     expect(texts()).toEqual(['next'])
     expect(dead.length).toBe(1)
+    expect(readFileSync(join(root, 'held', files()[0]!), 'utf8')).toContain('"x"')
   })
 
   test('no network: waits and sends the same text, in order', async () => {

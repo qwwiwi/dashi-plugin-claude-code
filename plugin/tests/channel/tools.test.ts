@@ -246,6 +246,44 @@ describe('callTool', () => {
     rmSync(deps.statePaths.root, { recursive: true, force: true })
   })
 
+  // Review 72f8: an error after accepted parts hid them, and the agent sent all again.
+  test('reply cut short by an error names what was sent, what waits and what is missing', async () => {
+    const chatId = '164795011'
+    const text = ['one', 'two', 'three', 'four'].map((w) => `${w} `.repeat(3900 / (w.length + 1)).trim()).join('\n\n')
+    for (const format of ['html', 'text']) {
+      let n = 0
+      const deps = makeDeps({
+        telegramApi: makeStubApi({
+          sendMessage: async () => {
+            n += 1
+            if (n === 1) return { message_id: 77 }
+            if (n === 2) return { message_id: 0, held_s: 600 }
+            throw Object.assign(new Error('Too Many Requests'), { error_code: 429 })
+          },
+        }),
+      })
+      const result = await callTool(callReq('reply', { chat_id: chatId, text, format }), deps)
+      expect(result.isError).toBe(true)
+      const line = String(result.content[0]?.text)
+      expect(line).toContain('Too Many Requests')
+      expect(line).toContain('sent (id: 77)')
+      expect(line).toContain('queued 1 part(s)')
+      expect(line).toContain('accepted parts 1-2 of 4')
+      expect(line).toContain('part 3 (text beginning «three three')
+      expect(line).toContain('Send only what is missing')
+      rmSync(deps.statePaths.root, { recursive: true, force: true })
+    }
+  })
+
+  test('reply that fails at its first part is a plain error, as before', async () => {
+    const deps = makeDeps({
+      telegramApi: makeStubApi({ sendMessage: async () => { throw new Error('boom') } }),
+    })
+    const result = await callTool(callReq('reply', { chat_id: '164795011', text: 'hi' }), deps)
+    expect(result.content[0]?.text).toBe('reply failed: boom')
+    rmSync(deps.statePaths.root, { recursive: true, force: true })
+  })
+
   test('status tool routes stopped to manager.cancel', async () => {
     const calls: string[] = []
     const stubMgr = {

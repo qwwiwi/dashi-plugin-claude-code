@@ -159,3 +159,17 @@ export function assertAllowedChat(
     throw new Error(`chat ${chatId} is not allowlisted — add to allowed_chat_ids`)
   }
 }
+
+/**
+ * May a kept answer still go to this chat? The same gates that let it in: the
+ * reply tool and the group router ask the policy (or the config without one),
+ * the fallback reply asks the config, which here counts for direct chats only.
+ */
+export function isAnswerableChat(chatId: string, config: AppConfig, policy?: MultichatPolicy): boolean {
+  try {
+    assertAllowedChat(chatId, config, policy)
+    return true
+  } catch {
+    return !chatId.startsWith('-') && toStringSet(config.allowed_chat_ids).has(chatId)
+  }
+}

@@ -13,7 +13,7 @@
 // rather than throwing through the MCP layer.
 
 import { Buffer } from 'buffer'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { mkdirSync, writeFileSync } from 'fs'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
@@ -912,6 +912,9 @@ function toolError(name: string, message: string): CallToolResult {
   }
 }
 
+const textPart = (text: string): string => `text beginning «${text.trim().slice(0, 60)}»`
+const filePart = (path: string): string => `file ${basename(path)}`
+
 // ─── Components (send_component / update_component) ──────────────────
 
 interface ComponentDelivery {
@@ -1403,87 +1406,119 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           contentFitsRichLimits(richBody) &&
           isDmChat(args.chat_id)
 
-        let richSent = false
-        if (richEligible) {
-          const richOpts: SendRichMessageOpts = {}
-          if (replyToId !== undefined) richOpts.reply_to_message_id = replyToId
-          const res = await telegramApi.sendRichMessage(args.chat_id, richBody, richOpts)
-          if ('message_id' in res) {
-            noteSent(res)
-            richSent = true
-          }
-          // else res.fallback === true → fall through to the HTML path below.
+        // What this reply is made of, for an error in the middle of it.
+        const parts: string[] = []
+        const describeAccepted = (): string => {
+          const sentLine =
+            sentIds.length === 1
+              ? `sent (id: ${sentIds[0]})`
+              : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
+          // Not an error: the agent must not send the same text again.
+          const heldLine =
+            `queued ${heldParts} part(s): Telegram has limited this bot for about ${Math.ceil(heldS / 60)} min. ` +
+            'They are saved and will be delivered automatically when the limit ends. Do NOT resend them.'
+          return heldParts === 0 ? sentLine : sentIds.length === 0 ? heldLine : `${sentLine}; ${heldLine}`
         }
 
-        if (richSent) {
-          // Rich shipped the whole body — nothing else to send for text.
-          // (Attachments are impossible here: richEligible required
-          // files.length === 0.)
-        } else if (args.format === 'html' || args.format === 'rich') {
-          // HTML path (also the fallback for 'rich'): when rich was skipped
-          // (disabled / non-DM / oversize / opted-out / has files) or fell
-          // back transparently, render markdown → validated Telegram HTML.
-          // Convert markdown → Telegram HTML, then chunk at 4000 chars so we
-          // never exceed Telegram's 4096 sendMessage cap. reply_to applies
-          // only to the first chunk so a long answer doesn't quote-spam the
-          // user's original message N times.
-          const rendered = markdownToTelegramHtml(text)
-          const chunks = splitMessage(rendered)
-          for (let i = 0; i < chunks.length; i++) {
-            const chunkOpts: SendMessageOpts = { parse_mode: 'HTML', keepOnFlood: true }
-            if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
-            const chunk = chunks[i] as string
-            try {
-              const out = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-              noteSent(out)
-            } catch (err) {
-              if (isTelegramHtmlParseError(err)) {
-                // Telegram rejected our HTML. Retry the SAME chunk as plain
-                // text so the user still sees the answer body — better a
-                // missing <b> than a missing reply. Mirror gateway.py:500-510.
-                log.warn('telegram HTML parse failed, retrying as plain text', {
-                  chunk_index: i,
-                  error: err instanceof Error ? err.message : String(err),
-                })
-                const plainOpts: SendMessageOpts = { keepOnFlood: true }
-                if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
-                // A quote cannot exist without markup: send its text, not tags.
-                const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
-                const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
+        try {
+          let richSent = false
+          if (richEligible) {
+            const richOpts: SendRichMessageOpts = {}
+            if (replyToId !== undefined) richOpts.reply_to_message_id = replyToId
+            const res = await telegramApi.sendRichMessage(args.chat_id, richBody, richOpts)
+            if ('message_id' in res) {
+              noteSent(res)
+              richSent = true
+            }
+            // else res.fallback === true → fall through to the HTML path below.
+          }
+
+          if (richSent) {
+            // Rich shipped the whole body — nothing else to send for text.
+            // (Attachments are impossible here: richEligible required
+            // files.length === 0.)
+          } else if (args.format === 'html' || args.format === 'rich') {
+            // HTML path (also the fallback for 'rich'): when rich was skipped
+            // (disabled / non-DM / oversize / opted-out / has files) or fell
+            // back transparently, render markdown → validated Telegram HTML.
+            // Convert markdown → Telegram HTML, then chunk at 4000 chars so we
+            // never exceed Telegram's 4096 sendMessage cap. reply_to applies
+            // only to the first chunk so a long answer doesn't quote-spam the
+            // user's original message N times.
+            const rendered = markdownToTelegramHtml(text)
+            const chunks = splitMessage(rendered)
+            parts.push(...chunks.map((c) => textPart(htmlChunkToPlain(c))), ...canonicalFiles.map(filePart))
+            for (let i = 0; i < chunks.length; i++) {
+              const chunkOpts: SendMessageOpts = { parse_mode: 'HTML', keepOnFlood: true }
+              if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
+              const chunk = chunks[i] as string
+              try {
+                const out = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
                 noteSent(out)
-              } else {
-                throw err
+              } catch (err) {
+                if (isTelegramHtmlParseError(err)) {
+                  // Telegram rejected our HTML. Retry the SAME chunk as plain
+                  // text so the user still sees the answer body — better a
+                  // missing <b> than a missing reply. Mirror gateway.py:500-510.
+                  log.warn('telegram HTML parse failed, retrying as plain text', {
+                    chunk_index: i,
+                    error: err instanceof Error ? err.message : String(err),
+                  })
+                  const plainOpts: SendMessageOpts = { keepOnFlood: true }
+                  if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
+                  // A quote cannot exist without markup: send its text, not tags.
+                  const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
+                  const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
+                  noteSent(out)
+                } else {
+                  throw err
+                }
               }
             }
+          } else {
+            // text / markdownv2 — also chunk at 4000 chars so a 9000-char reply
+            // does not trip Telegram's 4096 sendMessage cap. reply_to threads
+            // only the first chunk so a long answer doesn't quote-spam.
+            // chunk.ts' tag-balancing is HTML-specific; for text/markdownv2 we
+            // still rely on the same paragraph/line/hard-cut preference order
+            // (the tag-balance path is a no-op when no <pre>/<code> tags).
+            const chunks = splitMessage(text)
+            parts.push(...chunks.map(textPart), ...canonicalFiles.map(filePart))
+            for (let i = 0; i < chunks.length; i++) {
+              const chunkOpts: SendMessageOpts = { keepOnFlood: true }
+              if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
+              if (args.format === 'markdownv2') chunkOpts.parse_mode = 'MarkdownV2'
+              const chunk = chunks[i] as string
+              const sent = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
+              noteSent(sent)
+            }
           }
-        } else {
-          // text / markdownv2 — also chunk at 4000 chars so a 9000-char reply
-          // does not trip Telegram's 4096 sendMessage cap. reply_to threads
-          // only the first chunk so a long answer doesn't quote-spam.
-          // chunk.ts' tag-balancing is HTML-specific; for text/markdownv2 we
-          // still rely on the same paragraph/line/hard-cut preference order
-          // (the tag-balance path is a no-op when no <pre>/<code> tags).
-          const chunks = splitMessage(text)
-          for (let i = 0; i < chunks.length; i++) {
-            const chunkOpts: SendMessageOpts = { keepOnFlood: true }
-            if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
-            if (args.format === 'markdownv2') chunkOpts.parse_mode = 'MarkdownV2'
-            const chunk = chunks[i] as string
-            const sent = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-            noteSent(sent)
-          }
-        }
 
-        // Attachments. We send the canonical (realpath-resolved) path so a
-        // symlink or relative path inside the workspace becomes the absolute
-        // file ultimately handed to grammY's InputFile.
-        for (const canonical of canonicalFiles) {
-          const opts: SendDocumentOpts = { keepOnFlood: true }
-          if (args.reply_to !== undefined) opts.reply_to_message_id = Number(args.reply_to)
-          const out = isPhotoExtension(canonical)
-            ? await telegramApi.sendPhoto(args.chat_id, canonical, opts)
-            : await telegramApi.sendDocument(args.chat_id, canonical, opts)
-          noteSent(out)
+          // Attachments. We send the canonical (realpath-resolved) path so a
+          // symlink or relative path inside the workspace becomes the absolute
+          // file ultimately handed to grammY's InputFile.
+          for (const canonical of canonicalFiles) {
+            const opts: SendDocumentOpts = { keepOnFlood: true }
+            if (args.reply_to !== undefined) opts.reply_to_message_id = Number(args.reply_to)
+            const out = isPhotoExtension(canonical)
+              ? await telegramApi.sendPhoto(args.chat_id, canonical, opts)
+              : await telegramApi.sendDocument(args.chat_id, canonical, opts)
+            noteSent(out)
+          }
+        } catch (err) {
+          // Without the accepted parts in the error the agent would send all again.
+          const accepted = sentIds.length + heldParts
+          if (accepted === 0) throw err
+          const unknown = classifySendError(err, 0).kind === 'ambiguous'
+          return toolError(
+            name,
+            `${errorText(err)}. Telegram or the queue accepted parts 1-${accepted} of ${parts.length}: ${describeAccepted()}. ` +
+              `Failed at ${unknown ? '(it may have arrived all the same) ' : ''}part ${accepted + 1} (${parts[accepted]})` +
+              (parts.length > accepted + 1
+                ? `; not tried: ${parts.slice(accepted + 1).map((p, i) => `part ${accepted + 2 + i} (${p})`).join(', ')}`
+                : '') +
+              '. Send only what is missing, never the whole reply again.',
+          )
         }
 
         // Real answer shipped — clear the transient status. complete() is
@@ -1498,16 +1533,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           })
         }
 
-        const sentLine =
-          sentIds.length === 1
-            ? `sent (id: ${sentIds[0]})`
-            : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
-        // Not an error: the agent must not send the same text again.
-        const heldLine =
-          `queued ${heldParts} part(s): Telegram has limited this bot for about ${Math.ceil(heldS / 60)} min. ` +
-          'They are saved and will be delivered automatically when the limit ends. Do NOT resend them.'
-        const result =
-          heldParts === 0 ? sentLine : sentIds.length === 0 ? heldLine : `${sentLine}; ${heldLine}`
+        const result = describeAccepted()
 
         // Observe-only TOV/format check (2026-07-09): compute cheap rule-code
         // metrics on the OUTGOING body and surface them back to the agent as a

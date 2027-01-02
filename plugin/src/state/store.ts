@@ -297,17 +297,17 @@ export function readStatusWidgetRecord(paths: StatePaths): StatusWidgetLoad {
 // state files. THROWS on any failure: the caller decides what an unsaved
 // record means (the status service stops its automatic work).
 export function writeStatusWidgetRecord(paths: StatePaths, record: StatusWidgetRecord): void {
-  const file = statusWidgetCardPath(paths)
-  const tmp = join(paths.root, `status-widget.tmp.${process.pid}.${Date.now()}`)
-  const fd = openSync(tmp, 'w', 0o600)
+  writeFileAtomic(
+    statusWidgetCardPath(paths),
+    JSON.stringify(record),
+    join(paths.root, `status-widget.tmp.${process.pid}.${Date.now()}`),
+  )
+}
+
+/** Tmp + fsync + rename + directory fsync, 0o600. THROWS on any failure and leaves no tmp file. */
+export function writeFileAtomic(file: string, text: string, tmp = `${file}.tmp`): void {
   try {
-    writeSync(fd, JSON.stringify(record))
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
-  try {
-    renameSync(tmp, file)
+    writeDurably(file, text, tmp)
   } catch (err) {
     try {
       unlinkSync(tmp)
@@ -316,9 +316,20 @@ export function writeStatusWidgetRecord(paths: StatePaths, record: StatusWidgetR
     }
     throw err
   }
+}
+
+function writeDurably(file: string, text: string, tmp: string): void {
+  const fd = openSync(tmp, 'w', 0o600)
+  try {
+    writeFileSync(fd, text)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, file)
   // Make the rename itself durable: a crash right after the send must not
   // lose the pending attempt.
-  const dirFd = openSync(paths.root, 'r')
+  const dirFd = openSync(dirname(file), 'r')
   try {
     fsyncSync(dirFd)
   } finally {

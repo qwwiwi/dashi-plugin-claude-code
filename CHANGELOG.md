@@ -22,8 +22,12 @@ retroactively marks the state of `main` on 2026-06-14.
   order after the ban has ended, also after a restart. The reply tool then says
   «queued … do NOT resend» instead of an error. The texts are masked and the
   files private; the queue holds up to 500 messages and 200 MB of attachments,
-  beyond that a send fails as before. A message that may have been delivered
-  already is repeated once with the line «Возможный повтор:».
+  beyond that a send fails as before, and it never overtakes the answers that
+  wait. A message that may have been delivered already is repeated once with the
+  line «Возможный повтор:», never a second time. A kept answer goes only from the
+  bot it was written for and only to a chat that is still allowed; otherwise it
+  stays on disk, unsent. What could not be delivered keeps its text there as
+  `.dead`. Everything unsent is removed after 30 days.
 
 ### Changed
 
@@ -31,19 +35,31 @@ retroactively marks the state of `main` on 2026-06-14.
   guides, the installation, migration and troubleshooting pages.
 - The status card of an earlier message ends with «Продолжение в новом
   сообщении» instead of «Остановлено: superseded» when the next message comes (#119).
+- One process per state folder is now guaranteed by a lock of the operating
+  system (`bot.pid.lock`) next to `bot.pid`, held until the process exits. A new
+  process waits up to 5 seconds for the old one. Before, two processes started at
+  the same moment after a crash could both take the bot.
 
 ### Fixed
-- After a 429 that was not waited out in place, the same method is no longer
-  called in that chat until `retry_after` has passed: each further send used to
-  make one more call into the active ban (#123).
+- After a 429 of any call, also of the status card, the same method is no longer
+  called in that chat until the full `retry_after` has passed: each further send
+  used to make one more call into the active ban (#123). A reply waits for the
+  end of a pause of up to 60 seconds. The known bans are saved in
+  `flood-bans.json` and survive a restart.
+- When a reply of several parts fails in the middle, the reply tool now says which
+  parts were sent, which are queued and which are missing. It used to report only
+  the error, and the agent sent everything again.
 - The status card and «печатает…» no longer stop after five minutes of one long
   tool run (#119). `status.ttl_ms` now counts from the last sign of life, and a
-  running tool holds it back for up to an hour. After a minute of silence the
-  seconds on the card are refreshed every 30 seconds.
+  running tool holds it back for up to an hour. After the first minute
+  of a turn the timer refreshes the card every 30 seconds instead of every tick;
+  news from the tools still shows within seconds.
 - The context window of Claude Opus 5.x is 1M without the `[1m]` marker (#122).
   If your plan gives 200k, set `context_window_tokens`.
-- `git-exec-surface` no longer asks about a command with an unpaired apostrophe
-  and no `git` in it (#134).
+- `git-exec-surface` no longer asks about an unpaired apostrophe that is plain
+  text: in a comment, in a heredoc for `cat` or `tee`, or in a one-line `echo`
+  (#134). With `git` in the command, or when it cannot be read with certainty, it
+  still asks.
 
 ## [1.10.0] — 2027-01-01
 

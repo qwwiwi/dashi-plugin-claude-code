@@ -148,10 +148,9 @@ describe('live phrase recovery at channel startup', () => {
     expect(at).toBeLessThan(source.indexOf('await startWebhookServer('))
   })
 
-  test('the journal is written by the holder of the bot only, and with the key it holds the bot to the end', () => {
+  test('the journal is written by the holder of the bot only, and the bot is held to the end', () => {
     const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
     expect(source).toContain('holdsBot: () => tokenLock.held(statePaths),')
-    expect(source).toContain('const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true')
   })
 })
 
@@ -160,6 +159,17 @@ test('album recovery in server.ts is that of the handlers, before the poller sta
   const at = source.indexOf('await resumeAlbums(handlerDeps)')
   expect(at).toBeGreaterThan(0)
   expect(at).toBeLessThan(source.indexOf('await poller!.start()'))
+})
+
+test('kept answers: one list of bans, this bot, and the recipient gate of the live sends', () => {
+  const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
+  expect(source).toContain('createRateLimitedTelegramApi(rawTelegramApi, log, { bans: floodBans })')
+  const outbox = source.slice(source.indexOf('new HeldOutbox({'), source.indexOf('const telegramApi = createReliable'))
+  expect(outbox).toContain('bans: floodBans')
+  expect(outbox).toContain('botId,')
+  expect(outbox).toContain('isAllowed: (chatId) => isAnswerableChat(chatId, config, multichatPolicy)')
+  // The list and the queue are read by the holder of the bot only.
+  expect(source.indexOf('new FloodBans(')).toBeGreaterThan(source.indexOf('await acquireTokenLock('))
 })
 
 describe('update tap in server.ts', () => {
@@ -171,12 +181,10 @@ describe('update tap in server.ts', () => {
     expect(source.match(/startUpdateTap\(/g)?.length).toBe(1)
   })
 
-  test('with the key the process lock is given up at the exit only, and the next process waits for it', () => {
+  test('the process lock is given up at the exit only, and the next process waits for it', () => {
     expect(source).toContain('acquireTokenLock(statePaths, 5_000)')
     const shutdown = source.slice(source.indexOf('function shutdown()'), source.indexOf("process.stdin.on('end', shutdown)"))
-    expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(2)
-    // Nor while a kept answer is on its way: the next process would repeat it.
-    expect(shutdown).toContain('if (!holdsBotToExit && !heldOutbox.sending) tokenLock.release(statePaths)')
+    expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(1)
     expect(shutdown).toContain('heldOutbox.stop()')
     expect(shutdown).toMatch(/const exit = \(\): void => \{\s+tokenLock\.release\(statePaths\)\s+process\.exit\(0\)\s+\}\s+setTimeout\(exit, 2000\)/)
     expect(shutdown).toMatch(/steps: \[stopPoller, [^\]]*\],\s+stopBot: \(\) => bot\.stop\(\),\s+exit,/)

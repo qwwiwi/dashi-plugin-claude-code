@@ -103,10 +103,11 @@ const ACTIVITY_EDIT_THROTTLE_MS = 5000
 
 // How long a running tool may be silent before the card is taken for dead.
 const MAX_TOOL_SILENCE_MS = 60 * 60_000
-// After this much silence only the seconds of the card change, and they are
-// edited this rarely: an edit per second for an hour would earn a flood ban.
-const SILENT_AFTER_MS = 60_000
-const SILENT_EDIT_INTERVAL_MS = 30_000
+// After the first minute of a turn the timer edits the card this rarely,
+// whatever the hooks do: they edit it themselves when there is news, and an edit
+// per second for an hour would earn a flood ban.
+const LIVELY_MS = 60_000
+const CALM_EDIT_INTERVAL_MS = 30_000
 
 // Per-chat 403/forbidden cache. After Telegram returns 401/403 on a
 // chat surface (bot kicked, chat 403, user blocked), subsequent
@@ -246,7 +247,7 @@ interface InternalEntry {
   // Tools that started and have not ended. A single long one sends no events
   // in between, so while it runs silence does not mean that the turn is dead.
   runningTools: Set<string>
-  // Last edit made by the timer (see SILENT_EDIT_INTERVAL_MS).
+  // Last edit made by the timer (see CALM_EDIT_INTERVAL_MS).
   lastTickEditAt: number
   // Edit-error classifier outputs map here:
   //   • disabled — set when a 401/403 from Telegram terminates the chat
@@ -670,7 +671,7 @@ export class StatusManager {
       live.tick += 1
       const t = this.now()
       const resting =
-        t - live.lastEventAt >= SILENT_AFTER_MS && t - live.lastTickEditAt < SILENT_EDIT_INTERVAL_MS
+        t - live.handle.startedAt >= LIVELY_MS && t - live.lastTickEditAt < CALM_EDIT_INTERVAL_MS
       if (!live.bubbleSuppressed && !resting) {
         live.lastTickEditAt = t
         const next = renderState(live.state, live.tick, this.now())

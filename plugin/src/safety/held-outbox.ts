@@ -5,28 +5,37 @@
 // the text. Now a send marked `keepOnFlood` is written here and goes out after
 // the ban, in order, also after a restart.
 //
-//   * One file per message, `<ms>-<seq>.json`, 0600 in a 0700 folder; the text
-//     is masked before it is written. An attachment is copied next to it: the
+//   * One file per message, 0600 in a 0700 folder, never rewritten; the text is
+//     masked before it is written. An attachment is copied next to it: the
 //     original may be changed or gone when the ban ends.
-//   * Nothing of a chat is sent before the retry_after of its last 429 has
-//     passed, and a new reply queues behind the ones that wait.
-//   * The file is renamed to `.sending` for the time of the call. Found at start
-//     (the process was killed), or when the answer to the call was lost, the
-//     message may be on the screen already: it is sent once more with a mark,
-//     because nobody is there any more to decide.
+//   * What changes is in the NAME: `<ms>-<seq>.<n>.json`, where n counts the
+//     sends that began and are not proven to have failed. It is raised before
+//     the call and lowered after a proven failure. A rename is atomic and needs
+//     no space, so there is one record of a message at any moment and a full
+//     disk cannot strand it.
+//   * n > 0: the message may be on the screen already (the process was killed
+//     or the answer to the call was lost). It is sent once more with a mark,
+//     because nobody is there any more to decide; n = 2 is given up.
+//   * Nothing of a chat is sent before its ban has ended (flood-bans.ts), and a
+//     new reply queues behind the ones that wait.
+//   * A message goes out only from the bot it was written for and to a chat
+//     that is allowed at that moment. Otherwise it stays on disk unsent until a
+//     start at which both are true.
+//   * Given up: a dead letter, and the file stays as `.dead` with its text.
+//     Whatever cannot be sent is removed after KEEP_UNSENT_MS.
 //   * The queue is limited. When it is full or the disk fails, `hold` returns
 //     null and the send fails loudly, as it does without the queue.
 
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
 
@@ -34,20 +43,25 @@ import { z } from 'zod'
 
 import { htmlChunkToPlain } from '../format/guest-layout.js'
 import type { Logger } from '../log.js'
-import { classifySendError, extractRetryAfterSec } from './reliable-telegram-api.js'
+import { writeFileAtomic } from '../state/store.js'
+import type { FloodBans } from './flood-bans.js'
+import { classifySendError, type OutboundErrorClass } from './reliable-telegram-api.js'
 
 const MAX_ITEMS = 500
 const MAX_FILE_BYTES = 200 * 1024 * 1024
 // Telegram counts whole seconds; do not come a moment too early.
 const MARGIN_MS = 1000
-// A 429 without retry_after, and the wait after a network failure.
-const DEFAULT_WAIT_S = 30
-// Same ceiling as the flood gate of the rate-limited layer.
-const MAX_WAIT_S = 24 * 60 * 60
+// The wait after a network or disk failure.
+const RETRY_MS = 30_000
+const MAX_SENDS = 2
+const KEEP_UNSENT_MS = 30 * 24 * 60 * 60 * 1000
+// The longest delay setTimeout takes; a longer one would fire at once.
+const MAX_TIMER_MS = 2 ** 31 - 1
 const REPEAT_MARK = 'Возможный повтор:\n'
 
 const RecordSchema = z.object({
   version: z.literal(1),
+  botId: z.string(),
   kind: z.enum(['message', 'document', 'photo']),
   chatId: z.string().min(1),
   /** Body of a message, caption of a file. */
@@ -57,9 +71,6 @@ const RecordSchema = z.object({
   parseMode: z.enum(['HTML', 'MarkdownV2']).optional(),
   replyTo: z.number().int().optional(),
   silent: z.boolean().optional(),
-  notBeforeMs: z.number(),
-  /** An earlier attempt may have been delivered. */
-  repeat: z.boolean().optional(),
 })
 type HeldRecord = z.infer<typeof RecordSchema>
 
@@ -74,6 +85,10 @@ export interface HeldOutboxOptions {
   log: Logger
   /** Masks secrets in everything that is written to disk. */
   redact: (text: string) => string
+  botId: string
+  bans: FloodBans
+  /** May this bot write to the chat now? */
+  isAllowed: (chatId: string) => boolean
   maxItems?: number
   maxFileBytes?: number
   now?: () => number
@@ -84,18 +99,23 @@ export interface HeldOutboxOptions {
 export interface HeldOutboxSender {
   deliver(item: HeldItem): Promise<void>
   /** The message is given up for good. */
-  giveUp(item: HeldItem, err: unknown): void
+  giveUp(item: HeldItem, err: unknown, errorClass: OutboundErrorClass): void
 }
 
 interface Entry {
-  name: string
+  id: string
+  /** Its file right now. */
+  file: string
+  /** Sends that may have been delivered. */
+  sends: number
   record: HeldRecord
   fileBytes: number
 }
 
 interface ChatQueue {
   entries: Entry[]
-  notBeforeMs: number
+  /** A pause after a failure that is no ban. */
+  pausedUntil: number
   timer: NodeJS.Timeout | null
   running: boolean
 }
@@ -137,27 +157,19 @@ export class HeldOutbox {
     await Promise.allSettled(this.inFlight)
   }
 
-  /** A kept message is on its way right now. */
-  get sending(): boolean {
-    return this.inFlight.size > 0
-  }
-
   has(chatId: string): boolean {
     return this.chats.has(chatId)
   }
 
   /**
-   * Keep a message. `retryAfterS` comes from its own 429; absent when it only
-   * queues behind others. Returns the seconds until the queue of the chat may
-   * move, or null when the message could not be kept.
+   * Keep a message. Returns the seconds until the queue of the chat may move,
+   * or null when the message could not be kept.
    */
-  hold(item: HeldItem, retryAfterS?: number): number | null {
+  hold(item: HeldItem): number | null {
     const { now, log } = this.o
-    const queue = this.chats.get(item.chatId)
-    const until = retryAfterS !== undefined ? now() + waitMs(retryAfterS) : now()
-    const notBeforeMs = Math.max(queue?.notBeforeMs ?? 0, until)
     this.lastMs = Math.max(this.lastMs, now())
-    const name = `${String(this.lastMs).padStart(15, '0')}-${String(this.seq++).padStart(6, '0')}`
+    const id = `${String(this.lastMs).padStart(15, '0')}-${String(this.seq++).padStart(6, '0')}`
+    const file = `${id}.0.json`
     try {
       const all = [...this.chats.values()].flatMap((q) => q.entries)
       if (all.length >= this.o.maxItems) throw new Error('the queue is full')
@@ -171,85 +183,117 @@ export class HeldOutbox {
           throw new Error('no room for the attachment')
         }
         fileName = basename(filePath)
-        mkdirSync(this.path(name), { mode: 0o700 })
-        copyFileSync(filePath, join(this.path(name), fileName))
-        chmodSync(join(this.path(name), fileName), 0o600)
+        mkdirSync(this.path(id), { mode: 0o700 })
+        copyFileSync(filePath, join(this.path(id), fileName))
+        chmodSync(join(this.path(id), fileName), 0o600)
       }
       const record: HeldRecord = {
         ...rest,
         version: 1,
+        botId: this.o.botId,
         text: this.o.redact(item.text),
-        notBeforeMs,
         ...(fileName !== undefined ? { fileName } : {}),
       }
-      this.write(name, record)
-      this.add({ name, record, fileBytes })
+      writeFileAtomic(this.path(file), JSON.stringify(record), this.path(`${id}.tmp`))
+      this.add({ id, file, sends: 0, record, fileBytes })
     } catch (err) {
-      this.remove(name)
+      this.remove(id, file)
       log.warn('held outbox: message not kept', { chat_id: item.chatId, error: errorText(err) })
       return null
     }
-    const waitS = Math.max(1, Math.ceil((notBeforeMs - now()) / 1000))
+    const queue = this.chats.get(item.chatId) as ChatQueue
+    const waitS = Math.max(1, Math.ceil((this.dueAt(item.chatId, queue) - now()) / 1000))
     log.info('held outbox: message kept until the flood ban ends', {
       chat_id: item.chatId,
-      waiting: this.chats.get(item.chatId)?.entries.length,
+      waiting: queue.entries.length,
       wait_s: waitS,
     })
     this.arm(item.chatId)
     return waitS
   }
 
-  private path(name: string, ext = ''): string {
-    return join(this.o.dir, name + ext)
-  }
-
-  private write(name: string, record: HeldRecord): void {
-    const tmp = this.path(name, '.tmp')
-    writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 })
-    renameSync(tmp, this.path(name, '.json'))
+  private path(name: string): string {
+    return join(this.o.dir, name)
   }
 
   private add(entry: Entry): void {
-    const { chatId, notBeforeMs } = entry.record
-    const queue = this.chats.get(chatId) ?? { entries: [], notBeforeMs: 0, timer: null, running: false }
+    const { chatId } = entry.record
+    const queue = this.chats.get(chatId) ?? { entries: [], pausedUntil: 0, timer: null, running: false }
     queue.entries.push(entry)
-    queue.notBeforeMs = Math.max(queue.notBeforeMs, notBeforeMs)
     this.chats.set(chatId, queue)
   }
 
   private load(): void {
+    const { dir, log, now } = this.o
     let names: string[]
     try {
-      names = readdirSync(this.o.dir).sort()
-    } catch {
-      return // no folder yet: nothing was ever kept
-    }
-    for (const file of names) {
-      const m = /^((\d+)-\d+)\.(json|sending)$/.exec(file)
-      if (m === null) continue
-      const name = m[1] as string
-      try {
-        const record = RecordSchema.parse(JSON.parse(readFileSync(join(this.o.dir, file), 'utf8')))
-        const fileBytes =
-          record.fileName !== undefined ? statSync(join(this.path(name), record.fileName)).size : 0
-        // A clock that was wrong must not hold the queue longer than a ban can last.
-        record.notBeforeMs = Math.min(record.notBeforeMs, this.o.now() + waitMs(MAX_WAIT_S))
-        if (m[3] === 'sending') {
-          record.repeat = true
-          this.write(name, record)
-          rmSync(join(this.o.dir, file), { force: true })
-        }
-        this.lastMs = Math.max(this.lastMs, Number(m[2]) + 1)
-        this.add({ name, record, fileBytes })
-      } catch (err) {
-        this.o.log.warn('held outbox: unreadable record set aside', { file, error: errorText(err) })
-        try {
-          renameSync(join(this.o.dir, file), this.path(name, '.broken'))
-        } catch {
-          // it stays where it is and is reported again at the next start
-        }
+      names = readdirSync(dir).sort()
+    } catch (err) {
+      // No folder yet: nothing was ever kept.
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        log.error('held outbox: the folder cannot be read, kept messages wait for the next start', { error: errorText(err) })
       }
+      return
     }
+    const queued = new Set<string>()
+    const old: Array<[id: string, file: string]> = []
+    for (const file of names) {
+      const m = /^((\d+)-\d+)(?:\.(\d)\.json)?/.exec(file)
+      if (m === null) continue
+      const id = m[1] as string
+      const writtenAt = Number(m[2])
+      // A new message sorts after every old one.
+      this.lastMs = Math.max(this.lastMs, writtenAt + 1)
+      const entry = m[3] !== undefined ? this.read(id, file, Number(m[3])) : null
+      if (entry !== null) {
+        this.add(entry)
+        queued.add(id)
+      } else if (now() - writtenAt > KEEP_UNSENT_MS) old.push([id, file])
+    }
+    for (const [id, file] of old) if (!queued.has(id)) this.remove(id, file)
+  }
+
+  /** A record that can be sent, or null. */
+  private read(id: string, file: string, sends: number): Entry | null {
+    const { log } = this.o
+    let text: string
+    try {
+      text = readFileSync(this.path(file), 'utf8')
+    } catch (err) {
+      // The disk, not the record: the next start tries again.
+      log.error('held outbox: a kept message cannot be read, it stays on disk', { file, error: errorText(err) })
+      return null
+    }
+    let record: HeldRecord
+    try {
+      record = RecordSchema.parse(JSON.parse(text))
+    } catch (err) {
+      log.error('held outbox: damaged record set aside', { file, error: errorText(err) })
+      this.rename(file, `${id}.broken`)
+      return null
+    }
+    if (!this.sendable(record)) return null
+    let fileBytes = 0
+    try {
+      if (record.fileName !== undefined) fileBytes = statSync(join(this.path(id), record.fileName)).size
+    } catch {
+      // The send itself will find out and report it.
+    }
+    return { id, file, sends, record, fileBytes }
+  }
+
+  private sendable({ botId, chatId }: HeldRecord): boolean {
+    if (botId === this.o.botId && this.o.isAllowed(chatId)) return true
+    this.o.log.warn('held outbox: kept message not sent, it stays on disk', {
+      chat_id: chatId,
+      reason: botId === this.o.botId ? 'the chat is not allowed' : 'it belongs to another bot',
+    })
+    return false
+  }
+
+  // Everything new in a chat counts as `send` for Telegram's limits.
+  private dueAt(chatId: string, queue: ChatQueue): number {
+    return Math.max(queue.pausedUntil, this.o.bans.untilMs('send', chatId) + MARGIN_MS)
   }
 
   private arm(chatId: string): void {
@@ -257,6 +301,7 @@ export class HeldOutbox {
     if (queue === undefined || queue.running || this.stopped || this.sender === null) return
     const sender = this.sender
     if (queue.timer !== null) this.o.clearTimer(queue.timer)
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, this.dueAt(chatId, queue) - this.o.now()))
     queue.timer = this.o.setTimer(() => {
       queue.timer = null
       const run = this.drain(chatId, queue, sender).catch((err: unknown) => {
@@ -264,20 +309,19 @@ export class HeldOutbox {
       })
       this.inFlight.add(run)
       void run.then(() => this.inFlight.delete(run))
-    }, Math.max(0, queue.notBeforeMs - this.o.now()))
+    }, delay)
   }
 
   private async drain(chatId: string, queue: ChatQueue, sender: HeldOutboxSender): Promise<void> {
     queue.running = true
     try {
-      while (!this.stopped && queue.notBeforeMs <= this.o.now()) {
+      while (!this.stopped && this.dueAt(chatId, queue) <= this.o.now()) {
         const entry = queue.entries[0]
         if (entry === undefined) break
-        await this.attempt(queue, entry, sender)
+        if (await this.attempt(queue, entry, sender)) queue.entries.shift()
       }
     } catch (err) {
-      // The disk failed under us. The message stays in the queue; do not spin.
-      queue.notBeforeMs = this.o.now() + waitMs(DEFAULT_WAIT_S)
+      queue.pausedUntil = this.o.now() + RETRY_MS
       throw err
     } finally {
       queue.running = false
@@ -286,68 +330,91 @@ export class HeldOutbox {
     }
   }
 
-  private async attempt(queue: ChatQueue, entry: Entry, sender: HeldOutboxSender): Promise<void> {
-    const { record, name } = entry
+  /** One send. True when the message leaves the queue. */
+  private async attempt(queue: ChatQueue, entry: Entry, sender: HeldOutboxSender): Promise<boolean> {
+    const { record, id } = entry
+    if (!this.sendable(record)) return true
     const item: HeldItem = {
       kind: record.kind,
       chatId: record.chatId,
-      text: (record.repeat === true ? REPEAT_MARK : '') + record.text,
+      text: (entry.sends > 0 ? REPEAT_MARK : '') + record.text,
       parseMode: record.parseMode,
       replyTo: record.replyTo,
       silent: record.silent,
-      ...(record.fileName !== undefined ? { filePath: join(this.path(name), record.fileName) } : {}),
+      ...(record.fileName !== undefined ? { filePath: join(this.path(id), record.fileName) } : {}),
     }
-    renameSync(this.path(name, '.json'), this.path(name, '.sending'))
+    const giveUp = (err: unknown, errorClass: OutboundErrorClass): true => {
+      sender.giveUp(item, err, errorClass)
+      this.rename(entry.file, `${id}.dead`)
+      return true
+    }
+    if (entry.sends >= MAX_SENDS) {
+      return giveUp(new Error('sent twice, the outcome of both is unknown'), 'ambiguous')
+    }
+    // Before the call: after a crash the next process must know that it began.
+    if (!this.mark(entry, entry.sends + 1)) {
+      // Somebody removed the file: that is a decision, and no reason to wait.
+      if (!existsSync(this.path(entry.file))) return giveUp(new Error('its file is gone'), 'refused')
+      queue.pausedUntil = this.o.now() + RETRY_MS
+      return false
+    }
     try {
       await sender.deliver(item)
     } catch (err) {
-      const cls = classifySendError(err, MAX_WAIT_S * 1000)
-      const dressed = record.parseMode !== undefined || record.replyTo !== undefined
-      if (cls.kind === 'permanent' && dressed) {
-        // Nothing was delivered. Broken markup or a deleted original: the text
-        // still counts, so once more without either.
+      const cls = classifySendError(err, 0).kind
+      // The other classes prove that nothing was delivered.
+      if (cls !== 'ambiguous') this.mark(entry, entry.sends - 1)
+      if (cls === 'permanent') {
+        if (record.parseMode === undefined && record.replyTo === undefined) return giveUp(err, 'refused')
+        // Broken markup or a deleted original: the text still counts, so once
+        // more without either.
         if (record.parseMode === 'HTML') record.text = htmlChunkToPlain(record.text)
         delete record.parseMode
         delete record.replyTo
-      } else if (cls.kind === 'permanent' || (cls.kind === 'ambiguous' && record.repeat === true)) {
-        sender.giveUp(item, err)
-        this.drop(queue, entry)
-        return
-      } else {
-        if (cls.kind === 'ambiguous') record.repeat = true
-        const waitS = cls.kind === 'rate_limited' ? extractRetryAfterSec(err) : undefined
-        queue.notBeforeMs = this.o.now() + waitMs(waitS ?? DEFAULT_WAIT_S)
-        record.notBeforeMs = queue.notBeforeMs
-        this.o.log.warn('held outbox: waiting again', {
-          chat_id: record.chatId,
-          waiting: queue.entries.length,
-          error_class: cls.kind,
-          wait_s: Math.ceil((queue.notBeforeMs - this.o.now()) / 1000),
-        })
+        return false
       }
-      this.write(name, record)
-      rmSync(this.path(name, '.sending'), { force: true })
-      return
+      // `bans` knows the end of a ban; a 429 without one must not spin.
+      queue.pausedUntil = this.o.now() + (cls === 'rate_limited' ? MARGIN_MS : RETRY_MS)
+      this.o.log.warn('held outbox: waiting again', {
+        chat_id: record.chatId,
+        waiting: queue.entries.length,
+        error_class: cls,
+        wait_s: Math.ceil((this.dueAt(record.chatId, queue) - this.o.now()) / 1000),
+      })
+      return false
     }
-    this.drop(queue, entry)
+    this.remove(id, entry.file)
+    return true
   }
 
-  // Out of the queue first: whatever the disk says, it is not sent again by
-  // this process.
-  private drop(queue: ChatQueue, entry: Entry): void {
-    queue.entries = queue.entries.filter((e) => e !== entry)
-    this.remove(entry.name)
+  /** Put the count into the name. Memory keeps a lowered count even if the disk does not. */
+  private mark(entry: Entry, sends: number): boolean {
+    const file = `${entry.id}.${sends}.json`
+    const ok = file === entry.file || this.rename(entry.file, file)
+    if (ok) entry.file = file
+    if (ok || sends < entry.sends) entry.sends = sends
+    return ok
   }
 
-  private remove(name: string): void {
-    for (const ext of ['.tmp', '.json', '.sending', '']) {
-      rmSync(this.path(name, ext), { recursive: true, force: true })
+  private rename(from: string, to: string): boolean {
+    try {
+      renameSync(this.path(from), this.path(to))
+      return true
+    } catch (err) {
+      this.o.log.error('held outbox: rename failed', { file: from, to, error: errorText(err) })
+      return false
     }
   }
-}
 
-function waitMs(seconds: number): number {
-  return Math.ceil(Math.min(MAX_WAIT_S, Math.max(1, seconds))) * 1000 + MARGIN_MS
+  private remove(id: string, file: string): void {
+    for (const name of [file, `${id}.tmp`, id]) {
+      try {
+        rmSync(this.path(name), { recursive: true, force: true })
+      } catch (err) {
+        this.o.log.error('held outbox: not removed', { file: name, error: errorText(err) })
+      }
+    }
+  }
 }
 
 function errorText(err: unknown): string {

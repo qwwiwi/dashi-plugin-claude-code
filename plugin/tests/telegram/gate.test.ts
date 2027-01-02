@@ -1,10 +1,11 @@
+import type { MultichatPolicy } from '../../src/chats/policy-loader.js'
 import { describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
 import {
-  assertAllowedChat,
+  assertAllowedChat, isAnswerableChat,
   gateTelegramMessage,
   type GateInput,
 } from '../../src/telegram/gate.js'
@@ -157,5 +158,27 @@ describe('assertAllowedChat', () => {
     const config = makeConfig({ allowed_chat_ids: [164795011, '777'] })
     expect(() => assertAllowedChat('164795011', config)).not.toThrow()
     expect(() => assertAllowedChat('777', config)).not.toThrow()
+  })
+})
+
+describe('isAnswerableChat: a kept answer and the gates of the live sends', () => {
+  const policy = {
+    allowlist: { chats: ['-100', '-200'] },
+    chats: { '-100': {} },
+  } as unknown as MultichatPolicy
+  const config = makeConfig({ allowed_chat_ids: ['164795011', '-300'] })
+
+  test('without a policy the config decides', () => {
+    expect(isAnswerableChat('164795011', config)).toBe(true)
+    expect(isAnswerableChat('-300', config)).toBe(true)
+    expect(isAnswerableChat('-100', config)).toBe(false)
+  })
+
+  test('with a policy it decides about groups; a direct chat of the config stays allowed', () => {
+    expect(isAnswerableChat('-100', config, policy)).toBe(true)
+    expect(isAnswerableChat('-200', config, policy)).toBe(false)
+    expect(isAnswerableChat('-300', config, policy)).toBe(false)
+    expect(isAnswerableChat('164795011', config, policy)).toBe(true)
+    expect(isAnswerableChat('999', config, policy)).toBe(false)
   })
 })

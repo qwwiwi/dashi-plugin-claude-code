@@ -467,6 +467,22 @@ describe('StatusManager TTL counts silence, not the age of the turn', () => {
     expect(edits).toBeLessThanOrEqual(20)
   })
 
+  // Review 72f8: a hook every 50 seconds kept the card at an edit per second.
+  test('hooks do not speed up the edits of the timer', async () => {
+    const { mgr, api, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('0'))
+    clock.advance(MIN)
+    const before = api.calls.filter((c) => c.kind === 'edit').length
+    for (let i = 1; i <= 12; i++) {
+      await mgr.recordActivityByChatId(CHAT, toolStart(String(i)))
+      clock.advance(50_000)
+    }
+    const edits = api.calls.filter((c) => c.kind === 'edit').length - before
+    expect(edits).toBeGreaterThanOrEqual(20)
+    expect(edits).toBeLessThanOrEqual(12 + 20)
+  })
+
   test('the end of one of two parallel tools does not end the wait for the other', async () => {
     const { mgr, clock } = makeManager()
     await mgr.start(CHAT, undefined)

@@ -75,6 +75,7 @@ import { createHash } from 'node:crypto'
 
 import type { Logger } from '../log.js'
 import type { HeldItem, HeldOutbox } from './held-outbox.js'
+import { makeFloodGateError } from './rate-limited-telegram-api.js'
 import type {
   AnswerGuestQueryOpts,
   BackgroundCallOpts,
@@ -118,7 +119,7 @@ export function extractStatusCode(err: unknown): number | undefined {
 }
 
 /** The REAL retry_after of a 429 in seconds, if it carries one. */
-export function extractRetryAfterSec(err: unknown): number | undefined {
+function extractRetryAfterSec(err: unknown): number | undefined {
   if (typeof err !== 'object' || err === null) return undefined
   const e = err as { parameters?: { retry_after?: unknown }; retry_after?: unknown }
   const raw = e.parameters?.retry_after ?? e.retry_after
@@ -409,60 +410,68 @@ export function createReliableTelegramApi(
     }
   }
 
-  // Per-widget serialization (N1). A widget edit is a full-state overwrite, so
+  // Serialization by key. N1: a widget edit is a full-state overwrite, so
   // the COMPLETE operation of an edit — every attempt and every backoff — runs
   // before the next edit of the same widget (chat + message) starts. Without
   // it the inner FIFO is released during backoff and an older edit can retry
   // after a newer one already landed (old -> new -> old). Keyed per widget, so
   // different widgets never wait for each other; no global lock. A failed
   // edit only passes its turn on: the next edit starts after it settles.
-  const widgetTails = new Map<string, Promise<void>>()
+  // The answers of a chat are serialized too: see sendOrKeep.
+  const tails = new Map<string, Promise<void>>()
 
-  async function serializeWidget<T>(
-    chatId: string,
-    messageId: number,
-    run: () => Promise<T>,
-  ): Promise<T> {
-    const key = `${chatId}:${messageId}`
-    const prev = widgetTails.get(key) ?? Promise.resolve()
+  async function serialize<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const prev = tails.get(key) ?? Promise.resolve()
     const result = prev.then(run)
     const tail = result.then(
       () => undefined,
       () => undefined,
     )
-    widgetTails.set(key, tail)
+    tails.set(key, tail)
     try {
       return await result
     } finally {
       // Drop the entry once nobody queued behind us (no unbounded growth).
-      if (widgetTails.get(key) === tail) widgetTails.delete(key)
+      if (tails.get(key) === tail) tails.delete(key)
     }
   }
 
   const held = opts.held
 
   // Send an answer, or keep it when a flood ban stands in the way. A 429 was
-  // not delivered, so keeping it can never show it twice.
+  // not delivered, so keeping it can never show it twice. One answer of a chat
+  // at a time: the next one starts when it is known whether this one waits.
   async function sendOrKeep(
     item: HeldItem,
     describe: () => { method: string; chatId: string; body: string },
     send: (ownsFlood: boolean) => Promise<{ message_id: number }>,
   ): Promise<SentMessage> {
     if (held === undefined) return send(false)
+    return serialize(`answer:${item.chatId}`, () => sendOrKeepNow(held, item, describe, send))
+  }
+
+  async function sendOrKeepNow(
+    held: HeldOutbox,
+    item: HeldItem,
+    describe: () => { method: string; chatId: string; body: string },
+    send: (ownsFlood: boolean) => Promise<{ message_id: number }>,
+  ): Promise<SentMessage> {
+    let refusal: unknown
     if (held.has(item.chatId)) {
-      // Others wait already: behind them, and no call into the ban.
-      const waitS = held.hold(item)
-      if (waitS !== null) return { message_id: 0, held_s: waitS }
+      // Others wait already: behind them or not at all, never past them.
+      refusal = makeFloodGateError('send (earlier answers still wait, and this one could not be queued)', 60_000)
+    } else {
+      try {
+        return await send(true)
+      } catch (err) {
+        if (classifySendError(err, retryAfterCapMs).kind !== 'rate_limited') throw err
+        refusal = err
+      }
     }
-    try {
-      return await send(true)
-    } catch (err) {
-      if (classifySendError(err, retryAfterCapMs).kind !== 'rate_limited') throw err
-      const waitS = held.hold(item, extractRetryAfterSec(err) ?? 1)
-      if (waitS !== null) return { message_id: 0, held_s: waitS }
-      writeDeadLetterRecord(describe(), 1, err, 'rate_limited')
-      throw err
-    }
+    const waitS = held.hold(item)
+    if (waitS !== null) return { message_id: 0, held_s: waitS }
+    writeDeadLetterRecord(describe(), 1, refusal, 'rate_limited')
+    throw refusal
   }
 
   async function sendFile(
@@ -507,13 +516,12 @@ export function createReliableTelegramApi(
       }
       stampOutbound(item.chatId)
     },
-    giveUp(item, err) {
-      const cls = classifySendError(err, retryAfterCapMs).kind
+    giveUp(item, err, errorClass) {
       writeDeadLetterRecord(
         { method: `held:${item.kind}`, chatId: item.chatId, body: item.text },
         1,
         err,
-        cls === 'permanent' ? 'refused' : cls,
+        errorClass,
       )
     },
   })
@@ -598,7 +606,7 @@ export function createReliableTelegramApi(
       // the same state again) IS success. Not stamped as outbound: a state
       // edit does not ping.
       try {
-        await serializeWidget(chatId, messageId, () =>
+        await serialize(`widget:${chatId}:${messageId}`, () =>
           withRetry(
             true,
             () => raw.editWidgetData(chatId, messageId, chatData),

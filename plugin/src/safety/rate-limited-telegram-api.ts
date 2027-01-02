@@ -30,13 +30,15 @@
 //      Background calls are never 429-retried in-process either: they fail
 //      fast so the caller pauses instead of holding a sleep.
 //
-//   5. Ban per chat and method: when a 429 of a user-facing call surfaces, the
-//      same method is refused locally in that chat (a flood-gate 429 with the
-//      time left) until the retry_after has passed. Every further call would
-//      only be a round trip into the active ban (issue #123: ~220 of them).
-//      All sends of a chat count as one method; an edit or another chat learns
-//      about its own ban by its own single attempt, because Telegram limits
-//      them apart. A reply is kept meanwhile by the reliable layer.
+//   5. Ban per chat and method (flood-bans.ts): after a 429 of ANY call the same
+//      method is not called in that chat until the retry_after has passed;
+//      every call into an active ban would only be a useless round trip
+//      (issue #123: ~220 of them). A user-facing call waits for the end of a
+//      ban of at most MAX_RETRY_AFTER_S; otherwise the call is refused locally
+//      (a flood-gate 429 with the time left), and the reliable layer keeps a
+//      reply meanwhile. All sends of a chat count as one method; an edit or
+//      another chat learns about its own ban by its own attempt, because
+//      Telegram limits them apart.
 //
 // Methods that don't consume the send-bucket: editMessageText (Telegram's
 // edit limits are far more lenient), setMessageReaction, sendChatAction,
@@ -49,6 +51,7 @@
 // virtual time.
 
 import type { Logger } from '../log.js'
+import { FloodBans, MAX_BAN_S } from './flood-bans.js'
 import type {
   AnswerGuestQueryOpts,
   BackgroundCallOpts,
@@ -125,6 +128,8 @@ export interface RateLimitOptions {
   globalBurstCapacity?: number
   maxRetries?: number
   jitterMaxMs?: number
+  /** Known bans, shared with the queue of kept replies. Default: in memory. */
+  bans?: FloodBans
   /** Test seam: replace Date.now() for deterministic virtual time. */
   now?: () => number
   /** Test seam: replace setTimeout-based sleep. */
@@ -143,11 +148,8 @@ interface Grammy429 {
 // once and the flood gate (layer 4) holds background traffic for the REAL
 // retry_after.
 const MAX_RETRY_AFTER_S = 60
-// Sanity ceiling for the flood gate only (a NaN-ish / absurd value must not
-// silence the bot for weeks). Real Telegram bans observed: up to ~7h.
-const MAX_FLOOD_GATE_S = 24 * 60 * 60
 
-// `retryAfter` = REAL value (seconds, ≥1, ceiling MAX_FLOOD_GATE_S);
+// `retryAfter` = REAL value (seconds, ≥1, ceiling MAX_BAN_S);
 // callers decide whether it is short enough to sleep on in-process.
 function parse429(err: unknown): { retryAfter: number } | null {
   if (typeof err !== 'object' || err === null) return null
@@ -158,7 +160,7 @@ function parse429(err: unknown): { retryAfter: number } | null {
   if (typeof after !== 'number' || !Number.isFinite(after) || after < 1) {
     return { retryAfter: 1 }
   }
-  return { retryAfter: Math.min(MAX_FLOOD_GATE_S, Math.ceil(after)) }
+  return { retryAfter: Math.min(MAX_BAN_S, Math.ceil(after)) }
 }
 
 /** Marker on the locally-built 429 thrown while the flood gate is closed. */
@@ -197,7 +199,7 @@ export function isProgressBusyError(err: unknown): err is ProgressBusyError {
   )
 }
 
-function makeFloodGateError(method: string, remainingMs: number): FloodGateError {
+export function makeFloodGateError(method: string, remainingMs: number): FloodGateError {
   const retryAfter = Math.max(1, Math.ceil(remainingMs / 1000))
   const err = new Error(
     `Too Many Requests: flood gate closed, ${method} skipped locally (retry after ${retryAfter})`,
@@ -271,17 +273,15 @@ export function createRateLimitedTelegramApi(
     }
   }
 
-  // Layer 5: `<method>:<chat>` → epoch ms of the end of its ban.
-  const bans = new Map<string, number>()
+  const bans = opts.bans ?? new FloodBans({ now })
 
-  function throwIfBanned(method: string, chatId: string | undefined): void {
-    if (chatId === undefined) return
-    const key = `${method}:${chatId}`
-    const until = bans.get(key)
-    if (until === undefined) return
-    const left = until - now()
-    if (left > 0) throw makeFloodGateError(method, left)
-    bans.delete(key)
+  // Layer 5: returns when the method may be called in this chat.
+  async function passBan(method: string, chatId: string, mode: CallMode): Promise<void> {
+    // Again after the sleep: a sibling call may have met a longer ban meanwhile.
+    for (let left = bans.leftMs(method, chatId); left > 0; left = bans.leftMs(method, chatId)) {
+      if (mode === 'background' || left > MAX_RETRY_AFTER_S * 1000) throw makeFloodGateError(method, left)
+      await sleep(left)
+    }
   }
 
   function gateRemainingMs(): number {
@@ -333,7 +333,7 @@ export function createRateLimitedTelegramApi(
   // (see `strictUntil`). Every 429 extends the gate.
   async function withRetry<T>(
     method: string,
-    chatId: string | undefined,
+    chatId: string,
     op: () => Promise<T>,
     mode: CallMode = 'normal',
   ): Promise<T> {
@@ -346,8 +346,7 @@ export function createRateLimitedTelegramApi(
     let attempt = 0
     let lastErr: unknown
     while (true) {
-      // Also after a sleep: a sibling call may have met a long ban meanwhile.
-      if (mode === 'normal') throwIfBanned(method, chatId)
+      await passBan(method, chatId, mode)
       attempt += 1
       try {
         return await op()
@@ -355,15 +354,11 @@ export function createRateLimitedTelegramApi(
         const r = parse429(err)
         if (r === null) throw err
         noteFlood(method, r.retryAfter)
+        bans.note(method, chatId, r.retryAfter)
         lastErr = err
         // A long ban is not slept on in-process — the caller sees the 429
         // now, and the gate keeps everything else off the API meanwhile.
-        if (attempt >= maxAttempts || r.retryAfter > MAX_RETRY_AFTER_S) {
-          if (mode === 'normal' && chatId !== undefined) {
-            bans.set(`${method}:${chatId}`, now() + r.retryAfter * 1000)
-          }
-          break
-        }
+        if (attempt >= maxAttempts || r.retryAfter > MAX_RETRY_AFTER_S) break
         const jitter =
           cfg.jitterMaxMs > 0 ? Math.floor(Math.random() * cfg.jitterMaxMs) : 0
         const waitTotalMs = r.retryAfter * 1000 + jitter
@@ -402,7 +397,7 @@ export function createRateLimitedTelegramApi(
     try {
       await prev.catch(() => {})
       // Before a token is taken: a banned chat must not spend the global budget.
-      if (mode === 'normal') throwIfBanned('send', chatId)
+      await passBan('send', chatId, mode)
       await waitForCapacity(state)
       return await withRetry('send', chatId, op, mode)
     } finally {
@@ -430,6 +425,9 @@ export function createRateLimitedTelegramApi(
   ): Promise<T> {
     const gated = gateRemainingMs()
     if (gated > 0) throw makeFloodGateError(method, gated)
+    // No await: the order with a reply made in the same moment must not change.
+    const banned = bans.leftMs(method, chatId)
+    if (banned > 0) throw makeFloodGateError(method, banned)
     if (!ignoreBudget) {
       const state = getChatState(chatId)
       if (state.foreground > 0) throw makeProgressBusyError(method, 1000)
@@ -448,7 +446,10 @@ export function createRateLimitedTelegramApi(
       return await op()
     } catch (err) {
       const r = parse429(err)
-      if (r !== null) noteFlood(method, r.retryAfter, true)
+      if (r !== null) {
+        noteFlood(method, r.retryAfter, true)
+        bans.note(method, chatId, r.retryAfter)
+      }
       throw err
     }
   }
@@ -500,18 +501,15 @@ export function createRateLimitedTelegramApi(
           raw.editRichMessage(chatId, messageId, rawMarkdown),
         )
       }
-      if (richEditOpts?.background === true) {
-        return withRetry(
-          'editRichMessage',
-          chatId,
-          () => raw.editRichMessage(chatId, messageId, rawMarkdown),
-          'background',
-        )
-      }
       // Edits target a message already on screen — they do not create a new
-      // one, so they do not go through the per-chat send queue. Pass straight
-      // through, exactly like editMessageText does.
-      return raw.editRichMessage(chatId, messageId, rawMarkdown)
+      // one, so they do not go through the per-chat send queue, exactly like
+      // editMessageText.
+      return withRetry(
+        'editRichMessage',
+        chatId,
+        () => raw.editRichMessage(chatId, messageId, rawMarkdown),
+        richEditOpts?.background === true ? 'background' : 'normal',
+      )
     },
 
     async sendRichMessage(
@@ -619,7 +617,7 @@ export function createRateLimitedTelegramApi(
       // one-shot by contract — there is never a second send to order after.
       // The 429-retry wrapper still applies (a retry of a FAILED call does
       // not double-answer; Telegram only consumes the query on success).
-      return withRetry('answerGuestQuery', undefined, () =>
+      return withRetry('answerGuestQuery', 'guest', () =>
         raw.answerGuestQuery(guestQueryId, text, guestOpts),
       )
     },

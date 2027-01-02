@@ -55,8 +55,10 @@ import {
   type ToolDeps,
 } from './channel/tools.js'
 import { createSafeTelegramApi } from './safety/safe-telegram-api.js'
+import { isAnswerableChat } from './telegram/gate.js'
 import { createRateLimitedTelegramApi } from './safety/rate-limited-telegram-api.js'
 import { createReliableTelegramApi } from './safety/reliable-telegram-api.js'
+import { FloodBans } from './safety/flood-bans.js'
 import { HeldOutbox } from './safety/held-outbox.js'
 import { OutboundActivityTracker } from './status/outbound-activity.js'
 import { HeartbeatMonitor } from './status/heartbeat-monitor.js'
@@ -391,11 +393,9 @@ if (config.multichat.enabled) {
 
 mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 
-// The poller with update_tap and the journal of the live phrase are written until
-// the process has stopped (2 s at most): with either, the lock is kept as long,
-// and the next process waits for it. So it is while a kept answer is being sent
-// (heldOutbox), whatever the config: the next process would send it again.
-const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true
+// The lock is kept until the process has stopped (2 s at most after a signal),
+// and the next process waits for it: until then this one writes its state and may
+// be sending a kept answer (heldOutbox), which the next one would send again.
 if (!(await acquireTokenLock(statePaths, 5_000))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
@@ -441,7 +441,10 @@ bot.use(
 // OUTERMOST so its verdict reflects the final outcome of the whole stack.
 // No call site can bypass — the raw reference is shadowed below.
 const rawTelegramApi = createTelegramApi(bot, env.TELEGRAM_BOT_TOKEN)
-const rateLimitedTelegramApi = createRateLimitedTelegramApi(rawTelegramApi, log)
+// The public half of the token: bans and kept answers belong to one bot.
+const botId = env.TELEGRAM_BOT_TOKEN.split(':')[0] ?? ''
+const floodBans = new FloodBans({ file: join(statePaths.root, 'flood-bans.json'), botId, log })
+const rateLimitedTelegramApi = createRateLimitedTelegramApi(rawTelegramApi, log, { bans: floodBans })
 // The bot token itself is included in extraSecrets so any code path that
 // accidentally tries to ship the token (e.g. error message including a
 // URL-with-token from grammy) gets it scrubbed before the bytes leave us.
@@ -470,6 +473,9 @@ const outboundTracker = new OutboundActivityTracker()
 const heldOutbox = new HeldOutbox({
   dir: join(statePaths.root, 'held-outbound'),
   log,
+  botId,
+  bans: floodBans,
+  isAllowed: (chatId) => isAnswerableChat(chatId, config, multichatPolicy),
   redact: (text) => redactSecrets(text, apiSecrets),
 })
 const telegramApi = createReliableTelegramApi(safeTelegramApi, log, {
@@ -1608,8 +1614,8 @@ function shutdown(): void {
     log.warn('album drain failed', { error: err instanceof Error ? err.message : String(err) })
   }
 
-  // The next process must not begin while this one still writes its state.
-  if (!holdsBotToExit && !heldOutbox.sending) tokenLock.release(statePaths)
+  // The lock goes last: the next process must not begin while this one still
+  // writes its state or sends.
   const exit = (): void => {
     tokenLock.release(statePaths)
     process.exit(0)

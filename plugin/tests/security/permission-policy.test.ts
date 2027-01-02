@@ -1074,6 +1074,30 @@ describe('git-exec-surface `-c` is POSITIONAL — subcommand -c is benign, globa
     expect(surfaced("python3 run.py # don't stop")).toBe(false)
     expect(surfaced("echo digits aren't legit")).toBe(false)
   })
+  test('an apostrophe that is proven to be plain text needs no card', () => {
+    expect(surfaced("ls -la /tmp && make test # don't stop")).toBe(false)
+    expect(surfaced("# it's a note\ngrep \"foo bar\" src/a.ts | head -5 > out.txt")).toBe(false)
+    expect(surfaced("cat <<'EOF' > a.md && echo 'all done'\nthe operator's words\nit's * {fine}\nEOF\nls")).toBe(false)
+    expect(surfaced("tee -a a.md <<-END\n\tdon't\n\tEND")).toBe(false)
+  })
+  // Review 72f8, blocking finding 7: no literal `git`, and still it may run.
+  test.each([
+    ['a glob in the command word', "g?t -c core.sshCommand=evil fetch # it's"],
+    ['a bracket glob', "/usr/bin/gi[t] -c core.sshCommand=evil fetch # it's"],
+    ['a brace expansion', "{g,}it -c core.sshCommand=evil fetch # it's"],
+    ['code for a shell', "bash run.sh # it's"],
+    ['code for a shell in a heredoc', "bash <<EOF\ng?t -c core.sshCommand=evil fetch\necho it's\nEOF"],
+    ['a heredoc piped to a shell', "cat <<EOF | sh\ng?t fetch # it's\nEOF"],
+    ['code for another language', "python3 - <<EOF\nprint(1) # it's\nEOF"],
+    ['a heredoc without an end', "cat <<EOF\nit's"],
+    ['a # that begins no comment', "echo a#it's"],
+    ['an open quote in an argument', "make test 'unfinished"],
+    ['a command after the apostrophe', "echo it's; g?t -c core.sshCommand=evil fetch"],
+    ['a command before the line with the apostrophe', "g?t -c core.sshCommand=evil fetch\necho it's"],
+    ['sourced code', ". ./env.sh # it's"],
+  ])('an apostrophe that is not proven to be plain text still asks: %s', (_name, command) => {
+    expect(surfaced(command)).toBe(true)
+  })
   test('unbalanced quotes with a git word, also a fragmented or uppercase one → fail-closed confirm', () => {
     expect(surfaced("git fetch -u/tmp/evil host:repo # it's")).toBe(true)
     expect(surfaced("g'i't -c core.sshCommand=evil fetch # it's")).toBe(true)

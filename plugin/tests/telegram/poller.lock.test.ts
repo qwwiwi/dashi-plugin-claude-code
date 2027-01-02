@@ -238,3 +238,53 @@ describe('tokenLock atomic acquire (FIX-B: hard stale-pid race)', () => {
     expect(result).toBe(false)
   })
 })
+
+// Review 72f8, blocking finding 4: the pid file alone has a gap between the
+// reading of a stale pid and the unlink. The lock of the system has none.
+describe('tokenLock: the lock of the operating system', () => {
+  // Another process that takes the lock with the real code and keeps it.
+  async function holder(): Promise<ReturnType<typeof Bun.spawn>> {
+    const child = Bun.spawn({
+      cmd: [process.execPath, '-e', `
+        const { tokenLock } = await import(${JSON.stringify(join(import.meta.dir, '../../src/telegram/poller.ts'))})
+        const ok = tokenLock.acquire({ pid: ${JSON.stringify(paths.pid)} })
+        Bun.spawnSync(['true'])
+        Bun.gc(true)
+        console.log(ok ? 'held' : 'refused')
+        await new Promise((r) => setTimeout(r, 30000))`],
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    const { value } = await (child.stdout as ReadableStream<Uint8Array>).getReader().read()
+    expect(new TextDecoder().decode(value)).toContain('held')
+    return child
+  }
+
+  test('a starter that has read a stale pid does not unlink the lock of a live one', async () => {
+    const child = await holder()
+    try {
+      // What the paused starter saw before the other one came.
+      writeFileSync(paths.pid, '999999')
+      expect(tokenLock.acquire(paths)).toBe(false)
+      expect(readFileSync(paths.pid, 'utf8')).toBe('999999')
+      rmSync(paths.pid)
+      expect(tokenLock.acquire(paths)).toBe(false)
+    } finally {
+      child.kill('SIGKILL')
+      await child.exited
+    }
+    // The system frees the lock of a killed process, whatever it left behind.
+    expect(tokenLock.acquire(paths)).toBe(true)
+    tokenLock.release(paths)
+  })
+
+  test('release gives it up, and a refusal by pid does not keep it', async () => {
+    expect(tokenLock.acquire(paths)).toBe(true)
+    tokenLock.release(paths)
+    writeFileSync(paths.pid, String(process.ppid)) // an older version holds the bot
+    expect(tokenLock.acquire(paths)).toBe(false)
+    rmSync(paths.pid)
+    const child = await holder()
+    child.kill('SIGKILL')
+    await child.exited
+  })
+})
