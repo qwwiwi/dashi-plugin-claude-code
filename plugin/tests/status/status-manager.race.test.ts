@@ -252,7 +252,7 @@ describe('StatusManager — concurrent start() (HIGH #3)', () => {
     // Pre-fix: both calls passed `entries.has(chatId)` check and both
     // fired sendMessage. The lifecycle FIFO must serialize them so the
     // second call sees the first's state and supersedes it (one
-    // sendMessage for it, plus an "Остановлено: superseded" edit on
+    // sendMessage for it, plus a closing edit on
     // the first).
     const { mgr, api } = makeManager()
 
@@ -276,12 +276,12 @@ describe('StatusManager — concurrent start() (HIGH #3)', () => {
     const sends = api.calls.filter((c) => c.kind === 'send')
     expect(sends.length).toBe(2)
     // First start's bubble is superseded — there is exactly one edit
-    // pointing at h1's messageId carrying the "superseded" reason.
+    // pointing at h1's messageId saying that the next one goes on.
     const supersededEdits = api.calls.filter(
       (c) => c.kind === 'edit' && c.messageId === h1.messageId,
     )
     expect(supersededEdits.length).toBe(1)
-    expect(supersededEdits[0]!.text).toContain('superseded')
+    expect(supersededEdits[0]!.text).toContain('Продолжение в новом сообщении')
     // Second start's entry is the live one.
     expect(mgr.isActive(CHAT)).toBe(true)
   })

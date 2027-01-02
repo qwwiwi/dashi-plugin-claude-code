@@ -74,6 +74,7 @@ function chatActionFor(state: StatusState): ChatAction | null {
     case 'tool':
     case 'activity':
       return 'typing'
+    case 'continued':
     case 'stopped':
     case 'error':
       return null
@@ -82,6 +83,7 @@ function chatActionFor(state: StatusState): ChatAction | null {
 
 export type StatusState =
   | { kind: 'typing' }
+  | { kind: 'continued' }
   | { kind: 'thinking' }
   | { kind: 'tool'; toolName: string }
   | { kind: 'activity'; snapshot: ActivitySnapshot }
@@ -98,6 +100,13 @@ const ACTIVITY_MAX_BUFFER = 10
 // always edit immediately. Mirrors gateway.py:1738 `_last_tool_render` + 5 s
 // throttle in `_TaskBoundaryTracker`.
 const ACTIVITY_EDIT_THROTTLE_MS = 5000
+
+// How long a running tool may be silent before the card is taken for dead.
+const MAX_TOOL_SILENCE_MS = 60 * 60_000
+// After this much silence only the seconds of the card change, and they are
+// edited this rarely: an edit per second for an hour would earn a flood ban.
+const SILENT_AFTER_MS = 60_000
+const SILENT_EDIT_INTERVAL_MS = 30_000
 
 // Per-chat 403/forbidden cache. After Telegram returns 401/403 on a
 // chat surface (bot kicked, chat 403, user blocked), subsequent
@@ -232,6 +241,13 @@ interface InternalEntry {
   // Map tool_use_id → call buffer index, so PostToolUse Agent can update
   // the recorded line with a short done summary.
   toolUseIndex: Map<string, number>
+  // Last sign of life (start, update, hook event): `ttl_ms` counts from here.
+  lastEventAt: number
+  // Tools that started and have not ended. A single long one sends no events
+  // in between, so while it runs silence does not mean that the turn is dead.
+  runningTools: Set<string>
+  // Last edit made by the timer (see SILENT_EDIT_INTERVAL_MS).
+  lastTickEditAt: number
   // Edit-error classifier outputs map here:
   //   • disabled — set when a 401/403 from Telegram terminates the chat
   //     surface. editSafely / ensureBubble bail without an attempt. The
@@ -271,6 +287,8 @@ function renderState(state: StatusState, tick: number, nowMs: number): string {
       return `<i>🔧 ${escapeHtml(state.toolName)}</i>`
     case 'activity':
       return renderActivityBlock(state.snapshot, nowMs)
+    case 'continued':
+      return '<i>Продолжение в новом сообщении</i>'
     case 'stopped': {
       const tail = state.reason ? `: ${escapeHtml(state.reason)}` : ''
       return `<i>Остановлено${tail}</i>`
@@ -486,7 +504,7 @@ export class StatusManager {
     initialState: StatusState,
   ): Promise<StatusHandle> {
     // Only one active status per chat at a time: finalise the previous one
-    // (edit the old message to "Остановлено: superseded" and clear timers)
+    // (edit the old message to "Продолжение в новом сообщении", clear timers)
     // so we don't leak a stale "Печатает…" message on top of the new one.
     // Album-path callers in handlers.ts call start() once per album item;
     // without this terminate step the first item's pulse stays forever.
@@ -507,11 +525,8 @@ export class StatusManager {
       this.stopTimers(prev)
       this.entries.delete(chatId)
       if (!prev.bubbleSuppressed && !prev.disabled) {
-        const supersededText = renderState(
-          { kind: 'stopped', reason: 'superseded' },
-          0,
-          this.now(),
-        )
+        // Not «Остановлено»: the work goes on under the next message.
+        const supersededText = renderState({ kind: 'continued' }, 0, this.now())
         try {
           await this.telegramApi.editMessageText(
             chatId,
@@ -603,6 +618,9 @@ export class StatusManager {
       // applies AFTER a render has actually occurred.
       lastToolRenderAt: Number.NEGATIVE_INFINITY,
       toolUseIndex: new Map(),
+      lastEventAt: this.now(),
+      runningTools: new Set(prev?.runningTools),
+      lastTickEditAt: Number.NEGATIVE_INFINITY,
       disabled: false,
       messageGoneRecoveryDone: false,
       parseDowngraded: false,
@@ -650,7 +668,11 @@ export class StatusManager {
         return
       }
       live.tick += 1
-      if (!live.bubbleSuppressed) {
+      const t = this.now()
+      const resting =
+        t - live.lastEventAt >= SILENT_AFTER_MS && t - live.lastTickEditAt < SILENT_EDIT_INTERVAL_MS
+      if (!live.bubbleSuppressed && !resting) {
+        live.lastTickEditAt = t
         const next = renderState(live.state, live.tick, this.now())
         void this.editSafely(live, next)
       }
@@ -659,15 +681,26 @@ export class StatusManager {
     }
     entry.intervalHandle = this.setTimer(tick, this.config.status.interval_ms)
 
-    // TTL guard. On expiry we cancel with reason='ttl' so the message turns
+    // TTL guard: `ttl_ms` without a sign of life, not the age of the turn. A
+    // running tool is silent until it ends, so it holds the guard back, up to
+    // MAX_TOOL_SILENCE_MS (its end may never be reported). On expiry we cancel with reason='ttl' so the message turns
     // into "Остановлено: ttl" rather than vanishing silently. When the
     // bubble was suppressed end-to-end (pure typing session that timed
     // out) cancel() turns into a quiet cleanup with no Telegram edit.
-    entry.ttlHandle = this.setTimer(() => {
+    const ttlCheck = (): void => {
       const live = this.entries.get(chatId)
       if (!live || live.generation !== generation) return
-      void this.cancel(chatId, 'ttl')
-    }, this.config.status.ttl_ms)
+      const ttl = this.config.status.ttl_ms
+      const allowed = live.runningTools.size > 0 ? Math.max(ttl, MAX_TOOL_SILENCE_MS) : ttl
+      const silent = this.now() - live.lastEventAt
+      if (silent >= allowed) {
+        void this.cancel(chatId, 'ttl')
+        return
+      }
+      // At most one ttl ahead: the tool may end meanwhile.
+      live.ttlHandle = this.setTimer(ttlCheck, Math.min(ttl, allowed - silent))
+    }
+    entry.ttlHandle = this.setTimer(ttlCheck, this.config.status.ttl_ms)
 
     return {
       chatId: handle.chatId,
@@ -827,6 +860,7 @@ export class StatusManager {
       // Stale handle — caller is editing something already completed.
       return
     }
+    entry.lastEventAt = this.now()
     entry.state = state
     // Reset tick on state change so the ellipsis animation restarts at 1.
     entry.tick = 0
@@ -898,12 +932,15 @@ export class StatusManager {
     if (entry.disabled) return
 
     const now = this.now()
+    entry.lastEventAt = now
     let shouldRender = false
     let isAgentEvent = false
 
     switch (event.kind) {
       case 'session_start':
       case 'reasoning': {
+        // A new prompt: whatever ran before has ended.
+        entry.runningTools.clear()
         entry.activityPhase = 'reasoning'
         shouldRender = true
         break
@@ -924,6 +961,7 @@ export class StatusManager {
           }
           entry.toolUseIndex = rebuilt
         }
+        entry.runningTools.add(event.toolUseId)
         entry.toolUseIndex.set(event.toolUseId, entry.activityCalls.length - 1)
         entry.activityPhase = 'tool'
 
@@ -939,6 +977,7 @@ export class StatusManager {
         break
       }
       case 'tool_end': {
+        entry.runningTools.delete(event.toolUseId)
         entry.activityPhase = 'reasoning'
         // For Agent PostToolUse, attach a short done summary to the matching
         // line — capped at 30 chars + masked AT STORE TIME (review §7).

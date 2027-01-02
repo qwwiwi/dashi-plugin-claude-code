@@ -209,8 +209,8 @@ describe('StatusManager.start', () => {
 
   test('start finalises previous active status before opening a new one', async () => {
     // M3 fix: only one active status per chat. Calling start() twice in a
-    // row must edit the prior message to a terminal label ("Остановлено:
-    // superseded") before sending the new typing message, otherwise the
+    // row must edit the prior message to a terminal label ("Продолжение в
+    // новом сообщении") before sending the new typing message, otherwise the
     // album path leaks stale pulsing status messages.
     const { mgr, api } = makeManager()
     const firstHandle = await mgr.start('164795011', undefined)
@@ -218,11 +218,11 @@ describe('StatusManager.start', () => {
     await mgr.start('164795011', undefined)
     const edits = api.calls.filter((c) => c.kind === 'edit')
     expect(edits.length).toBeGreaterThanOrEqual(1)
-    // The cancel-edit targets the FIRST message id and ends with "superseded".
+    // The closing edit targets the FIRST message id and does not read as a stop.
     const cancelEdit = edits.find((e) => e.messageId === firstHandle.messageId)
     expect(cancelEdit).toBeDefined()
-    expect(cancelEdit!.text).toContain('Остановлено')
-    expect(cancelEdit!.text).toContain('superseded')
+    expect(cancelEdit!.text).toContain('Продолжение в новом сообщении')
+    expect(cancelEdit!.text).not.toContain('Остановлено')
     // Two distinct send calls — one per start().
     expect(api.calls.filter((c) => c.kind === 'send').length).toBe(2)
   })
@@ -431,6 +431,80 @@ describe('StatusManager TTL guard', () => {
     const editsAfter = api.calls.filter((c) => c.kind === 'edit').length
     // No "Остановлено: ttl" edit should appear after complete.
     expect(editsAfter).toBe(editsBefore)
+  })
+})
+
+// Issue #119: the card and «печатает…» stopped in the middle of a long tool run.
+describe('StatusManager TTL counts silence, not the age of the turn', () => {
+  const CHAT = '164795011'
+  const MIN = 60_000
+  const toolStart = (id: string) =>
+    ({ kind: 'tool_start', toolName: 'Bash', toolUseId: id, toolInput: { command: 'make' } }) as const
+  const toolEnd = (id: string) => ({ kind: 'tool_end', toolName: 'Bash', toolUseId: id, toolInput: {} }) as const
+
+  test('one tool running longer than ttl_ms keeps the typing pulse and the seconds', async () => {
+    const { mgr, api, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    clock.advance(12 * MIN)
+    expect(mgr.isActive(CHAT)).toBe(true)
+    const before = api.calls.length
+    clock.advance(MIN)
+    const late = api.calls.slice(before)
+    expect(late.filter((c) => c.kind === 'chat_action').length).toBeGreaterThanOrEqual(14)
+    expect(late.filter((c) => c.kind === 'edit').length).toBeGreaterThan(0)
+  })
+
+  test('the seconds of a long silent tool are not edited on every tick', async () => {
+    const { mgr, api, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    clock.advance(2 * MIN)
+    const before = api.calls.filter((c) => c.kind === 'edit').length
+    clock.advance(10 * MIN)
+    const edits = api.calls.filter((c) => c.kind === 'edit').length - before
+    expect(edits).toBeGreaterThanOrEqual(15)
+    expect(edits).toBeLessThanOrEqual(20)
+  })
+
+  test('the end of one of two parallel tools does not end the wait for the other', async () => {
+    const { mgr, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    await mgr.recordActivityByChatId(CHAT, toolStart('b'))
+    await mgr.recordActivityByChatId(CHAT, toolEnd('b'))
+    clock.advance(12 * MIN)
+    expect(mgr.isActive(CHAT)).toBe(true)
+  })
+
+  test('an event starts the ttl again; silence with no tool running still ends it', async () => {
+    const { mgr, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    clock.advance(4 * MIN)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    await mgr.recordActivityByChatId(CHAT, toolEnd('a'))
+    clock.advance(4 * MIN)
+    expect(mgr.isActive(CHAT)).toBe(true)
+    clock.advance(MIN + 1)
+    expect(mgr.isActive(CHAT)).toBe(false)
+  })
+
+  test('a new message during a long tool: the new card waits for the same tool', async () => {
+    const { mgr, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    clock.advance(MIN)
+    await mgr.start(CHAT, undefined)
+    clock.advance(12 * MIN)
+    expect(mgr.isActive(CHAT)).toBe(true)
+  })
+
+  test('a tool whose end never comes does not keep the card for ever', async () => {
+    const { mgr, clock } = makeManager()
+    await mgr.start(CHAT, undefined)
+    await mgr.recordActivityByChatId(CHAT, toolStart('a'))
+    clock.advance(61 * MIN)
+    expect(mgr.isActive(CHAT)).toBe(false)
   })
 })
 
