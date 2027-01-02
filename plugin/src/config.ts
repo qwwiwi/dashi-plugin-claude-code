@@ -1194,9 +1194,9 @@ export interface ModelContextWindowRule {
 export const MODEL_CONTEXT_WINDOWS: ReadonlyArray<ModelContextWindowRule> = [
   // Fable 5 ships a 1M-token context window.
   { match: 'fable', windowTokens: 1_000_000 },
-  // Opus 5 — base window 200k; the 1M variant is requested via the [1m]
-  // marker (checked BEFORE this table), exactly like Opus 4.8.
-  { match: 'claude-opus-5', windowTokens: 200_000 },
+  // Opus 5.x ships a 1M-token context window, with or without the [1m] marker
+  // (issue #122). A plan that still gives 200k: set `context_window_tokens`.
+  { match: 'claude-opus-5', windowTokens: 1_000_000 },
   // Opus 4.x (any minor) — 200k.
   { match: 'claude-opus-4', windowTokens: 200_000 },
   // Sonnet 5 / Sonnet 4 — 200k (see note above re: Sonnet-5).

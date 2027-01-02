@@ -26,6 +26,12 @@ describe('resolveContextWindowForModel — family table', () => {
     expect(resolveContextWindowForModel('some-fable-variant')).toBe(1_000_000)
   })
 
+  // Issue #122: a live 342k session was shown as «100% (342k / 200k)».
+  test('opus 5 (any minor) → 1M without a marker', () => {
+    expect(resolveContextWindowForModel('claude-opus-5')).toBe(1_000_000)
+    expect(resolveContextWindowForModel('claude-opus-5-6')).toBe(1_000_000)
+  })
+
   test('opus 4.x (any minor) → 200k', () => {
     expect(resolveContextWindowForModel('claude-opus-4-8')).toBe(200_000)
     expect(resolveContextWindowForModel('claude-opus-4-6')).toBe(200_000)
@@ -226,41 +232,41 @@ describe('parseLaunchModelFlag', () => {
 describe('resolveContextWindowForModel — launch flag', () => {
   test('bare transcript id + [1m] launch flag for the SAME model → 1M', () => {
     expect(
-      resolveContextWindowForModel('claude-opus-5', { launchModel: 'claude-opus-5[1m]' }),
+      resolveContextWindowForModel('claude-opus-4-8', { launchModel: 'claude-opus-4-8[1m]' }),
     ).toBe(1_000_000)
     // Case-insensitive, and the real tmux argv form.
     expect(
-      resolveContextWindowForModel('CLAUDE-OPUS-5', { launchModel: 'claude-opus-5[1m]' }),
+      resolveContextWindowForModel('CLAUDE-OPUS-4-8', { launchModel: 'claude-opus-4-8[1m]' }),
     ).toBe(1_000_000)
   })
 
   test('launch flag WITHOUT the marker changes nothing', () => {
     expect(
-      resolveContextWindowForModel('claude-opus-5', { launchModel: 'claude-opus-5' }),
+      resolveContextWindowForModel('claude-opus-4-8', { launchModel: 'claude-opus-4-8' }),
     ).toBe(200_000)
   })
 
   // codex HIGH 2026-08-18: a family match in either direction let a short alias
   // claim 1M for every model of that family. Exact id equality only.
   test('a short alias launch flag does NOT prove 1M for a concrete id', () => {
-    expect(resolveContextWindowForModel('claude-opus-5', { launchModel: 'opus[1m]' })).toBe(200_000)
-    expect(resolveContextWindowForModel('opus', { launchModel: 'claude-opus-5[1m]' })).toBe(200_000)
+    expect(resolveContextWindowForModel('claude-opus-4-8', { launchModel: 'opus[1m]' })).toBe(200_000)
+    expect(resolveContextWindowForModel('opus', { launchModel: 'claude-opus-4-8[1m]' })).toBe(200_000)
   })
 
   test('a DIFFERENT model now serving does not inherit the launch window', () => {
     // Mid-session /model switch: launched opus-5[1m], sonnet is serving.
     expect(
-      resolveContextWindowForModel('claude-sonnet-5', { launchModel: 'claude-opus-5[1m]' }),
+      resolveContextWindowForModel('claude-sonnet-5', { launchModel: 'claude-opus-4-8[1m]' }),
     ).toBe(200_000)
     expect(
-      resolveContextWindowForModel('claude-opus-4-6', { launchModel: 'claude-opus-5[1m]' }),
+      resolveContextWindowForModel('claude-opus-4-6', { launchModel: 'claude-opus-4-8[1m]' }),
     ).toBe(200_000)
   })
 
   test('operator override still wins over the launch flag', () => {
     expect(
-      resolveContextWindowForModel('claude-opus-5', {
-        launchModel: 'claude-opus-5[1m]',
+      resolveContextWindowForModel('claude-opus-4-8', {
+        launchModel: 'claude-opus-4-8[1m]',
         override: 300_000,
       }),
     ).toBe(300_000)
@@ -268,7 +274,7 @@ describe('resolveContextWindowForModel — launch flag', () => {
 
   test('absent model with a [1m] launch flag stays on the fallback', () => {
     expect(
-      resolveContextWindowForModel(undefined, { launchModel: 'claude-opus-5[1m]' }),
+      resolveContextWindowForModel(undefined, { launchModel: 'claude-opus-4-8[1m]' }),
     ).toBe(DEFAULT_CONTEXT_WINDOW_TOKENS)
   })
 })
