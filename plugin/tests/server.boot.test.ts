@@ -172,10 +172,12 @@ describe('update tap in server.ts', () => {
   })
 
   test('with the key the process lock is given up at the exit only, and the next process waits for it', () => {
-    expect(source).toContain('acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0)')
+    expect(source).toContain('acquireTokenLock(statePaths, 5_000)')
     const shutdown = source.slice(source.indexOf('function shutdown()'), source.indexOf("process.stdin.on('end', shutdown)"))
     expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(2)
-    expect(shutdown).toContain('if (!holdsBotToExit) tokenLock.release(statePaths)')
+    // Nor while a kept answer is on its way: the next process would repeat it.
+    expect(shutdown).toContain('if (!holdsBotToExit && !heldOutbox.sending) tokenLock.release(statePaths)')
+    expect(shutdown).toContain('heldOutbox.stop()')
     expect(shutdown).toMatch(/const exit = \(\): void => \{\s+tokenLock\.release\(statePaths\)\s+process\.exit\(0\)\s+\}\s+setTimeout\(exit, 2000\)/)
     expect(shutdown).toMatch(/steps: \[stopPoller, [^\]]*\],\s+stopBot: \(\) => bot\.stop\(\),\s+exit,/)
   })

@@ -36,6 +36,11 @@
 // their 429s (real or the flood gate's local skip) are an expected pause
 // signal, not lost user content, so they rethrow WITHOUT a dead-letter record.
 //
+// A send marked `keepOnFlood` (an answer: the reply tool, the group outbox, the
+// fallback reply) is not lost either: with `held` wired it is kept on disk and
+// sent after the ban, and the call resolves with `held_s` (issue #123; see
+// held-outbox.ts). Only when it cannot be kept it fails as described above.
+//
 // On a transient failure we don't retry, or on pre_send exhaustion → write a
 // dead-letter record (chat_id, method, payload hash, error) under the
 // `outbound` bucket and rethrow so the tool result is honest. Permanent 4xx
@@ -69,6 +74,7 @@
 import { createHash } from 'node:crypto'
 
 import type { Logger } from '../log.js'
+import type { HeldItem, HeldOutbox } from './held-outbox.js'
 import type {
   AnswerGuestQueryOpts,
   BackgroundCallOpts,
@@ -80,6 +86,7 @@ import type {
   SendRichMessageOpts,
   SendRichMessageResult,
   SendWidgetParams,
+  SentMessage,
   TelegramApi,
 } from '../channel/tools.js'
 
@@ -93,8 +100,11 @@ export type SendErrorClass =
   | { kind: 'ambiguous' }
   | { kind: 'rate_limited'; retryAfterMs: number }
 
-/** The transient classes a dead-letter record can carry. */
-export type OutboundErrorClass = 'pre_send' | 'ambiguous' | 'rate_limited'
+/**
+ * The classes a dead-letter record can carry: the transient ones, and `refused`
+ * for a kept answer that Telegram turned down when nobody was there to see it.
+ */
+export type OutboundErrorClass = 'pre_send' | 'ambiguous' | 'rate_limited' | 'refused'
 
 // Pull an HTTP-ish status code from the many shapes an error can take (grammY
 // GrammyError.error_code, a fetch Response-ish .status/.statusCode).
@@ -107,7 +117,8 @@ export function extractStatusCode(err: unknown): number | undefined {
   return undefined
 }
 
-function extractRetryAfterSec(err: unknown): number | undefined {
+/** The REAL retry_after of a 429 in seconds, if it carries one. */
+export function extractRetryAfterSec(err: unknown): number | undefined {
   if (typeof err !== 'object' || err === null) return undefined
   const e = err as { parameters?: { retry_after?: unknown }; retry_after?: unknown }
   const raw = e.parameters?.retry_after ?? e.retry_after
@@ -271,6 +282,8 @@ export interface ReliableOptions {
   backoffsMs?: number[]
   /** Clamp for a recorded 429 retry_after. Default 30_000 ms. */
   retryAfterCapMs?: number
+  /** Keeps answers over a flood ban. Absent: they fail like any other send. */
+  held?: HeldOutbox
   /** Test seam: replace Date.now(). */
   now?: () => number
   /** Test seam: replace setTimeout-based sleep. */
@@ -355,7 +368,8 @@ export function createReliableTelegramApi(
     idempotent: boolean,
     op: () => Promise<T>,
     describe: () => { method: string; chatId: string; body: string },
-    background = false,
+    // The caller deals with a 429 itself: no dead letter for it here.
+    ownsFlood = false,
   ): Promise<T> {
     let attempt = 0
     for (;;) {
@@ -369,9 +383,10 @@ export function createReliableTelegramApi(
           // retry) or surfaces it. No retry, no dead-letter.
           throw err
         }
-        if (background && cls.kind === 'rate_limited') {
+        if (ownsFlood && cls.kind === 'rate_limited') {
           // Expected pause signal for a non-essential surface — the caller
-          // parks itself for retry_after. Not lost content: no dead-letter.
+          // parks itself for retry_after — or an answer about to be kept.
+          // Not lost content: no dead-letter.
           throw err
         }
         const retryable =
@@ -424,19 +439,109 @@ export function createReliableTelegramApi(
     }
   }
 
+  const held = opts.held
+
+  // Send an answer, or keep it when a flood ban stands in the way. A 429 was
+  // not delivered, so keeping it can never show it twice.
+  async function sendOrKeep(
+    item: HeldItem,
+    describe: () => { method: string; chatId: string; body: string },
+    send: (ownsFlood: boolean) => Promise<{ message_id: number }>,
+  ): Promise<SentMessage> {
+    if (held === undefined) return send(false)
+    if (held.has(item.chatId)) {
+      // Others wait already: behind them, and no call into the ban.
+      const waitS = held.hold(item)
+      if (waitS !== null) return { message_id: 0, held_s: waitS }
+    }
+    try {
+      return await send(true)
+    } catch (err) {
+      if (classifySendError(err, retryAfterCapMs).kind !== 'rate_limited') throw err
+      const waitS = held.hold(item, extractRetryAfterSec(err) ?? 1)
+      if (waitS !== null) return { message_id: 0, held_s: waitS }
+      writeDeadLetterRecord(describe(), 1, err, 'rate_limited')
+      throw err
+    }
+  }
+
+  async function sendFile(
+    kind: 'document' | 'photo',
+    chatId: string,
+    filePath: string,
+    docOpts: SendDocumentOpts,
+  ): Promise<SentMessage> {
+    const { keepOnFlood, ...rest } = docOpts
+    const method = kind === 'photo' ? 'sendPhoto' : 'sendDocument'
+    const describe = () => ({ method, chatId, body: filePath })
+    const send = (ownsFlood: boolean): Promise<{ message_id: number }> =>
+      withRetry(false, () => raw[method](chatId, filePath, rest), describe, ownsFlood)
+    const res: SentMessage = keepOnFlood === true
+      ? await sendOrKeep(
+          { kind, chatId, filePath, text: rest.caption ?? '', replyTo: rest.reply_to_message_id },
+          describe,
+          send,
+        )
+      : await send(false)
+    if (res.held_s === undefined) stampOutbound(chatId)
+    return res
+  }
+
+  // The queue is sent through the layers below (masking, pacing, 429); what to
+  // do about an error is its own decision.
+  held?.start({
+    async deliver(item) {
+      const replyTo = item.replyTo !== undefined ? { reply_to_message_id: item.replyTo } : {}
+      if (item.kind === 'message') {
+        await raw.sendMessage(item.chatId, item.text, {
+          ...replyTo,
+          ...(item.parseMode !== undefined ? { parse_mode: item.parseMode } : {}),
+          ...(item.silent === true ? { disable_notification: true } : {}),
+        })
+      } else {
+        const method = item.kind === 'photo' ? 'sendPhoto' : 'sendDocument'
+        await raw[method](item.chatId, item.filePath ?? '', {
+          ...replyTo,
+          ...(item.text.length > 0 ? { caption: item.text } : {}),
+        })
+      }
+      stampOutbound(item.chatId)
+    },
+    giveUp(item, err) {
+      const cls = classifySendError(err, retryAfterCapMs).kind
+      writeDeadLetterRecord(
+        { method: `held:${item.kind}`, chatId: item.chatId, body: item.text },
+        1,
+        err,
+        cls === 'permanent' ? 'refused' : cls,
+      )
+    },
+  })
+
   return {
-    async sendMessage(chatId, text, sendOpts: SendMessageOpts): Promise<{ message_id: number }> {
+    async sendMessage(chatId, text, sendOpts: SendMessageOpts): Promise<SentMessage> {
       // Strip the wrapper-only flag so it never travels downstream (the safe
       // wrapper spreads opts; grammY must never see a foreign field).
-      const { skipOutboundStamp, once, ...rest } = sendOpts
+      const { skipOutboundStamp, once, keepOnFlood, ...rest } = sendOpts
       const send = (): Promise<{ message_id: number }> => raw.sendMessage(chatId, text, rest)
-      const res = once === true ? await send() : await withRetry(
-        false,
-        send,
-        () => ({ method: 'sendMessage', chatId, body: text }),
-        rest.background === true,
-      )
-      if (skipOutboundStamp !== true) stampOutbound(chatId)
+      const describe = () => ({ method: 'sendMessage', chatId, body: text })
+      let res: SentMessage
+      if (once === true) res = await send()
+      else if (keepOnFlood === true) {
+        res = await sendOrKeep(
+          {
+            kind: 'message',
+            chatId,
+            text,
+            parseMode: rest.parse_mode,
+            replyTo: rest.reply_to_message_id,
+            silent: rest.disable_notification,
+          },
+          describe,
+          (ownsFlood) => withRetry(false, send, describe, ownsFlood),
+        )
+      } else res = await withRetry(false, send, describe, rest.background === true)
+      if (skipOutboundStamp !== true && res.held_s === undefined) stampOutbound(chatId)
       return res
     },
 
@@ -460,7 +565,18 @@ export function createReliableTelegramApi(
       // the rate-limiter's queue. We only stamp the outbound clock on a REAL
       // send (message_id) — a transparent { fallback: true } means the HTML
       // path (sendMessage) ships and stamps.
-      const res = await raw.sendRichMessage(chatId, rawMarkdown, richOpts)
+      //
+      // With `held` a flood ban is a fallback too: nothing was delivered, and
+      // the HTML path of the caller keeps the text. So is a queue that waits:
+      // a rich answer must not overtake it.
+      if (held?.has(chatId) === true) return { fallback: true }
+      let res: SendRichMessageResult
+      try {
+        res = await raw.sendRichMessage(chatId, rawMarkdown, richOpts)
+      } catch (err) {
+        if (held === undefined || classifySendError(err, retryAfterCapMs).kind !== 'rate_limited') throw err
+        return { fallback: true }
+      }
       if ('message_id' in res) stampOutbound(chatId)
       return res
     },
@@ -517,24 +633,12 @@ export function createReliableTelegramApi(
       }
     },
 
-    async sendDocument(chatId, filePath, docOpts: SendDocumentOpts): Promise<{ message_id: number }> {
-      const res = await withRetry(
-        false,
-        () => raw.sendDocument(chatId, filePath, docOpts),
-        () => ({ method: 'sendDocument', chatId, body: filePath }),
-      )
-      stampOutbound(chatId)
-      return res
+    async sendDocument(chatId, filePath, docOpts: SendDocumentOpts): Promise<SentMessage> {
+      return sendFile('document', chatId, filePath, docOpts)
     },
 
-    async sendPhoto(chatId, filePath, photoOpts: SendDocumentOpts): Promise<{ message_id: number }> {
-      const res = await withRetry(
-        false,
-        () => raw.sendPhoto(chatId, filePath, photoOpts),
-        () => ({ method: 'sendPhoto', chatId, body: filePath }),
-      )
-      stampOutbound(chatId)
-      return res
+    async sendPhoto(chatId, filePath, photoOpts: SendDocumentOpts): Promise<SentMessage> {
+      return sendFile('photo', chatId, filePath, photoOpts)
     },
 
     // ─── pass-through (never carry an owner reply) ───────────────────────

@@ -226,6 +226,26 @@ describe('callTool', () => {
     rmSync(deps.statePaths.root, { recursive: true, force: true })
   })
 
+  // Issue #123: an agent that reads an error sends the text again, into the ban.
+  test('reply kept over a flood ban is no error and tells the agent not to resend', async () => {
+    const deps = makeDeps({
+      telegramApi: makeStubApi({
+        sendMessage: async (_chatId, _text, opts) =>
+          opts.keepOnFlood === true ? { message_id: 0, held_s: 6775 } : { message_id: 1 },
+      }),
+    })
+    for (const format of ['html', 'text']) {
+      const result = await callTool(callReq('reply', { chat_id: '164795011', text: 'hi', format }), deps)
+      expect(result.isError).toBeUndefined()
+      const line = String(result.content[0]?.text)
+      expect(line).toContain('queued 1 part(s)')
+      expect(line).toContain('113 min')
+      expect(line).toContain('Do NOT resend')
+      expect(line).not.toContain('id:')
+    }
+    rmSync(deps.statePaths.root, { recursive: true, force: true })
+  })
+
   test('status tool routes stopped to manager.cancel', async () => {
     const calls: string[] = []
     const stubMgr = {

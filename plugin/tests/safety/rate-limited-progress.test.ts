@@ -309,15 +309,20 @@ describe('rate-limited Telegram API: a 429 on a progress call (B2)', () => {
     expect(isFloodGateError(skipped)).toBe(true)
   })
 
-  test('a 429 on a reply still costs later replies their retries, as before', async () => {
+  test('a long 429 on a reply: later replies are refused locally until it ends (#123)', async () => {
     const clock = new FakeClock()
     const stub = makeStub(clock)
     const api = createRateLimitedTelegramApi(stub.api, log, opts(clock))
     queueError(stub, 'sendMessage', make429(61))
     await api.sendMessage(CHAT, 'first', {}).catch(() => {})
-    queueError(stub, 'sendMessage', make429(1))
-    await expect(api.sendMessage(CHAT, 'second', {})).rejects.toMatchObject({ error_code: 429 })
-    expect(stub.sent.filter((c) => c.text === 'second').length).toBe(1)
+    await expect(api.sendMessage(CHAT, 'second', {})).rejects.toMatchObject({
+      flood_gate: true,
+      parameters: { retry_after: 61 },
+    })
+    expect(stub.sent.filter((c) => c.text === 'second').length).toBe(0)
+    await clock.tick(61_000)
+    await api.sendMessage(CHAT, 'third', {})
+    expect(stub.sent.filter((c) => c.text === 'third').length).toBe(1)
   })
 
   test('the review case: fold 429, then a 429 on the first reply attempt, the reply arrives on the second', async () => {

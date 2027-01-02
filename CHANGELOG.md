@@ -15,10 +15,35 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Added
+- Answers survive a flood ban (#123). When Telegram answers 429 with a long
+  `retry_after`, a reply, a group answer, the fallback reply and their
+  attachments are kept in `held-outbound/` of the state folder and sent in
+  order after the ban has ended, also after a restart. The reply tool then says
+  «queued … do NOT resend» instead of an error. The texts are masked and the
+  files private; the queue holds up to 500 messages and 200 MB of attachments,
+  beyond that a send fails as before. A message that may have been delivered
+  already is repeated once with the line «Возможный повтор:».
+
 ### Changed
 
 - Documentation brought in line with the code of 1.10.0: both READMEs, the
   guides, the installation, migration and troubleshooting pages.
+- The status card of an earlier message ends with «Продолжение в новом
+  сообщении» instead of «Остановлено: superseded» when the next message comes (#119).
+
+### Fixed
+- After a 429 that was not waited out in place, the same method is no longer
+  called in that chat until `retry_after` has passed: each further send used to
+  make one more call into the active ban (#123).
+- The status card and «печатает…» no longer stop after five minutes of one long
+  tool run (#119). `status.ttl_ms` now counts from the last sign of life, and a
+  running tool holds it back for up to an hour. After a minute of silence the
+  seconds on the card are refreshed every 30 seconds.
+- The context window of Claude Opus 5.x is 1M without the `[1m]` marker (#122).
+  If your plan gives 200k, set `context_window_tokens`.
+- `git-exec-surface` no longer asks about a command with an unpaired apostrophe
+  and no `git` in it (#134).
 
 ## [1.10.0] — 2027-01-01
 

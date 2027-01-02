@@ -57,6 +57,7 @@ import {
 import { createSafeTelegramApi } from './safety/safe-telegram-api.js'
 import { createRateLimitedTelegramApi } from './safety/rate-limited-telegram-api.js'
 import { createReliableTelegramApi } from './safety/reliable-telegram-api.js'
+import { HeldOutbox } from './safety/held-outbox.js'
 import { OutboundActivityTracker } from './status/outbound-activity.js'
 import { HeartbeatMonitor } from './status/heartbeat-monitor.js'
 import { createRichLatch } from './safety/rich-latch.js'
@@ -392,9 +393,10 @@ mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 
 // The poller with update_tap and the journal of the live phrase are written until
 // the process has stopped (2 s at most): with either, the lock is kept as long,
-// and the next process waits for it.
+// and the next process waits for it. So it is while a kept answer is being sent
+// (heldOutbox), whatever the config: the next process would send it again.
 const holdsBotToExit = config.update_tap !== undefined || config.live_phrase?.enabled === true
-if (!(await acquireTokenLock(statePaths, holdsBotToExit ? 5_000 : 0))) {
+if (!(await acquireTokenLock(statePaths, 5_000))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
   // holder. Both calls are pure reads, no side effects, no signals.
@@ -464,7 +466,14 @@ const safeTelegramApi = createSafeTelegramApi(rateLimitedTelegramApi, log, apiSe
 // can embed the api.telegram.org/bot<token>/ URL, and the quarantine files,
 // while 0600, must never store the token.
 const outboundTracker = new OutboundActivityTracker()
+// Answers that met a flood ban wait here for its end (issue #123).
+const heldOutbox = new HeldOutbox({
+  dir: join(statePaths.root, 'held-outbound'),
+  log,
+  redact: (text) => redactSecrets(text, apiSecrets),
+})
 const telegramApi = createReliableTelegramApi(safeTelegramApi, log, {
+  held: heldOutbox,
   deadLetter: (record) =>
     writeDeadLetter(statePaths, 'outbound', {
       ...record,
@@ -1301,8 +1310,9 @@ if (
         // router asks for. `sendMessage` carries outbox replies;
         // `sendChatAction` drives the group typing indicator (M7). The
         // router never edits or deletes messages.
+        // keepOnFlood: these are answers, they wait out a flood ban on disk.
         sendMessage: (chatId, text, opts) =>
-          telegramApi.sendMessage(chatId, text, opts),
+          telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: true }),
         // Wave 3: rich delivery for group answers. Goes through the same
         // safe-wrapped instance, so redaction + the session latch apply
         // exactly as they do on the DM path.
@@ -1323,9 +1333,9 @@ if (
         // Outbox attachments — the safe-wrapped API holds the token; the
         // router validates each path before calling this.
         sendDocument: (chatId, filePath, opts) =>
-          telegramApi.sendDocument(chatId, filePath, opts),
+          telegramApi.sendDocument(chatId, filePath, { ...opts, keepOnFlood: true }),
         sendPhoto: (chatId, filePath, opts) =>
-          telegramApi.sendPhoto(chatId, filePath, opts),
+          telegramApi.sendPhoto(chatId, filePath, { ...opts, keepOnFlood: true }),
       },
       logger: log,
       redact: (text) => redactSecrets(text, apiSecrets),
@@ -1599,7 +1609,7 @@ function shutdown(): void {
   }
 
   // The next process must not begin while this one still writes its state.
-  if (!holdsBotToExit) tokenLock.release(statePaths)
+  if (!holdsBotToExit && !heldOutbox.sending) tokenLock.release(statePaths)
   const exit = (): void => {
     tokenLock.release(statePaths)
     process.exit(0)
@@ -1617,7 +1627,7 @@ function shutdown(): void {
   const dropCommands = closeCommands()
   const dropLateCommands = stopPoller.catch(() => {}).then(closeCommands)
   void runShutdownSequence({
-    steps: [stopPoller, stopWebhook, stopWidget, stopPhrase, dropPrompts, dropCommands, dropLateCommands],
+    steps: [stopPoller, stopWebhook, heldOutbox.stop(), stopWidget, stopPhrase, dropPrompts, dropCommands, dropLateCommands],
     stopBot: () => bot.stop(),
     exit,
   })
@@ -1721,7 +1731,7 @@ try {
     // telegramApi so the fallback shares the per-chat rate budget. Drops the
     // returned message_id (the route only needs Promise<void>).
     sendMessage: (chatId, text, opts) =>
-      telegramApi.sendMessage(chatId, text, opts ?? {}).then(() => undefined),
+      telegramApi.sendMessage(chatId, text, { ...opts, keepOnFlood: true }).then(() => undefined),
     redact: (text) => redactSecrets(text, apiSecrets),
     // Permission gate (2026-06-09): interactive confirm relay + Allow/Deny UI.
     // The route gates on config.permission_gate.enabled internally.

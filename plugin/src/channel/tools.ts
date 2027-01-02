@@ -185,6 +185,19 @@ export interface SendMessageOpts extends CustomEmojiOpts {
   progress?: boolean
   // Exactly one attempt: the reliable layer neither repeats nor dead-letters it.
   once?: boolean
+  // An answer the person waits for: when Telegram refuses it with a flood ban,
+  // the reliable layer keeps it on disk and sends it after the ban (see
+  // safety/held-outbox.ts). The result then carries `held_s`. Consumed and
+  // STRIPPED there. Not for cards and prompts: hours later they are stale.
+  keepOnFlood?: boolean
+}
+
+/** Result of a send that may have been kept for later. */
+export interface SentMessage {
+  /** 0 while the message is kept: it has no id yet. */
+  message_id: number
+  /** Kept until a flood ban ends, in about this many seconds. Not a failure. */
+  held_s?: number
 }
 
 export interface EditOpts extends CustomEmojiOpts {
@@ -229,6 +242,8 @@ export interface SendStickerOpts extends BackgroundCallOpts {
 export interface SendDocumentOpts {
   reply_to_message_id?: number
   caption?: string
+  // See SendMessageOpts.keepOnFlood.
+  keepOnFlood?: boolean
 }
 
 // Options for the rich-message send. Threading only for M1; M3/M4 extend.
@@ -300,7 +315,7 @@ export interface AnswerGuestQueryOpts {
 }
 
 export interface TelegramApi {
-  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number }>
+  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage>
   // Telegram Bot API 10.1 Rich Messages: ship RAW markdown that Telegram
   // renders server-side (tables/math/headings/task-lists/<details>/footnotes,
   // up to 32768 bytes). The result is either a message_id (sent) or
@@ -337,8 +352,8 @@ export interface TelegramApi {
   // place of the file; absent when Telegram did not take it as a sticker.
   // Optional: nothing else sends stickers.
   sendSticker?(chatId: string, sticker: StickerSource, opts: SendStickerOpts): Promise<{ message_id: number; file_id?: string }>
-  sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
-  sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<{ message_id: number }>
+  sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SentMessage>
+  sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SentMessage>
   downloadFile(fileId: string, destDir: string): Promise<DownloadResult>
   deleteMessage(chatId: string, messageId: number, opts?: BackgroundCallOpts): Promise<void>
   // Guest Mode: answer a guest @-mention exactly once. Telegram's contract
@@ -1323,8 +1338,16 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
 
         const answered = deps.livePhrase?.answer(args.chat_id)
         const sentIds: number[] = []
-        const noteSent = (messageId: number): void => {
-          sentIds.push(messageId)
+        // Parts that wait on disk for the end of a flood ban.
+        let heldParts = 0
+        let heldS = 0
+        const noteSent = (out: SentMessage): void => {
+          if (out.held_s !== undefined) {
+            heldParts += 1
+            heldS = Math.max(heldS, out.held_s)
+            return
+          }
+          sentIds.push(out.message_id)
           answered?.()
         }
 
@@ -1386,7 +1409,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           if (replyToId !== undefined) richOpts.reply_to_message_id = replyToId
           const res = await telegramApi.sendRichMessage(args.chat_id, richBody, richOpts)
           if ('message_id' in res) {
-            noteSent(res.message_id)
+            noteSent(res)
             richSent = true
           }
           // else res.fallback === true → fall through to the HTML path below.
@@ -1407,12 +1430,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           const rendered = markdownToTelegramHtml(text)
           const chunks = splitMessage(rendered)
           for (let i = 0; i < chunks.length; i++) {
-            const chunkOpts: SendMessageOpts = { parse_mode: 'HTML' }
+            const chunkOpts: SendMessageOpts = { parse_mode: 'HTML', keepOnFlood: true }
             if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
             const chunk = chunks[i] as string
             try {
               const out = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-              noteSent(out.message_id)
+              noteSent(out)
             } catch (err) {
               if (isTelegramHtmlParseError(err)) {
                 // Telegram rejected our HTML. Retry the SAME chunk as plain
@@ -1422,12 +1445,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                   chunk_index: i,
                   error: err instanceof Error ? err.message : String(err),
                 })
-                const plainOpts: SendMessageOpts = {}
+                const plainOpts: SendMessageOpts = { keepOnFlood: true }
                 if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
                 // A quote cannot exist without markup: send its text, not tags.
                 const plain = chunk.includes('<blockquote') ? htmlChunkToPlain(chunk) : chunk
                 const out = await telegramApi.sendMessage(args.chat_id, plain, plainOpts)
-                noteSent(out.message_id)
+                noteSent(out)
               } else {
                 throw err
               }
@@ -1442,12 +1465,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // (the tag-balance path is a no-op when no <pre>/<code> tags).
           const chunks = splitMessage(text)
           for (let i = 0; i < chunks.length; i++) {
-            const chunkOpts: SendMessageOpts = {}
+            const chunkOpts: SendMessageOpts = { keepOnFlood: true }
             if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
             if (args.format === 'markdownv2') chunkOpts.parse_mode = 'MarkdownV2'
             const chunk = chunks[i] as string
             const sent = await telegramApi.sendMessage(args.chat_id, chunk, chunkOpts)
-            noteSent(sent.message_id)
+            noteSent(sent)
           }
         }
 
@@ -1455,12 +1478,12 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
         // symlink or relative path inside the workspace becomes the absolute
         // file ultimately handed to grammY's InputFile.
         for (const canonical of canonicalFiles) {
-          const opts: SendDocumentOpts = {}
+          const opts: SendDocumentOpts = { keepOnFlood: true }
           if (args.reply_to !== undefined) opts.reply_to_message_id = Number(args.reply_to)
           const out = isPhotoExtension(canonical)
             ? await telegramApi.sendPhoto(args.chat_id, canonical, opts)
             : await telegramApi.sendDocument(args.chat_id, canonical, opts)
-          noteSent(out.message_id)
+          noteSent(out)
         }
 
         // Real answer shipped — clear the transient status. complete() is
@@ -1475,10 +1498,16 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           })
         }
 
-        const result =
+        const sentLine =
           sentIds.length === 1
             ? `sent (id: ${sentIds[0]})`
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
+        // Not an error: the agent must not send the same text again.
+        const heldLine =
+          `queued ${heldParts} part(s): Telegram has limited this bot for about ${Math.ceil(heldS / 60)} min. ` +
+          'They are saved and will be delivered automatically when the limit ends. Do NOT resend them.'
+        const result =
+          heldParts === 0 ? sentLine : sentIds.length === 0 ? heldLine : `${sentLine}; ${heldLine}`
 
         // Observe-only TOV/format check (2026-07-09): compute cheap rule-code
         // metrics on the OUTGOING body and surface them back to the agent as a
