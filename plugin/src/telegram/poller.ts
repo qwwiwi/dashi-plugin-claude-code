@@ -23,7 +23,7 @@
 //   - Handler errors NEVER stop polling. Each thrown handler goes to
 //     dead-letter/updates/ and offset advances past the bad update.
 
-import { constants as fsConstants, closeSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from 'fs'
+import { accessSync, constants as fsConstants, closeSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from 'fs'
 import { Database } from 'bun:sqlite'
 import type { Bot } from 'grammy'
 import { GrammyError, HttpError } from 'grammy'
@@ -36,6 +36,7 @@ import { TelegramUpdateSchema } from '../schemas.js'
 import {
   readHandedTo, readUpdateOffset, writeDeadLetter, writeHandedTo, writeUpdateOffset,
 } from '../state/store.js'
+import { describePidHolder, isPluginThatWrote } from './pid-inspect.js'
 import type { UpdateTap } from './update-tap.js'
 
 // ─────────────────────────────────────────────────────────────────────
@@ -147,11 +148,13 @@ const ALLOWED_WITH_TAP: typeof ALLOWED_UPDATES = [...ALLOWED_UPDATES, 'my_chat_m
 // unlink another process may have taken the lock. So an exclusive SQLite
 // transaction on `bot.pid.lock` comes first: fcntl underneath, freed by the
 // system when the process ends in any way. Bun has no flock of its own. The pid
-// file is written under it; it still keeps out a process of an older version.
+// file is written under it; it still keeps out a process of an older version,
+// which is told from a reused pid by its command line and its start time. Where
+// the lock cannot be used, the pid file alone decides, as it did before.
 // ─────────────────────────────────────────────────────────────────────
 
 export interface TokenLock {
-  acquire(statePaths: StatePaths): boolean
+  acquire(statePaths: StatePaths, log?: Logger): boolean
   /** Does this process hold it right now? */
   held(statePaths: StatePaths): boolean
   release(statePaths: StatePaths): void
@@ -295,19 +298,51 @@ export function acquireWithHooks(statePaths: StatePaths, hooks: AcquireHooks): b
 // Kept here for the life of the process: a handle that is garbage collected
 // gives the lock up. The file is never opened twice and never deleted.
 const systemLocks = new Map<string, Database>()
+// Folders whose missing lock has been reported: a start tries many times.
+const reportedNoLock = new Set<string>()
 
-function takeSystemLock(pidFile: string): boolean {
-  if (systemLocks.has(pidFile)) return true
-  const db = new Database(`${pidFile}.lock`, { create: true })
+/** The open handle that holds the lock, or 'busy'. Throws when there is no lock to be had. */
+function lockFile(file: string): Database | 'busy' {
+  const db = new Database(file, { create: true })
   try {
+    // SQLite opens a file it may not write for reading, and then BEGIN EXCLUSIVE
+    // succeeds without any lock.
+    accessSync(file, fsConstants.W_OK)
     db.exec('BEGIN EXCLUSIVE')
+    return db
   } catch (err) {
     db.close()
-    if (String((err as { code?: unknown }).code).startsWith('SQLITE_BUSY')) return false
+    if (String((err as { code?: unknown }).code).startsWith('SQLITE_BUSY')) return 'busy'
     throw err
   }
-  systemLocks.set(pidFile, db)
-  return true
+}
+
+export type SystemLock = { state: 'held' } | { state: 'busy' } | { state: 'unavailable'; reason: string }
+
+export function takeSystemLock(pidFile: string, lock: typeof lockFile = lockFile): SystemLock {
+  if (systemLocks.has(pidFile)) return { state: 'held' }
+  try {
+    const db = lock(`${pidFile}.lock`)
+    if (db !== 'busy') {
+      systemLocks.set(pidFile, db)
+      return { state: 'held' }
+    }
+  } catch (err) {
+    return { state: 'unavailable', reason: err instanceof Error ? err.message : String(err) }
+  }
+  // SQLite says «busy» also for a disk without locks (ENOLCK of a network
+  // disk). There a file of our own, which nobody else opens, is busy too.
+  const probe = `${pidFile}.lock.${process.pid}`
+  try {
+    const db = lock(probe)
+    if (db === 'busy') return { state: 'unavailable', reason: 'the disk does not support locks' }
+    db.close()
+  } catch {
+    // No proof against the lock: somebody holds it.
+  } finally {
+    rmSync(probe, { force: true })
+  }
+  return { state: 'busy' }
 }
 
 function dropSystemLock(pidFile: string): void {
@@ -316,11 +351,34 @@ function dropSystemLock(pidFile: string): void {
 }
 
 export const tokenLock: TokenLock = {
-  acquire(statePaths: StatePaths): boolean {
-    if (!takeSystemLock(statePaths.pid)) return false
+  acquire(statePaths: StatePaths, log?: Logger): boolean {
+    const lock = takeSystemLock(statePaths.pid)
+    if (lock.state === 'busy') return false
+    if (lock.state === 'unavailable') {
+      if (!reportedNoLock.has(statePaths.pid)) {
+        reportedNoLock.add(statePaths.pid)
+        log?.warn('bot.pid.lock cannot be used: only bot.pid keeps a second process out', {
+          file: `${statePaths.pid}.lock`,
+          reason: lock.reason,
+        })
+      }
+      return acquireWithHooks(statePaths, realHooks)
+    }
     let ok = false
     try {
-      ok = acquireWithHooks(statePaths, realHooks)
+      ok = acquireWithHooks(statePaths, {
+        ...realHooks,
+        // We hold the lock, so a live pid matters only if it is a plugin that
+        // does not: an old version, or one that could not use the lock.
+        pidAlive: (pid) => {
+          if (!pidAlive(pid)) return false
+          if (isPluginThatWrote(statePaths.pid, pid)) return true
+          log?.warn('bot.pid is stale: its number belongs to another program now, taking over', {
+            holder: describePidHolder(pid),
+          })
+          return false
+        },
+      })
     } finally {
       if (!ok) dropSystemLock(statePaths.pid)
     }
@@ -350,9 +408,9 @@ export const tokenLock: TokenLock = {
 }
 
 /** Like tokenLock.acquire(), but waits for a former process that is just ending. */
-export async function acquireTokenLock(statePaths: StatePaths, waitMs: number): Promise<boolean> {
+export async function acquireTokenLock(statePaths: StatePaths, waitMs: number, log?: Logger): Promise<boolean> {
   for (const until = performance.now() + waitMs; ;) {
-    if (tokenLock.acquire(statePaths)) return true
+    if (tokenLock.acquire(statePaths, log)) return true
     if (performance.now() >= until) return false
     await new Promise((resolve) => setTimeout(resolve, 50))
   }

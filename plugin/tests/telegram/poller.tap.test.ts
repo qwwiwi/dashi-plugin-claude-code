@@ -12,6 +12,7 @@ import { createLogger } from '../../src/log.js'
 import { ensureStateDirs, readUpdateOffset } from '../../src/state/store.js'
 import { AlbumBuffer } from '../../src/telegram/album-buffer.js'
 import { TelegramPoller, acquireTokenLock, tokenLock, type PollerDeps } from '../../src/telegram/poller.js'
+import { spawnOldPlugin } from '../helpers/plugin-process.js'
 import { richInboundMiddleware } from '../../src/telegram/rich-inbound.js'
 import { startUpdateTap, type UpdateTap, type UpdateTapOptions } from '../../src/telegram/update-tap.js'
 import { STEPS, diskThat } from '../helpers/tap-disk.js'
@@ -333,7 +334,7 @@ describe('a private message is handed over once', () => {
   })
 
   test('the lock of the process: the next one waits for it', async () => {
-    const other = Bun.spawn(['sleep', '30'])
+    const other = spawnOldPlugin(paths.root)
     try {
       writeFileSync(paths.pid, String(other.pid))
       const begun = performance.now()

@@ -7,13 +7,15 @@
 // so exactly one acquirer can succeed at a time.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
 import { getStatePaths, loadConfig, type AppConfig, type StatePaths } from '../../src/config.js'
 import { ensureStateDirs } from '../../src/state/store.js'
-import { acquireWithHooks, tokenLock, type AcquireHooks } from '../../src/telegram/poller.js'
+import type { Logger } from '../../src/log.js'
+import { acquireTokenLock, acquireWithHooks, takeSystemLock, tokenLock, type AcquireHooks } from '../../src/telegram/poller.js'
+import { spawnOldPlugin } from '../helpers/plugin-process.js'
 
 const FAKE_TOKEN = '123456789:AAH-fake_test_token_with_at_least_thirty_chars'
 
@@ -68,10 +70,7 @@ describe('tokenLock atomic acquire (TASK-7 bug A)', () => {
     expect(tokenLock.acquire(paths)).toBe(true)
     // Manually rewrite the lock with a foreign live pid (our own bun runner
     // is alive) to simulate a competitor's pid sitting in the file.
-    const fakeForeign = Bun.spawn({
-      cmd: [process.execPath, '-e', 'await new Promise(r=>setTimeout(r,30000))'],
-      stdio: ['ignore', 'ignore', 'ignore'],
-    })
+    const fakeForeign = spawnOldPlugin(stateDir)
     try {
       writeFileSync(paths.pid, String(fakeForeign.pid), { mode: 0o600 })
       // Second acquire from a different "process" view: foreign live pid → refuse.
@@ -86,10 +85,7 @@ describe('tokenLock atomic acquire (TASK-7 bug A)', () => {
 
   test('refuses to start when foreign live pid already holds the lock', () => {
     // Spawn a child sleeping long enough for the test.
-    const proc = Bun.spawn({
-      cmd: [process.execPath, '-e', 'await new Promise(r=>setTimeout(r,30000))'],
-      stdio: ['ignore', 'ignore', 'ignore'],
-    })
+    const proc = spawnOldPlugin(stateDir)
     try {
       writeFileSync(paths.pid, String(proc.pid), { mode: 0o600 })
       expect(tokenLock.acquire(paths)).toBe(false)
@@ -280,11 +276,87 @@ describe('tokenLock: the lock of the operating system', () => {
   test('release gives it up, and a refusal by pid does not keep it', async () => {
     expect(tokenLock.acquire(paths)).toBe(true)
     tokenLock.release(paths)
-    writeFileSync(paths.pid, String(process.ppid)) // an older version holds the bot
-    expect(tokenLock.acquire(paths)).toBe(false)
+    const old = spawnOldPlugin(stateDir)
+    try {
+      writeFileSync(paths.pid, String(old.pid))
+      expect(tokenLock.acquire(paths)).toBe(false)
+    } finally {
+      old.kill()
+    }
     rmSync(paths.pid)
     const child = await holder()
     child.kill('SIGKILL')
     await child.exited
+  })
+
+  // Review bcd9: the lock is granted, so only an old version can still poll.
+  const warnings: string[] = []
+  const log = { debug() {}, info() {}, error() {}, warn: (m: string) => void warnings.push(m) } as unknown as Logger
+  beforeEach(() => void (warnings.length = 0))
+
+  test('a stale pid that another program uses now does not block the start', () => {
+    const other = Bun.spawn(['sleep', '30'])
+    try {
+      writeFileSync(paths.pid, String(other.pid))
+      expect(tokenLock.acquire(paths, log)).toBe(true)
+      expect(readFileSync(paths.pid, 'utf8')).toBe(String(process.pid))
+      expect(warnings).toEqual([expect.stringContaining('bot.pid')])
+      expect(other.exitCode).toBeNull() // and nobody touched that program
+    } finally {
+      other.kill()
+      tokenLock.release(paths)
+    }
+  })
+
+  test('nor does the plugin of another agent that got the number later', () => {
+    const other = spawnOldPlugin(stateDir)
+    try {
+      writeFileSync(paths.pid, String(other.pid))
+      const before = Date.now() / 1000 - 60
+      utimesSync(paths.pid, before, before)
+      expect(tokenLock.acquire(paths, log)).toBe(true)
+      expect(warnings.length).toBe(1)
+    } finally {
+      other.kill()
+      tokenLock.release(paths)
+    }
+  })
+
+  const withoutLock: Array<[string, () => void]> = [
+    ['cannot be created', () => mkdirSync(`${paths.pid}.lock`)],
+    // SQLite opens such a file for reading and reports a lock it does not have.
+    ...(process.getuid?.() === 0 ? [] : [['is read-only', () => {
+      writeFileSync(`${paths.pid}.lock`, '')
+      chmodSync(`${paths.pid}.lock`, 0o444)
+    }] as [string, () => void]]),
+  ]
+  for (const [name, arrange] of withoutLock) {
+    test(`a lock file that ${name}: the pid file decides as before, with one warning`, async () => {
+      arrange()
+      const other = Bun.spawn(['sleep', '30'])
+      try {
+        writeFileSync(paths.pid, String(other.pid))
+        expect(await acquireTokenLock(paths, 200, log)).toBe(false)
+      } finally {
+        other.kill()
+        await other.exited
+      }
+      expect(await acquireTokenLock(paths, 0, log)).toBe(true)
+      expect(readFileSync(paths.pid, 'utf8')).toBe(String(process.pid))
+      expect(warnings).toEqual([expect.stringContaining('bot.pid.lock')])
+      tokenLock.release(paths)
+    })
+  }
+
+  test('a disk that answers «busy» to every lock has none; one busy file is a holder', async () => {
+    expect(takeSystemLock(paths.pid, () => 'busy')).toMatchObject({ state: 'unavailable' })
+    const child = await holder()
+    try {
+      expect(takeSystemLock(paths.pid)).toEqual({ state: 'busy' })
+      expect(readdirSync(stateDir).filter((f) => /^bot\.pid\.lock\.\d/.test(f))).toEqual([]) // no probe is left
+    } finally {
+      child.kill('SIGKILL')
+      await child.exited
+    }
   })
 })

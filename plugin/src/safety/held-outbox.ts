@@ -22,7 +22,8 @@
 //     that is allowed at that moment. Otherwise it stays on disk unsent until a
 //     start at which both are true.
 //   * Given up: a dead letter, and the file stays as `.dead` with its text.
-//     Whatever cannot be sent is removed after KEEP_UNSENT_MS.
+//     Whatever cannot be sent is removed after KEEP_UNSENT_MS, but never a
+//     record that the disk did not let us read.
 //   * The queue is limited. When it is full or the disk fails, `hold` returns
 //     null and the send fails loudly, as it does without the queue.
 
@@ -235,7 +236,8 @@ export class HeldOutbox {
       }
       return
     }
-    const queued = new Set<string>()
+    // Not to be removed: queued, or nobody knows what it holds.
+    const kept = new Set<string>()
     const old: Array<[id: string, file: string]> = []
     for (const file of names) {
       const m = /^((\d+)-\d+)(?:\.(\d)\.json)?/.exec(file)
@@ -246,15 +248,15 @@ export class HeldOutbox {
       this.lastMs = Math.max(this.lastMs, writtenAt + 1)
       const entry = m[3] !== undefined ? this.read(id, file, Number(m[3])) : null
       if (entry !== null) {
-        this.add(entry)
-        queued.add(id)
+        if (entry !== 'unreadable') this.add(entry)
+        kept.add(id)
       } else if (now() - writtenAt > KEEP_UNSENT_MS) old.push([id, file])
     }
-    for (const [id, file] of old) if (!queued.has(id)) this.remove(id, file)
+    for (const [id, file] of old) if (!kept.has(id)) this.remove(id, file)
   }
 
   /** A record that can be sent, or null. */
-  private read(id: string, file: string, sends: number): Entry | null {
+  private read(id: string, file: string, sends: number): Entry | 'unreadable' | null {
     const { log } = this.o
     let text: string
     try {
@@ -262,7 +264,7 @@ export class HeldOutbox {
     } catch (err) {
       // The disk, not the record: the next start tries again.
       log.error('held outbox: a kept message cannot be read, it stays on disk', { file, error: errorText(err) })
-      return null
+      return 'unreadable'
     }
     let record: HeldRecord
     try {

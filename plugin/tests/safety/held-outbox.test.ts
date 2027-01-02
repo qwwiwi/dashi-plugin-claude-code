@@ -374,6 +374,31 @@ describe('the queue on disk', () => {
     expect(files()).toEqual([])
   })
 
+  test('a record that cannot be read is not removed by age, nor is its attachment', async () => {
+    const first = boot()
+    tg.bannedUntil = clock.t + 100_000
+    const file = join(root, 'report.txt')
+    writeFileSync(file, 'v1')
+    await first.api.sendDocument(CHAT, file, { keepOnFlood: true })
+    await first.held.stop()
+    clock.kill()
+    clock.t += 31 * 86_400_000
+    const before = files()
+    const record = join(root, 'held', before.find((f) => f.endsWith('.json'))!)
+    const body = readFileSync(record, 'utf8')
+    rmSync(record)
+    mkdirSync(record) // read fails with EISDIR
+    await boot().held.stop()
+    clock.kill()
+    expect(files()).toEqual(before)
+    // The disk is well again: the answer goes out.
+    rmSync(record, { recursive: true })
+    writeFileSync(record, body)
+    boot()
+    await clock.advance(200_000)
+    expect(tg.delivered.map((c) => c.content)).toEqual(['v1'])
+  })
+
   test('stop waits for the send in flight and starts no other', async () => {
     const { api, held } = boot()
     tg.bannedUntil = clock.t + 100_000

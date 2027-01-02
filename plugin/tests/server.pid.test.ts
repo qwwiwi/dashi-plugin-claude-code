@@ -29,8 +29,12 @@ import { tokenLock } from '../src/telegram/poller.js'
 import {
   describePidHolder,
   readLockHolder,
+  parsePsLine,
   readProcCmdline,
+  readProcess,
+  readProcessWithPs,
 } from '../src/telegram/pid-inspect.js'
+import { spawnOldPlugin } from './helpers/plugin-process.js'
 
 const FAKE_TOKEN = '123456789:AAH-fake_test_token_with_at_least_thirty_chars'
 
@@ -115,6 +119,32 @@ describe('readProcCmdline', () => {
     // 999999 is past most default PID ranges on macOS/Linux test
     // runners — /proc/999999/cmdline will be missing.
     expect(readProcCmdline(999999)).toBeUndefined()
+  })
+})
+
+describe('readProcess', () => {
+  test('/proc and ps agree on the command line and the start of a live process', () => {
+    const begun = Date.now()
+    const proc = spawnOldPlugin(stateDir)
+    try {
+      for (const read of [readProcess, readProcessWithPs]) {
+        const found = read(proc.pid)
+        expect(found?.command).toMatch(/old-plugin\/src\/server\.ts$/)
+        expect(Math.abs((found?.startedAtMs ?? 0) - begun)).toBeLessThan(2_000)
+      }
+    } finally {
+      proc.kill()
+    }
+    expect(readProcess(999999)).toBeUndefined()
+    expect(readProcessWithPs(999999)).toBeUndefined()
+  })
+
+  test('the age that ps prints', () => {
+    const at = (age: string): number | undefined => parsePsLine(` ${age} bun ./src/server.ts\n`, 1e9)?.startedAtMs
+    expect(at('00:07')).toBe(1e9 - 7_000)
+    expect(at('01:02:03')).toBe(1e9 - 3_723_000)
+    expect(at('2-01:02:03')).toBe(1e9 - 176_523_000)
+    expect(parsePsLine('', 1e9)).toBeUndefined()
   })
 })
 
@@ -224,12 +254,8 @@ describe('describePidHolder — argv leak guard (FIX-G / M2)', () => {
 
 describe('bootstrap refuse-to-start (TASK-8)', () => {
   test('live PID in bot.pid => tokenLock.acquire returns false; holder unharmed', async () => {
-    // Spawn a child that sleeps long enough for us to test against
-    // its pid without depending on `bun` being on PATH.
-    const proc = Bun.spawn({
-      cmd: [process.execPath, '-e', 'await new Promise(r=>setTimeout(r,30000))'],
-      stdio: ['ignore', 'ignore', 'ignore'],
-    })
+    // An old version of the plugin, which takes no system lock.
+    const proc = spawnOldPlugin(stateDir)
     try {
       writeFileSync(paths.pid, String(proc.pid), { mode: 0o600 })
 

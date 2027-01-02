@@ -25,9 +25,11 @@ retroactively marks the state of `main` on 2026-06-14.
   beyond that a send fails as before, and it never overtakes the answers that
   wait. A message that may have been delivered already is repeated once with the
   line «Возможный повтор:», never a second time. A kept answer goes only from the
-  bot it was written for and only to a chat that is still allowed; otherwise it
-  stays on disk, unsent. What could not be delivered keeps its text there as
-  `.dead`. Everything unsent is removed after 30 days.
+  bot it was written for and only to a chat that the reply tool may write to at
+  that moment (with multichat on, the policy decides); otherwise it stays on
+  disk, unsent. What could not be delivered keeps its text there as `.dead`.
+  Everything unsent is removed after 30 days, except a record that could not be
+  read.
 
 ### Changed
 
@@ -38,7 +40,12 @@ retroactively marks the state of `main` on 2026-06-14.
 - One process per state folder is now guaranteed by a lock of the operating
   system (`bot.pid.lock`) next to `bot.pid`, held until the process exits. A new
   process waits up to 5 seconds for the old one. Before, two processes started at
-  the same moment after a crash could both take the bot.
+  the same moment after a crash could both take the bot. Under the lock a live
+  number in `bot.pid` stops the start only if it is an older version of the
+  plugin; a number that another program got after a crash or a container restart
+  is taken over, with a line in the log. Where the lock cannot be used (read-only
+  file, network disk without locks), the plugin warns once and `bot.pid` alone
+  decides, as before.
 
 ### Fixed
 - After a 429 of any call, also of the status card, the same method is no longer

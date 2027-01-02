@@ -378,8 +378,8 @@ if (config.multichat.enabled) {
 // Token lock. Telegram allows exactly one getUpdates consumer. We
 // delegate the live/stale liveness decision to `tokenLock.acquire`
 // (see plugin/src/telegram/poller.ts): it overwrites a stale entry in
-// place, but refuses (returns false) when a live foreign PID still
-// holds the lock.
+// place, but refuses (returns false) when another process holds the lock
+// or a live older version of the plugin is behind bot.pid.
 //
 // SECURITY NOTE (TASK-8 / HIGH #10): we DO NOT send SIGTERM to the
 // holding PID from bootstrap. A stale or tampered bot.pid file under a
@@ -396,7 +396,7 @@ mkdirSync(statePaths.root, { recursive: true, mode: 0o700 })
 // The lock is kept until the process has stopped (2 s at most after a signal),
 // and the next process waits for it: until then this one writes its state and may
 // be sending a kept answer (heldOutbox), which the next one would send again.
-if (!(await acquireTokenLock(statePaths, 5_000))) {
+if (!(await acquireTokenLock(statePaths, 5_000, log))) {
   // Best-effort enrichment: read the PID from the lock file and the
   // process cmdline from /proc to help the operator identify the
   // holder. Both calls are pure reads, no side effects, no signals.

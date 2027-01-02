@@ -23,7 +23,7 @@
 // index 0 are dropped entirely — they are too dangerous to log and add
 // no signal for identifying the holder.
 
-import { readFileSync } from 'fs'
+import { readFileSync, statSync } from 'fs'
 import { basename } from 'path'
 
 const PROC_CMDLINE_MAX_BYTES = 4096
@@ -108,5 +108,83 @@ export function readLockHolder(pidFile: string): number | undefined {
     return n
   } catch {
     return undefined
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Is the process behind bot.pid the one that wrote it? The number alone proves
+// nothing: after a reboot or a container restart another program may have it.
+// The command line read here is only compared, never logged (see FIX-G above).
+// ─────────────────────────────────────────────────────────────────────
+
+export interface ProcessFacts {
+  command: string
+  startedAtMs: number
+}
+
+// Linux counts process times in 1/100 s for user space on every architecture
+// that Bun runs on.
+const TICKS_PER_S = 100
+// `ps` prints whole seconds, and the two clocks are not read at one moment.
+const START_TOLERANCE_MS = 2_000
+
+/** Command line and start of a live process; undefined when they cannot be read. */
+export function readProcess(pid: number): ProcessFacts | undefined {
+  return process.platform === 'linux' ? readProcessFromProc(pid) : readProcessWithPs(pid)
+}
+
+function readProcessFromProc(pid: number): ProcessFacts | undefined {
+  try {
+    const command = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim()
+    // Measured from this process: the uptime of the system may be that of the
+    // container while the start times are those of the host.
+    const selfStartedAtMs = Date.now() - process.uptime() * 1000
+    const startedAtMs = selfStartedAtMs + ((startTicks(pid) - startTicks('self')) * 1000) / TICKS_PER_S
+    return command === '' || !Number.isFinite(startedAtMs) ? undefined : { command, startedAtMs }
+  } catch {
+    return undefined
+  }
+}
+
+// Field 22 of stat. The name in field 2 may hold spaces and brackets.
+function startTicks(pid: number | 'self'): number {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+  return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+}
+
+/** The same from `ps`, for macOS. */
+export function readProcessWithPs(pid: number): ProcessFacts | undefined {
+  try {
+    const ps = Bun.spawnSync(['ps', '-ww', '-o', 'etime=', '-o', 'command=', '-p', String(pid)], {
+      stdout: 'pipe',
+      stderr: 'ignore',
+    })
+    return ps.success ? parsePsLine(ps.stdout.toString(), Date.now()) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** `[[days-]hours:]minutes:seconds command`. The age needs no time zone, unlike `lstart`. */
+export function parsePsLine(line: string, nowMs: number): ProcessFacts | undefined {
+  const m = /^\s*(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s+(\S.*?)\s*$/.exec(line)
+  if (m === null) return undefined
+  const [days, hours, minutes, seconds] = m.slice(1, 5).map((x) => Number(x ?? 0)) as [number, number, number, number]
+  const ageS = ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+  return { command: m[5] as string, startedAtMs: nowMs - ageS * 1000 }
+}
+
+/**
+ * Is `pid` a live plugin that can have written `pidFile`: does its command line
+ * run our server.ts, and did it start before the file was written? False also
+ * when this cannot be found out.
+ */
+export function isPluginThatWrote(pidFile: string, pid: number): boolean {
+  const found = readProcess(pid)
+  if (found === undefined || !/\bbun\b.*[\s/]server\.ts(\s|$)/.test(found.command)) return false
+  try {
+    return found.startedAtMs <= statSync(pidFile).mtimeMs + START_TOLERANCE_MS
+  } catch {
+    return false
   }
 }

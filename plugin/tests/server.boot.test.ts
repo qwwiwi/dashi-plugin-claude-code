@@ -182,7 +182,7 @@ describe('update tap in server.ts', () => {
   })
 
   test('the process lock is given up at the exit only, and the next process waits for it', () => {
-    expect(source).toContain('acquireTokenLock(statePaths, 5_000)')
+    expect(source).toContain('acquireTokenLock(statePaths, 5_000, log)')
     const shutdown = source.slice(source.indexOf('function shutdown()'), source.indexOf("process.stdin.on('end', shutdown)"))
     expect(shutdown.match(/tokenLock\.release/g)?.length).toBe(1)
     expect(shutdown).toContain('heldOutbox.stop()')

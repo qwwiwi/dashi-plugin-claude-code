@@ -161,7 +161,7 @@ describe('assertAllowedChat', () => {
   })
 })
 
-describe('isAnswerableChat: a kept answer and the gates of the live sends', () => {
+describe('isAnswerableChat: a kept answer and the gate of the live reply tool', () => {
   const policy = {
     allowlist: { chats: ['-100', '-200'] },
     chats: { '-100': {} },
@@ -174,11 +174,11 @@ describe('isAnswerableChat: a kept answer and the gates of the live sends', () =
     expect(isAnswerableChat('-100', config)).toBe(false)
   })
 
-  test('with a policy it decides about groups; a direct chat of the config stays allowed', () => {
+  test('with a policy it alone decides, also about a direct chat of the config', () => {
     expect(isAnswerableChat('-100', config, policy)).toBe(true)
     expect(isAnswerableChat('-200', config, policy)).toBe(false)
     expect(isAnswerableChat('-300', config, policy)).toBe(false)
-    expect(isAnswerableChat('164795011', config, policy)).toBe(true)
+    expect(isAnswerableChat('164795011', config, policy)).toBe(false)
     expect(isAnswerableChat('999', config, policy)).toBe(false)
   })
 })

@@ -11,6 +11,7 @@ import { getStatePaths, loadConfig, type AppConfig, type StatePaths } from '../.
 import { createLogger } from '../../src/log.js'
 import { ensureStateDirs, readUpdateOffset } from '../../src/state/store.js'
 import { PollerFatalError, TelegramPoller, tokenLock } from '../../src/telegram/poller.js'
+import { spawnOldPlugin } from '../helpers/plugin-process.js'
 
 const FAKE_TOKEN = '123456789:AAH-fake_test_token_with_at_least_thirty_chars'
 
@@ -84,11 +85,7 @@ describe('tokenLock', () => {
 
   test('acquire returns false when pid file holds a live foreign process', () => {
     // Spawn a child that sleeps long enough for us to test against its pid.
-    // Use process.execPath so we don't depend on `bun` being in $PATH.
-    const proc = Bun.spawn({
-      cmd: [process.execPath, '-e', 'await new Promise(r=>setTimeout(r,30000))'],
-      stdio: ['ignore', 'ignore', 'ignore'],
-    })
+    const proc = spawnOldPlugin(stateDir)
     try {
       // Write the live pid into bot.pid manually.
       writeFileSync(paths.pid, String(proc.pid), { mode: 0o600 })
