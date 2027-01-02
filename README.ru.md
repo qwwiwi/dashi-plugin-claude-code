@@ -93,7 +93,7 @@ tmux attach -t '=channel-myagent:'
 
 Чтобы дать агенту роль и правила, опишите их обычными словами в файле `~/.claude-lab/myagent/.claude/CLAUDE.md`: Claude Code читает его при старте сессии.
 
-Чтобы агент работал самостоятельно, возьмите за основу шаблон [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md): полномочия, проверка перед «готово», память. Для долгой фоновой работы добавьте [agent-jobs](https://github.com/qwwiwi/agent-jobs): ход работы называет его действия простыми словами, а [карточка статуса](plugin/docs/widgets.md#example-producer-scriptsstatus-widget-statemjs) может показать до пяти задач.
+Чтобы агент работал самостоятельно, возьмите за основу [public-architecture-claude-code](https://github.com/qwwiwi/public-architecture-claude-code): полномочия, проверка перед «готово», память. Для долгой фоновой работы добавьте [agent-jobs](https://github.com/qwwiwi/agent-jobs): ход работы называет его действия простыми словами, а [карточка статуса](plugin/docs/widgets.md#example-producer-scriptsstatus-widget-statemjs) может показать до пяти задач.
 
 **Держите контекст небольшим.** Длинная сессия на каждом шаге перечитывает весь контекст. Свежие версии Claude Code и так сжимают актуальные модели с окном 1M [около 400 тысяч токенов](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), но есть исключения. Чтобы закрепить значение, введите в сессии `/autocompact 400k` или добавьте в `~/.claude-lab/myagent/.claude/.claude/settings.json` агента строку ниже и перезапустите сессию. Наш агент работает с этим значением, сжатие начинается примерно на 368 000 токенов.
 
@@ -259,6 +259,17 @@ TELEGRAM_STATE_DIR=~/.claude/channels/myagent bash plugin/scripts/install-hooks.
 Обычные настройки есть в примерах: [config.example.json](examples/config.example.json), [channel.env.example](examples/channel.env.example); все ключи и значения по умолчанию – в [config.ts](plugin/src/config.ts).
 
 ---
+
+## Четыре репозитория вместе
+
+Наш Claude Code собран из четырёх частей. Каждая ставится отдельно, остальные ей не обязательны.
+
+| Репозиторий | Что даёт | Когда нужен |
+|---|---|---|
+| [public-architecture-claude-code](https://github.com/qwwiwi/public-architecture-claude-code) | Правила агента, проверки команд и память в файлах | Начните с неё: она работает и одна |
+| [agent-jobs](https://github.com/qwwiwi/agent-jobs) | Длинные задачи в фоне, с отчётом в конце | Когда ждать в чате неудобно |
+| **dashi-plugin-claude-code** (вы здесь) | Переписка с агентом в Telegram | Когда хотите писать агенту с телефона |
+| [public-gbrain-agentos](https://github.com/qwwiwi/public-gbrain-agentos) | Общая память нескольких агентов на своём сервере | Когда агентов больше одного |
 
 ## Документация
 
