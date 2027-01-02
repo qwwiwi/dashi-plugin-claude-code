@@ -20,13 +20,13 @@
 - **You can steer it from the phone.** Stop the current task, shorten or clear the conversation, press keys in the session, answer its questions with buttons.
 - **It answers only the people you allow.** The bot drops messages from everyone else and hides strings that look like keys and tokens before a message goes to Telegram.
 
-The bot's own buttons, cards and command descriptions are in Russian. The agent answers in whatever language you write to it.
+The bot's own cards, command descriptions and most buttons are in Russian; the buttons of Claude Code's own permission requests are in English. The agent answers in whatever language you write to it.
 
 ---
 
 ## Quick start
 
-You need a Linux or macOS computer that stays on, a Claude account that can use Claude Code, and Telegram.
+You need a Linux or macOS computer that stays on, a Claude account that can use Claude Code, and Telegram. Versions: Bun 1.3.9 or newer, Claude Code 2.1.80 or newer (the installer stops only below 2.1.0).
 
 > **Rather not do it by hand?** Give [this guide](INSTALL-WITH-AGENT.md) to Claude or Codex: it walks you through every step.
 
@@ -44,7 +44,7 @@ On macOS replace the first line with `xcode-select --install` and `brew install 
 
 **2. Create a bot.** In Telegram, write `/newbot` to [@BotFather](https://t.me/BotFather) and follow its questions. It gives you a *token*, the bot's password: do not show it to anyone. Then write to [@userinfobot](https://t.me/userinfobot): it replies with your numeric ID. Open your new bot and press Start.
 
-**3. Download the plugin and sign in to Claude.** The folder `myagent` is the agent's workspace; the plugin must be inside it.
+**3. Download the plugin and sign in to Claude.** The folder `~/.claude-lab/myagent/.claude` is the agent's workspace: the session runs there, and the plugin must be inside it.
 
 ```bash
 mkdir -p ~/.claude-lab/myagent/.claude
@@ -61,9 +61,9 @@ echo ~/.claude-lab/myagent/.claude    # copy this path: the installer asks for i
 ./install.sh
 ```
 
-It asks four things: the agent name (`myagent`), the workspace (the path you copied), your numeric ID and the bot token (you will not see it as you type). It starts nothing yet. The live message and the terminal mirror are switched on for you, in your private chat only.
+On a first install it asks four things: the agent name (`myagent`), the workspace (the path you copied), your numeric ID and the bot token (you will not see it as you type). It starts nothing yet. The live message and the terminal mirror are switched on for you, in your private chat only.
 
-At the end the installer checks itself. `RESULT: installed; doctor: no FAIL` means everything is in place. If it says `FAIL`, do what the "fix" lines above it say.
+At the end the installer checks itself. `RESULT: installed; doctor: no FAIL` means the files and settings passed the check; the real test is step 6. If it says `FAIL`, do what the "fix" lines above it say.
 
 **5. Start it.** On Linux:
 
@@ -82,20 +82,20 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.dashi-plugin.chann
 Now look at the session once:
 
 ```bash
-tmux attach -t channel-myagent
+tmux attach -t '=channel-myagent:'
 ```
 
-On the first start Claude Code may ask whether you trust the folder, allow imported files and accept the mode without confirmations. Choose the "yes" answer with the arrow keys and press Enter. The warning about development channels is confirmed for you. When you see an ordinary input line, leave the session running: press `Ctrl-b`, then `d`.
+On the first start Claude Code may ask whether you trust the folder, allow imported files and accept the mode without confirmations. Choose the "yes" answer with the arrow keys and press Enter. The start script confirms only the warning about development channels; any other question is yours to answer. When you see an ordinary input line, leave the session running: press `Ctrl-b`, then `d`.
 
 **6. Write to your bot.** Send "Hello! Which folder are you working in?". The answer arrives in the same chat, and the session keeps running after you close the terminal.
 
-No answer? Run the check from the plugin folder: `bun skills/doctor-dashi-plugin/scripts/doctor.ts`. It says what to fix; with `--fix` at the end it repairs the settings of the live message and the mirror itself. Then see [Troubleshooting](docs/05-troubleshooting.md) (in Russian).
+No answer? Run the check from the repository folder, `dashi-plugin-claude-code`: `bun skills/doctor-dashi-plugin/scripts/doctor.ts`. It says what to fix; with `--fix` at the end it adds missing settings of the live message and the mirror, refreshes the hooks and creates the local hook password if there is none. Then see [Troubleshooting](docs/05-troubleshooting.md) (in Russian).
 
 To give the agent a role and rules, write them in plain words into `~/.claude-lab/myagent/.claude/CLAUDE.md`: Claude Code reads this file when a session starts.
 
-For an agent that works on its own, start from the [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) template (in Russian): permissions, checks before "done", memory. Add [agent-jobs](https://github.com/qwwiwi/agent-jobs) for long background work.
+For an agent that works on its own, start from the [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) template (in Russian): permissions, checks before "done", memory. Add [agent-jobs](https://github.com/qwwiwi/agent-jobs) for long background work: the live message names its actions in plain words, and a [status card](plugin/docs/widgets.md#example-producer-scriptsstatus-widget-statemjs) can list up to five jobs.
 
-**Keep the context small.** A long session re-reads its whole context on every step. Recent Claude Code versions already compact current 1M-window models [near 400K tokens](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), with some exceptions. To fix the value yourself, run `/autocompact 400k` in the session, or add this to the agent's `.claude/settings.json` and restart. Our own agent runs with this value, and compaction starts at about 368,000 tokens.
+**Keep the context small.** A long session re-reads its whole context on every step. Recent Claude Code versions already compact current 1M-window models [near 400K tokens](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), with some exceptions. To fix the value yourself, run `/autocompact 400k` in the session, or add this to the agent's `~/.claude-lab/myagent/.claude/.claude/settings.json` and restart. Our own agent runs with this value, and compaction starts at about 368,000 tokens.
 
 ```json
 { "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000" } }
@@ -113,7 +113,7 @@ For an agent that works on its own, start from the [autonomous-claude-md](https:
 
 **It uses your Claude login.** The plugin has no model of its own and needs no API key for the agent: the session works within the limits of the account you signed in with. How Anthropic counts different kinds of use is described in the guide: [Subscription and billing](docs/GUIDE.md#13-subscription-and-billing).
 
-**What it does not do.** It is a connection, not an agent framework: it does not split work between agents and does not work with other models. One plugin process serves one bot. If the session restarts, the conversation starts anew.
+**What it does not do.** It is a connection, not an agent framework: it does not split work between agents and does not work with other models. One plugin process serves one bot. If the session restarts, a new conversation starts; the agent still has its files and a short note of the last exchanges ([guide, section 8](docs/GUIDE.md#8-reconnects-and-restarts)).
 
 ---
 
@@ -126,18 +126,19 @@ For an agent that works on its own, start from the [autonomous-claude-md](https:
 | What | How it works | After the quick start |
 |---|---|---|
 | Replies | Formatted text with headings, lists, tables and code; a long answer arrives whole or split at paragraphs | on |
-| Photos and files | A photo is downloaded at once; the agent fetches a document, video or audio file when it needs it (up to 20 MB). It can send files back | on |
+| Photos and files | A photo is downloaded at once; the agent fetches a document, video or audio file when it needs it (each up to 20 MB). It can send back files up to 50 MB | on |
 | Pinned card | How full the conversation's memory is, the task list and a «Сжать» (shorten) button | on |
 | Commands | `/stop`, `/compact`, `/new`, `/status` and others, [see below](#commands) | on |
-| Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([widgets](plugin/docs/widgets.md)) | on, private chat only |
+| Charts and cards | The agent can send ready-made visuals: key numbers, a chart, a plan, a comparison ([widgets](plugin/docs/widgets.md)) | on in a private chat; other chats get plain text |
 | Voice messages | Transcribed locally or by a cloud service | needs a local command or cloud key, [see below](#voice-messages) |
-| Live progress | One silent message lists the steps in plain words and folds into a line when the answer arrives | on, private chat only |
+| Live progress | One silent message lists the steps in plain words and goes away when the answer arrives; a longer job (3 steps or 30 seconds) leaves one line | on, private chat only |
+| Live phrase | One short line says what the agent is doing now and disappears when the answer arrives; you can add an icon to it | off, [switch on](plugin/docs/live-phrase.md) (in Russian) |
 | Terminal mirror | The last lines of the terminal in one message that updates itself ([guide](docs/GUIDE.md#6-terminal-mirror)) | on, private chat only |
-| Permission buttons | When Claude Code asks for permission, the question comes with «Разрешить» (allow) and «Отклонить» (deny) | off, [switch on](#live-progress-and-buttons) |
+| Permission buttons | Claude Code's permission dialog comes to the chat with «Разрешить» (allow) and «Отклонить» (deny) | off, [switch on](#live-progress-and-buttons) |
 | Session dialogs | If the session is stuck on a menu, you get its options as buttons or the text of the screen | off, [switch on](#live-progress-and-buttons) |
 | Questions with options | The agent's multiple-choice questions become buttons | off, [guide](docs/GUIDE.md#askuserquestion-relay) |
 | Groups | One bot serves several chats, each with its own session and rules | off, [see below](#several-chats-several-agents) |
-| Guest mode | Mention the bot in a chat it is not a member of and it answers once | off, [guide](docs/GUIDE.md#guest-mode) |
+| Guest mode | An allowed person mentions the bot in a chat it is not a member of, and it answers once | off, [guide](docs/GUIDE.md#guest-mode) |
 
 ### Commands
 
@@ -150,9 +151,10 @@ They work only in a private chat and only for people on your list. Most need no 
 | `/compact` | Shortens the conversation to free up memory |
 | `/new` | Clears the conversation, after a confirmation button |
 | `/keys` | A keypad: one tap presses one key in the session |
-| `/cc <command>` | Runs a Claude Code command, for example `/cc model opus`; without a command it shows buttons |
+| `/cc <command>` | Runs a Claude Code command, for example `/cc model opus`, and reports the result; without a command it shows buttons. A draft typed in the terminal stays |
 | `/mirror off`, `/live off` | Switch the terminal mirror or the live progress off; `on` brings them back |
-| `/card`, `/lease` | A fresh status card; a time-limited permission for the agent to act on its own |
+| `/lease <scope>` | A time-limited permission for the agent to act on its own |
+| `/card` | A fresh status card, once [`status_widget`](plugin/docs/widgets.md#status-card-without-the-model) is set up |
 
 Every command in detail: [guide, section 5](docs/GUIDE.md#channel-control-commands).
 
@@ -164,7 +166,7 @@ The agent reads a transcribed voice message as ordinary text. GigaAM-Dev runs on
 ./install-gigaam.sh --agent myagent
 ```
 
-You need Linux x64 or macOS arm64, Node.js 22+, npm, ffmpeg, curl, disk space for the model and runner, and about 1.2 GB of free memory. Use `--cloud-fallback none` to keep recognition local. [GigaAM setup, measurements and limits](docs/GUIDE.md#gigaam-local-recognition)
+You need Linux x64 or macOS arm64, Node.js 22+, npm, ffmpeg, curl, disk space for the model and runner, and about 1.2 GB of free memory. If GigaAM fails, the recording goes to a cloud service you have a key for (Loore first, then Groq); `--cloud-fallback none` keeps recognition local. `./install-gigaam.sh status` and `remove`, with the same `--agent`, check and uninstall it. Another recognizer can be set as [your own command](docs/GUIDE.md#local-command-optional). [GigaAM setup, measurements and limits](docs/GUIDE.md#gigaam-local-recognition)
 
 For cloud recognition, Loore takes 1 coin per started minute with the default model. [Loore](https://loore.ai/register)
 
@@ -178,14 +180,14 @@ Cloud recognition sends the recording to the chosen service. If you already have
 
 **The live message and the terminal mirror** work right after the installation. `/live off` hides the live message at once and for good; `/mirror off` hides the mirror until the next restart. To switch them off for good, set `"enabled": false` in the `live_progress` or `tmux_mirror` block of `~/.claude/channels/myagent/config.json` and restart the bot. Updates and the check never change your `false`.
 
-**The buttons** are off until you switch them on. Add the blocks to the same file, inside the outer braces and separated by commas:
+**The buttons** are off until you switch them on. The settings below bring two things to the chat: Claude Code's permission dialogs (`permission_gate` with the `--permission-request` hook) and menus the session is stuck on (`dialogs`). Add the blocks to the same file, inside the outer braces and separated by commas:
 
 ```json
 "permission_gate": { "enabled": true, "timeout_ms": 300000 },
 "dialogs": { "watchdog": { "enabled": true }, "relay": { "enabled": true } }
 ```
 
-Then, from the plugin folder, register the *hooks*: small scripts that Claude Code runs at each step and that report to the plugin. Put your own Telegram ID instead of `123456789`, and your own port if `channel.env` does not say `8089`:
+Then, from the repository folder, register the *hooks*: small scripts that Claude Code runs at each step and that report to the plugin. Put your own Telegram ID instead of `123456789`, and your own port if `TELEGRAM_WEBHOOK_PORT` in `channel.env` is not `8089`. The path for `--settings` is recorded as `settings` in `~/.claude/channels/myagent/install.json`:
 
 ```bash
 TELEGRAM_STATE_DIR=~/.claude/channels/myagent bash plugin/scripts/install-hooks.sh \
@@ -195,7 +197,7 @@ TELEGRAM_STATE_DIR=~/.claude/channels/myagent bash plugin/scripts/install-hooks.
   --permission-request
 ```
 
-Restart the bot. How each part looks and how to switch it off: [install notes](plugin/docs/install-live-progress-and-dialogs.md).
+Restart the bot. Silence counts as a refusal; the [`on_silence`](docs/GUIDE.md#what-silence-means-a-refusal-or-a-permission-permission_gateon_silence) setting can change that. The agent's multiple-choice questions need [a hook of their own](docs/GUIDE.md#askuserquestion-relay); its `yield_to_message` setting lets you answer with an ordinary message. How each part looks and how to switch it off: [install notes](plugin/docs/install-live-progress-and-dialogs.md).
 
 ---
 
@@ -215,11 +217,11 @@ After a network failure the plugin reconnects by itself. If the session crashes,
 
 ## Safety
 
-- **Who can write.** Only the Telegram IDs in `allowed_user_ids`; the installer puts yours there. Without at least one ID the plugin refuses to start. Change the list in the file on the computer, never because a chat message asked for it.
+- **Who can write.** In a private chat only the Telegram IDs in `allowed_user_ids`, writing from a chat in `allowed_chat_ids`; the installer puts yours in both. Groups have their own list in `policy.yaml`, and guest mode can have one too. Without at least one ID the plugin refuses to start. Change the list in the file on the computer, never because a chat message asked for it.
 - **What the agent may do.** By default it asks nothing. To get confirmations, remove `--permission-mode bypassPermissions` from the start command in `~/.claude/channels/myagent/channel-wrapper.sh`: Claude Code will then ask for permission. To get its questions in the chat with buttons, switch them on in [Live progress and buttons](#live-progress-and-buttons). You can also keep the mode and add the plugin's own check of risky commands: [permission gate](docs/GUIDE.md#the-permission-gate-is-optional).
 - **Secrets.** The bot token is stored in `channel.env`, readable only by your user. Before sending, the plugin hides known key formats and long random strings. This is a safety net, not a guarantee: a secret written in ordinary words is not recognised.
 - **What leaves your computer.** Messages go through Telegram, and the conversation goes to Anthropic as in any Claude Code session. Cloud recognition sends voice recordings to the service you chose.
-- **If a token leaks,** ask @BotFather for a new one and replace it in `channel.env`.
+- **If a token leaks,** ask @BotFather for a new one, replace it in `channel.env` and restart the bot. For a token of a different bot, change `TELEGRAM_EXPECTED_BOT_ID` there too.
 
 All the layers and their limits: [guide, section 10](docs/GUIDE.md#10-security).
 
@@ -227,9 +229,9 @@ All the layers and their limits: [guide, section 10](docs/GUIDE.md#10-security).
 
 ## Several chats, several agents
 
-**One agent, several chats.** Set `multichat.enabled` in `config.json` and describe the chats in `policy.yaml`: who may write, what each chat sees, how the agent behaves there. Each group gets a session of its own. For a public group, switch progress and the terminal mirror off in that file: then only the final answer is sent there. [Guide, section 3](docs/GUIDE.md#3-several-chats-multichat).
+**One agent, several chats.** Set `multichat.enabled` in `config.json` and describe the chats in `policy.yaml`: who may write, what each chat sees, how the agent behaves there. Each group gets a session of its own. The chats need their hooks copied too; the guide has the command. For a public group, set `streaming: off` and `tmux_mirror: false` in that file: people there see the "typing" sign and the final answer. To pass the messages of groups and channels to another program as files, there is [`update_tap`](plugin/README.md#обновления-чатов-файлами-update_tap-по-умолчанию-выключено) (in Russian). [Guide, section 3](docs/GUIDE.md#3-several-chats-multichat).
 
-**Several agents on one computer.** Run `./install.sh` once per agent. Each needs its own folder with the plugin inside and its own bot; the installer picks a free port for each (`8089`, `8090`, …). They share the limits of one Claude account, and each session takes memory. The rules that keep them apart, a checklist and an example: [guide, section 14](docs/GUIDE.md#14-several-agents-on-one-computer).
+**Several agents on one computer.** Run `./install.sh` once per agent. Each needs its own folder with the plugin inside and its own bot; the installer picks a free port for each (from `8089` to `8188`). They share the limits of one Claude account, and each session takes memory. The rules that keep them apart, a checklist and an example: [guide, section 14](docs/GUIDE.md#14-several-agents-on-one-computer).
 
 ---
 
@@ -241,20 +243,20 @@ Run these on the computer itself, not through the bot you are changing: if it st
 |---|---|---|
 | Restart | `sudo systemctl restart channel-myagent.service` | `launchctl kickstart -k gui/$(id -u)/com.dashi-plugin.channel-myagent` |
 | Stop | `sudo systemctl stop channel-myagent.service` | `launchctl bootout gui/$(id -u)/com.dashi-plugin.channel-myagent` |
-| See the session | `tmux attach -t channel-myagent` | the same |
+| See the session | `tmux attach -t '=channel-myagent:'` | the same |
 | Update the plugin | `./update.sh`, then restart | the same |
 | Check the setup | `bun skills/doctor-dashi-plugin/scripts/doctor.ts` | the same |
 
-`./update.sh` saves copies of the settings, downloads the new version and tests it. If the tests fail, it goes back to the previous version. It does not restart the bot: it prints the command. If your settings say nothing about the live message and the mirror, it switches them on; your own choice stays. The check runs at the end by itself.
+Run the last two from the repository folder; if one copy of the plugin serves several agents, add `--state-dir ~/.claude/channels/myagent`. `./update.sh` needs a copy without your own code changes. It saves copies of the settings, downloads the new version and tests it. If the dependencies, the settings or the tests fail, it goes back to the previous version. It does not restart the bot: it prints the command. If your settings say nothing about the live message and the mirror, it switches them on; your own choice stays. The check runs at the end by itself.
 
 The files you may want to edit are in `~/.claude/channels/myagent/`; restart the bot after a change:
 
 | File | What is in it |
 |---|---|
-| `channel.env` | Bot token, keys, IDs, port. A value here wins over `config.json` |
+| `channel.env` | Bot token, keys, IDs, port. What is set here wins over `config.json` |
 | `config.json` | Features and their settings |
 
-All keys are in the examples: [config.example.json](examples/config.example.json), [channel.env.example](examples/channel.env.example); defaults are in [config.ts](plugin/src/config.ts).
+The usual settings are in the examples: [config.example.json](examples/config.example.json), [channel.env.example](examples/channel.env.example); every key and its default is in [config.ts](plugin/src/config.ts).
 
 ---
 

@@ -1,8 +1,8 @@
 # Progress Reporter — установка и smoke-test
 
-Этот гайд позволяет за пару кликов включить в своём агенте «rolling activity card» — одно сообщение в Telegram, которое обновляется по мере исполнения tool-calls (`Bash`, `Edit`, `Write`, ...) и в конце сессии превращается в финальное `done -- Ns`.
+После `./install.sh` шаги показывает [«Ход работы»](live-progress.md), и эта карточка не нужна. Гайд – для тех, кто хочет включить прежнюю «rolling activity card» — одно сообщение в Telegram, которое обновляется по мере исполнения tool-calls (`Bash`, `Edit`, `Write`, ...) и в конце сессии превращается в финальное `done -- Ns`.
 
-Это **вариант A** из брейншторма UX 2026-05-20. С тех пор зашиплены: ProgressReporter (PR #5/8), TaskMirror (PR #11), фильтр шумных tool-ов и финализация Stop (PR #12), per-chat изоляция в multichat-режиме (PR #13).
+По умолчанию карточка выключена (`progress.enabled: false`). Там, где включён «Ход работы» или живая строка, она не показывается.
 
 ---
 
@@ -18,13 +18,13 @@
 | 6 | Шумные read-only tools (`Read`, `Grep`, `Glob`, `ToolSearch`) не показываются в карточке, только Bash/Edit/Write/Task* и mutating MCP-вызовы | строка `▸` появляется только для значимых tool-ов |
 | 7 | `TaskMirror` отдельным сообщением показывает progress по TodoWrite-плану (если агент пользуется TodoWrite) | отдельное сообщение, обновляется в реальном времени |
 
-Конфиг ключевых параметров — в `<state_dir>/config.json` блок `"progress": { ... }`: `edit_throttle_ms`, `recent_buffer`, `session_ttl_ms`, `noisy_tools` (override default-листа), `enabled`.
+Конфиг ключевых параметров — в `<state_dir>/config.json` блок `"progress": { ... }`: `edit_throttle_ms`, `recent_buffer`, `session_ttl_ms`, `enabled`. Список скрытых инструментов задан в коде.
 
 ---
 
 ## Зависимости
 
-- `bun >= 1.0`
+- `bun >= 1.3.9`
 - Запущенный экземпляр dashi-channel плагина (например через `channel-<agent>.service` systemd unit)
 - `TELEGRAM_WEBHOOK_TOKEN`, `TELEGRAM_WEBHOOK_HOST`, `TELEGRAM_WEBHOOK_PORT`, `TELEGRAM_BOT_TOKEN` в env плагина (обычно в `channel.env`)
 - В конфиге плагина (`<state_dir>/config.json`) — блок `"webhook": { "enabled": true, "host": "127.0.0.1", "port": <port> }`
@@ -37,10 +37,10 @@
 
 ```bash
 # Какой токен у webhook
-TOKEN=$(grep '^TELEGRAM_WEBHOOK_TOKEN=' ~/.claude-lab/<agent>/secrets/channel.env | cut -d= -f2)
+TOKEN=$(grep '^TELEGRAM_WEBHOOK_TOKEN=' ~/.claude/channels/<agent>/channel.env | cut -d= -f2-)
 
 # Какой URL слушает webhook
-URL="http://127.0.0.1:8093/hooks/agent"   # подставь свой port
+URL="http://127.0.0.1:8089/hooks/agent"   # порт – TELEGRAM_WEBHOOK_PORT в channel.env
 
 # Chat ID (твой Telegram user id — узнать у @userinfobot)
 CHAT_ID="<your-telegram-user-id>"
@@ -48,14 +48,15 @@ CHAT_ID="<your-telegram-user-id>"
 
 ### 2. Запатчить settings.json
 
-Скрипт `plugin/scripts/install-hooks.sh` идемпотентно добавляет 5 хуков (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop) и НЕ записывает токен в settings.json:
+Скрипт `plugin/scripts/install-hooks.sh` идемпотентно добавляет хуки и НЕ записывает токен в settings.json. Карточке нужны события шагов (`PreToolUse` и `PostToolUse`), их добавляет флаг `--live-progress`. В `config.json` задайте `"progress": { "enabled": true }` и `"live_progress": { "enabled": false }`. Позже `./update.sh` запускает установщик хуков без флага, и хуки шагов уйдут: повторите команду.
 
 ```bash
-bash plugin/scripts/install-hooks.sh \
-  --settings ~/.claude-lab/<agent>/.claude/settings.json \
+TELEGRAM_STATE_DIR=~/.claude/channels/<agent> bash plugin/scripts/install-hooks.sh \
+  --settings ~/.claude-lab/<agent>/.claude/.claude/settings.json \
   --chat-id $CHAT_ID \
   --webhook-url $URL \
-  --agent-id dashi-channel
+  --agent-id <agent> \
+  --live-progress
 ```
 
 Результат: в settings.json появятся entries с `"marker": "dashi-channel-hook"`. Прогон скрипта повторно — заменит существующие entries, не задублирует.
@@ -117,14 +118,14 @@ done -- Ns</pre>
 
 | Что | Linux (systemd) | macOS (launchd) |
 |---|---|---|
-| **Supervisor stdout/stderr** (то, что плагин и Claude Code напечатали — здесь же лежат события `[webhook]` Progress Reporter / TaskMirror) | `journalctl -u channel-<agent> -f` | `tail -f ~/Library/Logs/dashi-plugin/channel-<agent>.out.log` и `.err.log` |
+| **Supervisor stdout/stderr** (то, что плагин и Claude Code напечатали — здесь же лежат события `[webhook]` Progress Reporter / TaskMirror) | `journalctl -u channel-<agent> -f` | `tail -f ${TELEGRAM_STATE_DIR}/channel.out.log` и `channel.err.log` |
 | **Tmux pane** (живой UI Claude Code до того, как агент успел ответить — спиннеры, welcome-промты, draft-карточка ProgressReporter) | `tmux capture-pane -p -t channel-<agent>` (под service-user, `sudo -u <agent>`) | `tmux capture-pane -p -t channel-<agent>` |
 | **`permissions.jsonl`** (JSONL аудит каждого permission-решения, ретранслированного через Telegram) | `${TELEGRAM_STATE_DIR}/logs/permissions.jsonl` | то же |
 | **`dead-letter/`** (forensics — payload, который плагин не смог обработать) | `${TELEGRAM_STATE_DIR}/dead-letter/<bucket>/<timestamp>.json` (bucket = `webhook`, `updates`, …) | то же |
 
-`TELEGRAM_STATE_DIR` определяется в `channel.env`. Если не задан — default `/tmp/dashi-channel-state/<agent>/`, зачищается при reboot.
+`TELEGRAM_STATE_DIR` определяется в `channel.env`. От `./install.sh` это `~/.claude/channels/<agent>/`. Если не задан — общая папка `~/.claude/channels/dashi-telegram-canary/`.
 
-> **Migration note (для тех, кто пришёл от предыдущей версии):** старая редакция этого гайда советовала смотреть файл лога сервера внутри state-каталога (`<state_dir>/logs/…`) — такого файла плагин **никогда не создавал**, ссылка была фантомной. Реальный supervisor-лог живёт в journald (Linux) или `~/Library/Logs/dashi-plugin/` (macOS). Permission-аудит и dead-letter лежат рядом со state в `${TELEGRAM_STATE_DIR}`.
+> **Migration note (для тех, кто пришёл от предыдущей версии):** старая редакция этого гайда советовала смотреть файл лога сервера внутри state-каталога (`<state_dir>/logs/…`) — такого файла плагин **никогда не создавал**, ссылка была фантомной. Реальный supervisor-лог живёт в journald (Linux) или в `channel.err.log` папки состояния (macOS; в старых ручных установках – `~/Library/Logs/dashi-plugin/`). Permission-аудит и dead-letter лежат рядом со state в `${TELEGRAM_STATE_DIR}`.
 
 ---
 

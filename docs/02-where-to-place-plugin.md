@@ -1,6 +1,6 @@
 # Где разместить плагин
 
-**Это самый важный документ в репо.** 90% проблем при первом запуске — из-за неправильного расположения каталога плагина. Прочитайте до того, как `git clone`.
+Прочитайте до того, как `git clone`. После `./install.sh` служба сама запускает Claude Code в рабочей папке агента (workspace), а плагин лежит внутри неё.
 
 ## TL;DR
 
@@ -15,7 +15,7 @@
 ✗ НЕПРАВИЛЬНО: /home/<user>/projects/dashi-plugin-claude-code/plugin/
 ```
 
-Каталог плагина должен лежать **внутри workspace вашего агента** (`~/.claude-lab/<agent>/.claude/`). Если положить рядом или в `/opt` / `/Applications/` — плагин запустится, но Claude Code не подхватит ваш агентский `CLAUDE.md` с идентичностью и настройками. Агент будет вести себя как «default Claude», без памяти, без инструкций, без identity.
+Каталог плагина должен лежать **внутри workspace вашего агента** (`~/.claude-lab/<agent>/.claude/`). Если запускать `claude` вручную из плагина, который лежит рядом или в `/opt`, Claude Code не найдёт агентский `CLAUDE.md`: агент ответит как обычный Claude, без вашей роли и правил. Тот же результат – если установщику указать не ту рабочую папку.
 
 Tilde `~` корректно раскрывается и на Linux (`/home/<user>/`), и на macOS (`/Users/<user>/`) — поэтому везде ниже используем универсальную форму с `~`.
 
@@ -29,7 +29,7 @@ Workspace агента — это каталог на диске, в котор�
 - `CLAUDE.md` — system-инструкции для агента (роль, стиль, ограничения, доступы)
 - `core/` — память агента (decisions, learnings, hot/recent, handoff)
 - `.mcp.json` — MCP-серверы которые подключены к этому агенту
-- `settings.json` — settings Claude Code для этого workspace (permissions, hooks)
+- `.claude/settings.json` — настройки Claude Code этого агента (permissions, hooks); файл создаёт установщик, поэтому полный путь – `~/.claude-lab/<agent>/.claude/.claude/settings.json`
 - (опционально) каталог с вашим плагином
 
 Каноническая структура для одного агента:
@@ -37,7 +37,8 @@ Workspace агента — это каталог на диске, в котор�
 ```
 ~/.claude-lab/<agent>/.claude/
 ├── CLAUDE.md
-├── settings.json
+├── .claude/
+│   └── settings.json
 ├── .mcp.json
 ├── core/
 │   ├── USER.md
@@ -73,39 +74,34 @@ Workspace агента — это каталог на диске, в котор�
 При запуске Claude Code выполняет такой алгоритм поиска инструкций:
 
 1. **Глобальный `CLAUDE.md`** — `~/.claude/CLAUDE.md` (один на пользователя)
-2. **Project `CLAUDE.md`** — начиная с CWD (текущая рабочая директория процесса), Claude Code поднимается вверх по дереву файлов и подхватывает **первый** найденный `CLAUDE.md` до корня файловой системы
+2. **Project `CLAUDE.md`** — начиная с CWD (текущая рабочая директория процесса), Claude Code поднимается вверх по дереву файлов и читает найденные по пути `CLAUDE.md`
 
-Оба файла мёрджатся в systemprompt сессии. Project `CLAUDE.md` имеет приоритет (загружается позже, перекрывает).
+Что загрузилось, показывает команда `/memory` в сессии.
 
 Это значит: **CWD процесса определяет, какой `CLAUDE.md` подхватится**.
 
-### Пример: плагин внутри workspace (правильно)
+### Пример: служба после `./install.sh`
 
 ```
-CWD: /home/operator/.claude-lab/alice/.claude/dashi-plugin-claude-code/plugin
+CWD: /home/operator/.claude-lab/alice/.claude
 
-Upward search:
-  /home/operator/.claude-lab/alice/.claude/dashi-plugin-claude-code/plugin/CLAUDE.md → нет
-  /home/operator/.claude-lab/alice/.claude/dashi-plugin-claude-code/CLAUDE.md → нет
   /home/operator/.claude-lab/alice/.claude/CLAUDE.md → НАЙДЕН ✓
-  ↑ стоп, поднимаемся не выше
 
 Result: подхвачен Alice's CLAUDE.md → агент знает что он Alice, какие у него правила, какая память.
 ```
 
-### Пример: плагин снаружи workspace (неправильно)
+### Пример: ручной запуск из плагина снаружи workspace (неправильно)
 
 ```
 CWD: /opt/dashi-plugin/plugin
 
 Upward search:
-  /opt/dashi-plugin/plugin/CLAUDE.md → нет
+  /opt/dashi-plugin/plugin/CLAUDE.md → есть, но это правила плагина, а не ваш агент
   /opt/dashi-plugin/CLAUDE.md → нет
   /opt/CLAUDE.md → нет
   /CLAUDE.md → нет (корень)
 
-Result: project CLAUDE.md НЕ найден.
-  Подхвачен только глобальный ~/.claude/CLAUDE.md.
+Result: CLAUDE.md агента НЕ найден.
   Агент ведёт себя как «default Claude» — без identity Alice.
 ```
 
@@ -117,11 +113,11 @@ Result: project CLAUDE.md НЕ найден.
 
 Это конвенция, которая решает несколько практических задач:
 
-1. **CWD upward search работает.** `.claude` — общепринятое имя каталога Claude Code, ваш CWD при запуске плагина наследует это положение.
+1. **Поиск `CLAUDE.md` работает.** И служба (из workspace), и ручной запуск из папки плагина находят файл агента.
 2. **Изоляция между агентами.** Каждый `<agent>` в своём поддереве, нельзя случайно загрузить чужой `CLAUDE.md`.
-3. **Backup-friendly.** `tar czf alice-backup.tgz ~/.claude-lab/alice/` забирает всё нужное для агента: код, конфиг, память, секреты.
+3. **Backup-friendly.** `tar czf alice-backup.tgz ~/.claude-lab/alice/` забирает код, память и настройки Claude Code. Настройки и токен бота лежат отдельно, в `~/.claude/channels/alice/`: сохраните и эту папку.
 4. **MCP servers per-agent.** `~/.claude-lab/<agent>/.claude/.mcp.json` подхватится автоматически, не пересекаясь с другими агентами.
-5. **systemd `WorkingDirectory=`** этот путь прямо указывает в unit-файле — никаких догадок, сервис всегда запускается с правильным CWD.
+5. **Служба знает путь.** Установщик записывает workspace в скрипт запуска, `channel-wrapper.sh`, и сессия всегда открывается в нём.
 
 ### Альтернативы (если не нравится `~/.claude-lab/`)
 
@@ -130,12 +126,12 @@ Result: project CLAUDE.md НЕ найден.
 - `/srv/claude-agents/<agent>/.claude/`
 - `/home/<service-user>/agents/<agent>/.claude/`
 
-Главное требование: **внутри каталога с CLAUDE.md должен лежать каталог с плагином, и плагин должен быть запущен с CWD внутри плагина**.
+Главное требование: **каталог с плагином лежит внутри каталога с `CLAUDE.md`**.
 
 ```
-<любой-путь>/<agent>/.claude/         ← здесь CLAUDE.md, core/, .mcp.json
+<любой-путь>/<agent>/.claude/         ← здесь CLAUDE.md, core/, .mcp.json; CWD сессии
   └── dashi-plugin-claude-code/       ← внутрь кладём плагин
-      └── plugin/                     ← CWD = этот каталог при запуске
+      └── plugin/                     ← WorkingDirectory службы
 ```
 
 ---
@@ -150,9 +146,7 @@ Result: project CLAUDE.md НЕ найден.
 [Service]
 User=<service-user>
 WorkingDirectory=/home/<service-user>/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin
-EnvironmentFile=/etc/dashi-plugin/<agent>/channel.env
-ExecStart=/usr/bin/tmux new-session -d -s channel-<agent> \
-  claude --permission-mode bypassPermissions --dangerously-load-development-channels server:dashi-channel
+ExecStart=/home/<service-user>/.claude/channels/<agent>/channel-wrapper.sh
 ```
 
 ### macOS — launchd
@@ -165,13 +159,13 @@ ExecStart=/usr/bin/tmux new-session -d -s channel-<agent> \
 
 <key>ProgramArguments</key>
 <array>
-    <string>/Users/&lt;you&gt;/.claude-lab/&lt;agent&gt;/scripts/launchd-wrapper.sh</string>
+    <string>/Users/&lt;you&gt;/.claude/channels/&lt;agent&gt;/channel-wrapper.sh</string>
 </array>
 ```
 
-Wrapper-скрипт source-ит env и держит foreground supervisor pid для launchd. Inline-вариант `sh -c "exec tmux new-session -d ...; sleep; send-keys"` НЕ работает — `exec` подменяет shell, далее sleep/send-keys не запускаются. См. [03-installation-macos.md → Шаг 6](03-installation-macos.md#шаг-6-wrapper-и-launchd-plist).
+На обеих системах wrapper-скрипт читает `channel.env`, открывает tmux-сессию в workspace и держит процесс для службы. Inline-вариант `sh -c "exec tmux new-session -d ...; sleep; send-keys"` НЕ работает — `exec` подменяет shell, далее sleep/send-keys не запускаются. См. [03-installation-macos.md → Шаг 6](03-installation-macos.md#шаг-6-wrapper-и-launchd-plist).
 
-`WorkingDirectory=` (или `WorkingDirectory` в plist) — это и есть CWD процесса. Если опечатаетесь в этом пути — Claude Code не найдёт workspace `CLAUDE.md`, и агент потеряет identity.
+`WorkingDirectory` – рабочая папка самого скрипта запуска. Claude Code скрипт запускает в workspace (`tmux new-session -c "$WORKSPACE"`), поэтому `CLAUDE.md` агента зависит от `WORKSPACE`, а не от `WorkingDirectory`.
 
 Подробнее: [03-installation-linux.md](03-installation-linux.md) для systemd, [03-installation-macos.md](03-installation-macos.md) для launchd.
 
@@ -184,12 +178,12 @@ Wrapper-скрипт source-ит env и держит foreground supervisor pid �
 ### 1. Через tmux + интерактивная команда `/memory`
 
 ```bash
-sudo -u <service-user> tmux attach -t channel-<agent>
+sudo -u <service-user> tmux attach -t '=channel-<agent>:'
 # в Claude Code:
 /memory
 ```
 
-Должны увидеть оба пути: глобальный и project. Если project отсутствует — CWD не тот.
+Должны увидеть оба пути: глобальный и project. Если project отсутствует — сессия открыта не в той папке.
 
 ### 2. Через ping в Telegram
 
@@ -201,7 +195,7 @@ sudo -u <service-user> tmux attach -t channel-<agent>
 Неправильный ответ:
 > I'm Claude, an AI assistant made by Anthropic.
 
-Если получили неправильный — переоткрывайте unit-файл, проверяйте `WorkingDirectory=`. См. [05-troubleshooting.md](05-troubleshooting.md) → «Identity drift».
+Если получили неправильный — проверьте поле `workspace` в `~/.claude/channels/<agent>/install.json`. См. [05-troubleshooting.md](05-troubleshooting.md) → «Identity drift».
 
 ---
 
@@ -216,7 +210,7 @@ Project `CLAUDE.md` часто использует `@-include` для подг�
 @core/hot/handoff.md
 ```
 
-Если эти пути выходят за пределы CWD (что бывает всегда, когда CWD = `plugin/` внутри workspace), Claude Code при первом запуске спросит:
+Если эти пути выходят за пределы CWD (например, при ручном запуске из `plugin/`), Claude Code при первом запуске спросит:
 
 > Allow external CLAUDE.md file imports?
 > ❯ 1. Yes, allow external imports
@@ -224,7 +218,7 @@ Project `CLAUDE.md` часто использует `@-include` для подг�
 
 **Это нормально.** Файлы свои, в вашем же workspace, просто выше по дереву. Нажмите `1` → Enter.
 
-Но: **этот промт показывается при каждом перезапуске Claude Code** (включая `systemctl restart` / `launchctl kickstart`). Это значит, после рестарта сервиса нужен человек с tmux чтобы нажать Enter, иначе плагин не стартанёт. Фикс — в [03-installation.md → Persistent welcome approvals](03-installation.md#persistent-welcome-approvals) (точные OS-варианты — [Linux](03-installation-linux.md#persistent-welcome-approvals-чтобы-не-нажимать-enter-после-каждого-рестарта) / [macOS](03-installation-macos.md#persistent-welcome-approvals)).
+Если вопрос появляется и после перезапуска службы, сессия ждёт ответа в терминале. Что делать — в [03-installation.md → Persistent welcome approvals](03-installation.md#persistent-welcome-approvals) (точные OS-варианты — [Linux](03-installation-linux.md#persistent-welcome-approvals-чтобы-не-нажимать-enter-после-каждого-рестарта) / [macOS](03-installation-macos.md#persistent-welcome-approvals)).
 
 ---
 
@@ -232,10 +226,10 @@ Project `CLAUDE.md` часто использует `@-include` для подг�
 
 | Правило | Почему |
 |---|---|
-| Плагин кладите в `~/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/` | CWD upward search найдёт project CLAUDE.md |
-| systemd unit: `WorkingDirectory=` указывает внутрь плагина | Гарантирует правильный CWD при каждом старте |
+| Плагин кладите в `~/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/` | Claude Code найдёт `CLAUDE.md` агента |
+| Установщику укажите workspace агента | В нём служба открывает сессию при каждом старте |
 | Один агент = один workspace = один процесс плагина = один Telegram бот | Изоляция и предсказуемость |
-| После запуска проверяйте загрузку CLAUDE.md через `/memory` или ping бота | Identity drift — самый тихий баг этой архитектуры |
+| После запуска проверяйте загрузку CLAUDE.md через `/memory` или ping бота | Если файл не загрузился, ошибки в журнале не будет |
 | External imports разрешите — нажмите `1` на промте | Память агента живёт через `@-include` |
 
 Готово. Дальше — [03-installation.md](03-installation.md).

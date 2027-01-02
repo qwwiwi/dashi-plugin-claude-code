@@ -1,28 +1,32 @@
 # dashi-channel
 
-Custom Claude Code channel plugin для Telegram-агентов. Замена Python `claude -p` gateway. Параллелен Anthropic Telegram plugin'у — наш fork с full Jarvis parity.
+Плагин-канал Claude Code для Telegram-агентов. Замена Python `claude -p` gateway; основан на идее Telegram-плагина Anthropic.
 
 Этот README — plugin-scoped (как запускать из `plugin/`, env vars, hooks, multichat). Общий обзор архитектуры и сравнение с gateway — в [../docs/GUIDE.ru.md](../docs/GUIDE.ru.md#1-как-работает-плагин) и [../docs/01-what-is-this.md](../docs/01-what-is-this.md).
 
 ## Why this exists
 
-Миграция агентов с Python gateway.py на Claude Code Channels до `2026-06-15` billing cutover. См. [../DEPRECATION-PATH.md](../DEPRECATION-PATH.md).
+Одна живая сессия Claude Code вместо отдельного `claude -p` на каждое сообщение. Переезд со старого шлюза – см. [../DEPRECATION-PATH.md](../DEPRECATION-PATH.md).
 
 ## Status
 
-Под активной разработкой. Последний смерженный PR: **#25** (`fix(status)`: suppress «Печатает…» bubble). Полный актуальный список — `gh pr list --state merged --limit 10` в этом репо. CI: `bun test` + `bun run typecheck` должны проходить чисто перед merge.
+Что изменилось в каждой версии — [CHANGELOG.md](../CHANGELOG.md). Перед pull request: `bun test` и `bun run typecheck`.
 
 ## Quick start
+
+Для обычной установки возьмите `./install.sh` из корня ([README](../README.ru.md#быстрый-старт)). Ниже – запуск вручную для разработки.
 
 ```bash
 cd plugin/
 bun install
 
 # Direct mode (token from env):
-TELEGRAM_BOT_TOKEN=... bun run start
+TELEGRAM_BOT_TOKEN=... TELEGRAM_ALLOWED_USER_IDS=<your-telegram-user-id> \
+  TELEGRAM_STATE_DIR=/tmp/dashi-channel-test bun run start
 
 # Via Claude Code with isolated state dir:
-TELEGRAM_STATE_DIR=/tmp/dashi-channel-test \
+TELEGRAM_BOT_TOKEN=... TELEGRAM_ALLOWED_USER_IDS=<your-telegram-user-id> \
+  TELEGRAM_STATE_DIR=/tmp/dashi-channel-test \
   claude --dangerously-load-development-channels server:dashi-channel
 ```
 
@@ -30,15 +34,17 @@ TELEGRAM_STATE_DIR=/tmp/dashi-channel-test \
 
 ## Hook integration (обязательно для прогресса в Telegram)
 
-После того как плагин запущен и Claude Code сессия открыта, нужно установить агентские хуки в `~/.claude/settings.json` чтобы PreToolUse / PostToolUse / Stop / UserPromptSubmit / SessionStart events приходили обратно в плагин через webhook. Без этого шага `ProgressReporter`, `TaskMirror` и `ActivityRenderer` остаются молчаливыми.
+`./install.sh` и `./update.sh` ставят хуки сами. Вручную (из корня репозитория) – в тот файл настроек, который читает сессия агента; он записан в поле `settings` файла `install.json`. Без хуков `ProgressReporter`, `TaskMirror` и `ActivityRenderer` остаются молчаливыми.
 
 ```bash
-bash plugin/scripts/install-hooks.sh \
-  --settings ~/.claude/settings.json \
+TELEGRAM_STATE_DIR=~/.claude/channels/myagent bash plugin/scripts/install-hooks.sh \
+  --settings <workspace>/.claude/settings.json \
   --chat-id <your-telegram-chat-id> \
   --webhook-url http://127.0.0.1:8089/hooks/agent \
-  --agent-id dashi-channel
+  --agent-id myagent
 ```
+
+Обычный запуск ставит `SessionStart`, `UserPromptSubmit`, `PostToolUse` (только список задач), `Stop` и `SessionEnd`. Хуки шагов (`PreToolUse`, `PostToolUse`, `PreCompact`) добавляются, если в `config.json` включён `live_progress` или `live_phrase`, либо по флагу `--live-progress`. Полная таблица – в [руководстве](../docs/GUIDE.ru.md#4-хуки).
 
 Идемпотентно. Marker-based replacement — повторный запуск не дублирует записи. Запись без маркера считается нашей, только если запускает скрипт хука по точному пути из этого каталога плагина; чужие команды, даже с таким же именем файла или в той же группе, остаются.
 
@@ -209,19 +215,19 @@ allowlist:
 mention_allowlist: ["123456789"]             # кто может звать через @mention в группах
 chats:
   "123456789":
-    mode: private                             # private | public — выбирает поверхности (TmuxMirror, edit_message_progress)
+    mode: private                             # private | public (public: «печатает», ответ реплаем); сам ничего не выключает
     streaming: progress                       # progress | off
     tmux_mirror: true                         # включить TmuxMirror в этом чате
-    edit_message_progress: true               # rolling editMessageText для ProgressReporter
-    delivery: streamed                        # streamed | final_only
-    persona_file: chats/personas/owner.md     # per-chat persona overlay (относительно workspace_dir)
-    handoff_file: core/hot/handoff.md
+    edit_message_progress: true               # обязателен, значение пока не используется
+    delivery: streamed                        # streamed | final_only; обязателен, значение пока не используется
+    persona_file: chats/personas/owner.md     # обязателен, значение пока не используется (см. ниже)
+    handoff_file: core/hot/handoff.md         # обязателен, значение пока не используется
     system_reminder: "Это личный DM владельца."
     idle_ttl_ms: 1800000                      # 30 мин до выгрузки tmux-сессии (default)
     max_queue_depth: 1                        # сколько inbound сообщений можно поставить в очередь (default 1)
 ```
 
-Per-chat persona-файл резолвится относительно `multichat.workspace_dir`. Оверлей накладывает SessionStart-хук `chats/hooks/session-start.sh`: он читает `{workspace}/chats/{chat_id}/persona.md` внутри tmux-сессии и инжектит поверх единой identity агента через `additionalContext`. Никаких отдельных CLAUDE.md per chat не нужно.
+Персона чата читается из одного места: `{workspace}/chats/{chat_id}/persona.md`. Её накладывает SessionStart-хук `chats/hooks/session-start.sh`: он читает файл внутри tmux-сессии и инжектит поверх единой identity агента через `additionalContext`. Никаких отдельных CLAUDE.md per chat не нужно.
 
 Логи: `{state_dir}/chats/<chat_id>/{inbox,outbox,processing,dead-letter}/*.json` — JSON-pipe между плагином и tmux-сессией. Outbox dead-letter содержит сообщения которые не удалось отправить в Telegram даже после retry — оператор разбирает руками.
 
@@ -278,7 +284,7 @@ Keystroke-команды (PR #81/#83): `/keys` — инлайн-панель к�
 
 ## Обновления чатов файлами (`update_tap`, по умолчанию выключено)
 
-Сообщения групп и каналов плагин отбрасывает, сессия их не видит. С ключом `"update_tap": {"dir": "/полный/путь", "max_files": 10000}` в `config.json` он кладёт их файлами для другой программы на той же машине и дополнительно просит у Telegram `my_chat_member`. Без ключа плагин ничего не пишет и просит у Telegram то же, что раньше.
+Без multichat сообщения групп и каналов плагин отбрасывает, сессия их не видит; с multichat сообщения разрешённых групп идут в сессии этих групп. С ключом `"update_tap": {"dir": "/полный/путь", "max_files": 10000}` в `config.json` он кладёт их файлами для другой программы на той же машине и дополнительно просит у Telegram `my_chat_member`. Без ключа плагин ничего не пишет и просит у Telegram то же, что раньше.
 
 Одна мысль вместо учёта потерь: **любая потеря или сомнение начинает новую эпоху**, и читающая программа по ней заново спрашивает согласие во всех чатах. Потерянное не повторяется и не считается.
 
@@ -311,7 +317,7 @@ Keystroke-команды (PR #81/#83): `/keys` — инлайн-панель к�
 
 ## Smoke test
 
-Local pre-flight (детерминистично, без сети):
+Локальная проверка (`bun install` может скачивать пакеты):
 
 ```bash
 ./scripts/smoke-local
@@ -319,7 +325,7 @@ Local pre-flight (детерминистично, без сети):
 
 Запускает `bun install`, `bun run typecheck`, `bun test tests/`. Exit non-zero на первой ошибке.
 
-Live smoke против `<test-bot>` (15-row matrix, operator-driven): см. [`docs/canary-smoke.md`](docs/canary-smoke.md). Покрывает text, HTML chunking, reply anti-spoof, photo/document/voice/album, OOB (`/status`, `/help`, `/stop`, `/reset`, `/mirror`), permission relay (allow/deny), webhook путь. Включает rollback procedure на Python canary.
+Live smoke против `<test-bot>` (таблица проверок, выполняет человек): см. [`docs/canary-smoke.md`](docs/canary-smoke.md). Покрывает text, HTML chunking, reply anti-spoof, photo/document/voice/album, OOB (`/status`, `/help`, `/stop`, `/new`, `/mirror`), permission relay (allow/deny), webhook путь. Включает rollback procedure на Python canary.
 
 End-to-end Progress Reporter (после установки хуков):
 
@@ -343,7 +349,7 @@ bash scripts/smoke-test-progress.sh --bot-id <expected_bot_id>
 - `bun run typecheck` — `tsc --noEmit` strict
 - `bash scripts/smoke-test-progress.sh` — end-to-end webhook + ProgressReporter check (см. секцию Smoke test выше)
 
-Точные цифры (X файлов / Y assertions) меняются от PR к PR — смотрите CI на конкретном коммите.
+Число тестов меняется от версии к версии; признак успеха – код выхода 0.
 
 ## Architecture (per-agent process model)
 
@@ -351,4 +357,4 @@ bash scripts/smoke-test-progress.sh --bot-id <expected_bot_id>
 
 ## Attribution
 
-Fork оригинального Anthropic Telegram plugin с full Jarvis Gateway parity. Custom код под Apache 2.0 (наследовано от upstream). См. LICENSE.
+Основан на идее Telegram-плагина Anthropic. Лицензия Apache 2.0. См. LICENSE.

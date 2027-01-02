@@ -9,18 +9,20 @@
 
 ## В чём принципиальная разница
 
+Быстрый путь на обеих OS – `./install.sh` ([README](../README.ru.md#быстрый-старт)). Он кладёт `channel.env`, `config.json` и скрипт запуска в `~/.claude/channels/<agent>/`.
+
 Архитектура плагина одинакова на обоих OS — Bun runtime + Claude Code session + Telegram polling работают идентично. Разница только в **обвязке вокруг**:
 
 | Аспект | Linux | macOS |
 |---|---|---|
 | **Process supervisor** | systemd (`.service` unit) | launchd (`.plist` agent/daemon) |
 | **Команда управления** | `systemctl start/stop/restart` | `launchctl bootstrap/bootout/kickstart` |
-| **Файл сервиса лежит** | `/etc/systemd/system/channel-<agent>.service` | `~/Library/LaunchAgents/com.<you>.channel-<agent>.plist` |
+| **Файл сервиса лежит** | `/etc/systemd/system/channel-<agent>.service` | `~/Library/LaunchAgents/com.dashi-plugin.channel-<agent>.plist` |
 | **Service user** | Отдельный непривилегированный (`useradd agentctl`) | Запускается под вашим основным GUI user (single-user конвенция macOS) |
 | **Workspace path** | `/home/<user>/.claude-lab/<agent>/.claude/` | `/Users/<user>/.claude-lab/<agent>/.claude/` |
-| **Файл с секретами** | `/etc/dashi-plugin/<agent>/channel.env` (root:agentctl, 640) | `~/.claude-lab/<agent>/secrets/channel.env` (user, 600) |
-| **Передача env в процесс** | `EnvironmentFile=` директива systemd | `EnvironmentVariables` dict в plist **или** wrapper-скрипт `source channel.env && exec ...` |
-| **Логи** | `journalctl -u channel-<agent>` | `~/Library/Logs/dashi-plugin/<agent>.log` (через `StandardOutPath` в plist) |
+| **Файл с секретами** | `<state-dir>/channel.env` (права 600) | то же |
+| **Передача env в процесс** | скрипт запуска `channel-wrapper.sh` читает `channel.env` | то же |
+| **Логи** | `journalctl -u channel-<agent>` | `<state-dir>/channel.out.log` и `channel.err.log` |
 | **Auto-start при boot** | `systemctl enable channel-<agent>` | `RunAtLoad=true` в plist + `launchctl bootstrap` |
 | **Установка Bun** | `curl -fsSL https://bun.sh/install | bash` | `brew install oven-sh/bun/bun` **или** тот же curl |
 | **Установка tmux** | `sudo apt install tmux` | `brew install tmux` |
@@ -28,10 +30,10 @@
 
 ## Что общее для обоих OS
 
-- Bun 1.3+ и Claude Code v2.1+ — обязательны
+- Bun 1.3.9+ и Claude Code 2.1.80+ (установщик останавливается ниже 2.1.0)
 - Workspace структура — `~/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin/`
-- CWD при старте — внутрь `plugin/` (см. [02-where-to-place-plugin.md](02-where-to-place-plugin.md))
-- Welcome-промты Claude Code при первом запуске — те же 2 интерактивных окна, тот же фикс через `~/.claude/settings.json` (см. ниже [Persistent welcome approvals](#persistent-welcome-approvals))
+- Claude Code работает в workspace; `WorkingDirectory` службы – `plugin/` (см. [02-where-to-place-plugin.md](02-where-to-place-plugin.md))
+- Вопросы Claude Code при первом запуске одинаковы (см. ниже [Persistent welcome approvals](#persistent-welcome-approvals))
 - Telegram bot setup (`@BotFather`) — идентичен
 - Hooks integration (`install-hooks.sh`) — работает на обоих
 - Telegram output formatting — единый pipeline (см. ниже [Telegram output formatting](#telegram-output-formatting))
@@ -42,9 +44,7 @@
 
 ## Persistent welcome approvals
 
-Welcome-промты Claude Code (external imports + `--dangerously-load-development-channels`) показываются **при каждом** запуске Claude Code, включая `systemctl restart` / `launchctl kickstart`. Без persistent approvals после рестарта сервиса нужен человек с tmux, чтобы пройти 2 промта вручную.
-
-**Решение** (требует Claude Code v2.1.140+): добавить в `~/.claude/settings.json` пользователя (под которым стартует сервис) ключи, которые Claude Code пишет туда после первого ручного «Yes». Точные имена ключей зависят от версии — пройдите промты один раз вручную, потом скопируйте появившиеся ключи в `settings.json`:
+Предупреждение `--dangerously-load-development-channels` после каждого запуска подтверждает сам скрипт запуска ([как именно](07-startup-screen-confirm.md)). На остальные вопросы (доверие к папке, внешние файлы, режим без подтверждений) ответьте один раз в tmux. Если после рестарта вопрос вернулся, посмотрите, какие ключи Claude Code записал в `~/.claude/settings.json`; имена зависят от версии, например:
 
 ```json
 {
@@ -59,7 +59,7 @@ Welcome-промты Claude Code (external imports + `--dangerously-load-develop
 - Linux / systemd → [03-installation-linux.md#persistent-welcome-approvals](03-installation-linux.md#persistent-welcome-approvals-чтобы-не-нажимать-enter-после-каждого-рестарта)
 - macOS / launchd → [03-installation-macos.md#persistent-welcome-approvals](03-installation-macos.md#persistent-welcome-approvals)
 
-> **Известный gap (Claude Code v2.1.143):** часть промтов не сохраняется persistent. Workaround: держите `ExecStartPost` / wrapper-скрипт, который шлёт несколько `Enter` подряд через `sleep`, и тестируйте рестарт сервиса, чтобы убедиться.
+> Не отправляйте `Enter` по таймеру: он может попасть в другой диалог. О зависшем стартовом экране предупредит `scripts/check-startup-screen.sh`, см. [07-startup-screen-confirm.md](07-startup-screen-confirm.md).
 
 ---
 
@@ -85,7 +85,6 @@ Welcome-промты Claude Code (external imports + `--dangerously-load-develop
 
 **macOS (Mac mini / iMac):**
 - Если агенты живут рядом с вашим dev-окружением
-- Если используете Anthropic Max через GUI Claude.app login (этот auth scope доступен под вашим user)
 - Если бюджет на отдельный VPS не оправдан
 - Mac mini как «домашний сервер» — типичный сценарий
 
@@ -99,12 +98,12 @@ Welcome-промты Claude Code (external imports + `--dangerously-load-develop
 
 | Слой | Linux (systemd) | macOS (launchd) |
 |---|---|---|
-| **Supervisor stderr/stdout** | `journalctl -u channel-<agent>` (или `journalctl -u dashi-channel-<agent>` если такой alias) | `~/Library/Logs/dashi-plugin/channel-<agent>.out.log` + `.err.log` |
-| **Plugin state dir** (`TELEGRAM_STATE_DIR`, default `/tmp/dashi-channel-state/<agent>/`) | `bot.pid`, `access.json`, `update-offset`, `dead-letter/`, `permissions.jsonl` | то же |
+| **Supervisor stderr/stdout** | `journalctl -u channel-<agent>` (или `journalctl -u dashi-channel-<agent>` если такой alias) | `<state-dir>/channel.out.log` + `channel.err.log` |
+| **Plugin state dir** (`TELEGRAM_STATE_DIR`, от `install.sh` – `~/.claude/channels/<agent>/`) | `bot.pid`, `allowlist.json`, `update-offset`, `dead-letter/`, `logs/permissions.jsonl` | то же |
 | **Tmux pane history** | `tmux capture-pane -p -t channel-<agent>` (под service-user) | `tmux capture-pane -p -t channel-<agent>` |
 | **Workspace memory** (если включены memory hooks) | `<workspace>/core/hot/recent.md` + `<workspace>/../logs/verbose-YYYY-MM-DD.jsonl` | то же |
 
-`TELEGRAM_STATE_DIR` определяется в `channel.env` (рекомендуется `<shared>/state/<agent>/telegram/`). Если не задан — плагин падает на дефолт `/tmp/dashi-channel-state/`, который зачищается при reboot — **в production задавайте явно**.
+`TELEGRAM_STATE_DIR` определяется в `channel.env`, установщик записывает его сам. Если не задан — плагин берёт `~/.claude/channels/dashi-telegram-canary/`, общую для всех агентов пользователя: при ручной установке **задавайте явно**.
 
 Канонические таблицы и команды просмотра — в OS-specific документах:
 

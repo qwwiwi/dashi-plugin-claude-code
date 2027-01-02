@@ -9,13 +9,13 @@ This runbook is for the human operator at the keyboard. The plugin runs as a Cla
 ## Pre-flight (run once)
 
 ```bash
-cd ~/path/to/your/.claude-lab/dashi-plugin-claude-code/plugin
+cd ~/path/to/your/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin
 ~/.bun/bin/bun install
 ~/.bun/bin/bun run typecheck
 ~/.bun/bin/bun test tests/
 ```
 
-Expected: zero typecheck errors, 212+ tests pass.
+Expected: all three commands exit with code 0.
 
 Shortcut: `./scripts/smoke-local` runs all three steps and prints the launch hint.
 
@@ -42,12 +42,15 @@ Do NOT touch any other production tmux sessions you operate (for example `channe
 
 ```bash
 tmux new-session -d -s channel-canary-test \
-  -c ~/path/to/your/.claude-lab/dashi-plugin-claude-code/plugin \
-  'TELEGRAM_BOT_TOKEN=$(cat ~/.claude-lab/shared/channel-runtime/canary/secrets/telegram-bot-token) \
+  -c ~/path/to/your/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin \
+  'TELEGRAM_ALLOWED_USER_IDS=<your-telegram-user-id> \
+   TELEGRAM_BOT_TOKEN=$(cat ~/.claude-lab/shared/channel-runtime/canary/secrets/telegram-bot-token) \
    TELEGRAM_STATE_DIR=~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram \
    TELEGRAM_WORKSPACE_ROOT=/tmp/dashi-channel-canary-workspace \
    claude --dangerously-load-development-channels server:dashi-channel'
 ```
+
+Here Claude Code takes the server from `plugin/.mcp.json`; a service made by `./install.sh` runs in the workspace instead. Confirm Claude Code's own start questions in the session.
 
 Verify the session is alive:
 
@@ -72,11 +75,11 @@ Each test sends a Telegram DM from your test account (`<your-telegram-user-id>`)
 | 6 | Voice (with LOORE_API_KEY, or GROQ_API_KEY as the alternative) | send voice message | Transcript in `<media>` tag |
 | 7 | Voice (without cloud keys or `voice.local`) | send voice message | `transcription_status=missing_key` |
 | 8 | Album | send 3 photos in album | Single channel notification with `album_size=3` |
-| 9 | /status | "/status" | HTML reply listing bot_id, state_dir, workspace, uptime |
+| 9 | /status | "/status" | HTML reply with the state of the plugin and the session |
 | 10 | /help | "/help" | HTML reply listing OOB commands |
 | 11 | /stop during long task | start a long task, then "/stop" | Status canceled, ack reply |
-| 12 | /reset force | "/reset force" | Ack reply + channel notify `meta.command=reset` |
-| 13 | Permission allow (Bash) | trigger Bash via Claude, then press Allow button | Bash runs |
+| 12 | /new | "/new", then the confirm button | The conversation is cleared after the button, not before |
+| 13 | Permission allow (Bash; start without `bypassPermissions`) | trigger Bash via Claude, then press Allow button | Bash runs |
 | 14 | Permission deny | trigger Bash, press Deny | Bash refused |
 | 15 | Webhook (if enabled) | `curl -X POST http://127.0.0.1:8089/hooks/agent -H 'Authorization: Bearer <TELEGRAM_WEBHOOK_TOKEN>' -d '{...}'` | `meta.source=webhook` in Claude context |
 
@@ -99,20 +102,20 @@ Note: the former `/key <tokens>` text command was removed in favor of the `/keys
 
 ### Multichat-era smoke (PR #13, #22, #26)
 
-Rows 16–25 cover features introduced after the initial canary baseline: the multichat router, per-chat tmux session pool, tmux mirror, task mirror, telegram-token redaction, and the HTML-by-default reply format. Each row depends on flags listed in the "Send" column — restart the tmux session after changing env. If the multichat router is not in your build, skip this entire section.
+Rows 16–25 cover features introduced after the initial canary baseline: the multichat router, per-chat tmux session pool, tmux mirror, task mirror, telegram-token redaction, and the HTML-by-default reply format. Switches: `TELEGRAM_MULTICHAT_ENABLED` in the environment or `multichat.enabled` in `config.json`, `tmux_mirror.enabled` in `config.json`; the group also needs `policy.yaml` and its hooks ([guide, section 3](../../docs/GUIDE.md#3-several-chats-multichat)). Restart after a change. Below, `<state>` is `multichat.state_dir`.
 
 | # | Test | Send | Expected | Verify |
 |---|------|------|----------|--------|
-| 16 | MultichatRouter default-OFF | launch without `MULTICHAT_ENABLED`, send "ping" in DM from `<your-telegram-user-id>` | Legacy single-chat path handles the message; router is bypassed | `tmux capture-pane -t channel-canary-test -p -S -100 \| grep -E 'multichat_router=(off\|skipped)'` returns at least one line; reply arrives as usual |
-| 17 | MultichatRouter enabled (group) | launch with `MULTICHAT_ENABLED=true` and an allowed group id, send "ping" in that group | Router dispatches to per-chat tmux session, response returns via outbox | `tmux ls \| grep channel-multichat-<chat-id>` shows the per-chat session; `ls ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/outbox/` has a fresh entry |
-| 18 | TmuxSessionPool reuse | inside row 17's group, send a second message in the same chat within idle window | Pool finds existing `tmux has-session` and reuses the spawned session — no second spawn | `tmux capture-pane -t channel-canary-test -p -S -200 \| grep 'session_pool=reuse'` appears; total `channel-multichat-*` session count unchanged |
-| 19 | TmuxSessionPool idle-kill | wait longer than `config.session.idle_kill_after_sec` after row 18, then send another message | Idle session is killed and a fresh one spawned; `outbox/dead-letter` and `outbox/mismatched` directories are preserved (not wiped) | `tmux ls \| grep channel-multichat-<chat-id>` shows a new pid; `ls ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/outbox/dead-letter/ ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/outbox/mismatched/` still lists prior entries |
-| 20 | TmuxMirror enabled (DM) | with `TMUX_MIRROR_ENABLED=true`, send "посмотри файлы" in DM from `<your-telegram-user-id>` | Status updates stream and a pane mirror message appears mid-task | `tail -f ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/state/status.json` shows progressing phases; an edited mirror message exists in the chat |
-| 21 | TmuxMirror not enabled (group) | repeat row 20 inside the multichat group | No mirror or status messages — only the final reply | `tail -f ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/logs/permissions.jsonl` shows no mirror writes; the group receives one reply, not a status stream |
-| 22 | TaskMirror update | run a Claude task that uses TodoWrite / Task tools while connected from DM | Mirror message updates in-place as tasks transition states | `tmux capture-pane -t channel-canary-test -p -S -200 \| grep task_mirror=update` shows update events; the existing TG message is edited rather than reposted |
-| 23 | safe-telegram-api redaction | have Claude reply with a string containing a fake Telegram token like `123456:ABC-DEF1234567890abcdefGHI` | Token is replaced with `[REDACTED]` before the message is sent to Telegram | `tail -n 50 ~/path/to/your/.claude-lab/shared/channel-runtime/canary/telegram/logs/outbound.jsonl \| grep -v '[REDACTED]' \| grep -E '[0-9]{6,}:[A-Za-z0-9_-]{30,}'` returns nothing; the chat message contains `[REDACTED]` |
-| 24 | format=html default (PR #22) | trigger any reply whose content includes `**жирный**` markdown | Reply renders as bold in Telegram (HTML mode applied automatically) | Visually confirm bold in the Telegram client; `tmux capture-pane -t channel-canary-test -p -S -200 \| grep 'format=html'` shows the default |
-| 25 | format=text override | ask Claude to reply with `format='text'` and content containing `**stars**` | Stars render literally — no bold, no markdown processing | Visually confirm literal `**stars**` in chat; outbound log shows `format=text` |
+| 16 | MultichatRouter default-OFF | launch without `TELEGRAM_MULTICHAT_ENABLED`, send "ping" in DM from `<your-telegram-user-id>` | The main session handles the message | The reply arrives; `tmux ls` shows no `multichat-*` session |
+| 17 | MultichatRouter enabled (group) | launch with `TELEGRAM_MULTICHAT_ENABLED=true` and an allowed group id, mention the bot with "ping" in that group | A session of its own handles the message, the response returns via the outbox | `tmux ls` shows `multichat-<chat-id>`; the reply arrives in the group |
+| 18 | TmuxSessionPool reuse | in row 17's group, send a second message within the idle window | The same session answers | `tmux ls` shows the same `multichat-<chat-id>` with the same creation time |
+| 19 | TmuxSessionPool idle-kill | wait longer than `idle_ttl_ms` of the chat after row 18, check, then send another message | The idle session is closed and a new one starts with the next message | `tmux ls`: the session is gone, then back with a new creation time; files in `<state>/chats/<chat-id>/outbox/dead-letter/` are still there |
+| 20 | TmuxMirror enabled (DM) | with `tmux_mirror.enabled: true`, send "посмотри файлы" in DM from `<your-telegram-user-id>` | One message with the last lines of the terminal appears and is edited | Visually in the chat |
+| 21 | TmuxMirror not enabled (group) | repeat row 20 in the group with `streaming: off` and `tmux_mirror: false` | No mirror or progress messages: the typing sign and the final reply | Visually in the group |
+| 22 | TaskMirror update | run a task that uses the task list while connected from DM | The task list changes in place as tasks change state | The existing message (the pinned card where it is on) is edited, not reposted |
+| 23 | safe-telegram-api redaction | have Claude reply with a made-up string in the form of a Telegram token | The string is replaced with `[REDACTED]` before sending | The chat message contains `[REDACTED]` |
+| 24 | `format=html` default | trigger any reply whose content includes `**жирный**` markdown | Bold text in Telegram | Visually in the Telegram client |
+| 25 | `format=text` override | ask Claude to reply with `format='text'` and content containing `**stars**` | Stars stay as they are | Visually in the chat |
 
 ## Inspection commands
 
@@ -125,9 +128,6 @@ tail -f ~/.claude-lab/shared/channel-runtime/canary/telegram/logs/permissions.js
 
 # Dead-letter queue
 ls -la ~/.claude-lab/shared/channel-runtime/canary/telegram/dead-letter/updates/
-
-# Status snapshot (read-only)
-cat ~/.claude-lab/shared/channel-runtime/canary/telegram/state/status.json 2>/dev/null
 ```
 
 ## Pass criteria

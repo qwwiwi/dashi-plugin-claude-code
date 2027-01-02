@@ -77,14 +77,14 @@ config/env сохранятся. До запуска проверьте doctor. 
 | Компонент | Версия | Зачем |
 |---|---|---|
 | Linux (Ubuntu 22.04+ / Debian 12+) | — | systemd, tmux |
-| Claude Code | v2.1+ | Channels API (`claude/channel`) |
-| Bun | 1.3.14+ | Runtime плагина |
+| Claude Code | 2.1.80+ (установщик принимает от 2.1.0) | Channels API (`claude/channel`) |
+| Bun | 1.3.9+ | Runtime плагина |
 | Node-совместимые tools | — | TypeScript checker, MCP SDK |
 | tmux | 3.x | Чтобы Claude Code остался активен после старта systemd (Claude Code требует TTY) |
 | systemd | — | Process supervisor |
 | Service-user | непривилегированный | НЕ запускайте от root |
 
-Anthropic Max subscription нужна для агента (Claude Code login). Установка плагина её не покрывает — это ваша подписка.
+Агенту нужен аккаунт Claude с доступом к Claude Code. Установка плагина её не покрывает — это ваша подписка.
 
 ---
 
@@ -115,11 +115,11 @@ curl -fsSL https://bun.sh/install | bash
 Проверка:
 
 ```bash
-bun --version    # 1.3.14+
-claude --version # 2.1.x
+bun --version    # 1.3.9 или новее
+claude --version # 2.1.80 или новее
 ```
 
-Залогиньтесь Claude Code в Anthropic Max интерактивно:
+Войдите в Claude Code своим аккаунтом:
 
 ```bash
 claude
@@ -138,7 +138,7 @@ git clone https://github.com/qwwiwi/dashi-plugin-claude-code.git
 cd dashi-plugin-claude-code/plugin
 bun install
 bun run typecheck    # должно пройти без ошибок
-bun test             # 425 pass
+bun test             # код выхода 0, упавших тестов нет
 ```
 
 Если `bun test` падает — НЕ продолжайте. Откройте issue.
@@ -188,6 +188,8 @@ sudo chmod 640 /etc/dashi-plugin/myagent/channel.env
 sudo $EDITOR /etc/dashi-plugin/myagent/channel.env
 ```
 
+Это черновик: шаг 6 скопирует его в папку состояния с правами `600`, и дальше бот читает только ту копию. Правьте её.
+
 Заполните минимум:
 
 ```bash
@@ -227,13 +229,14 @@ export INSTALL_AGENT=myagent
 export INSTALL_WORKSPACE="$HOME/.claude-lab/myagent/.claude"
 export INSTALL_REPO="$INSTALL_WORKSPACE/dashi-plugin-claude-code"
 export INSTALL_STATE_DIR="$HOME/.claude-lab/shared/state/myagent/telegram"
-export INSTALL_SETTINGS="$HOME/.claude/settings.json"
+export INSTALL_SETTINGS="$INSTALL_WORKSPACE/.claude/settings.json"
 export INSTALL_PLATFORM=Linux
 export INSTALL_HOME="$HOME"
 export INSTALL_CLAUDE="$(command -v claude)"
 export INSTALL_TMUX="$(command -v tmux)"
 export INSTALL_BUN="$(command -v bun)"
-mkdir -p "$INSTALL_STATE_DIR"
+mkdir -p "$INSTALL_STATE_DIR" "$(dirname "$INSTALL_SETTINGS")"
+[[ -f "$INSTALL_SETTINGS" ]] || echo '{}' > "$INSTALL_SETTINGS"   # хуки добавит шаг 9
 # Существующий приватный env сохраняется; для новой установки копируем из шага 5.
 if [[ ! -f "$INSTALL_STATE_DIR/channel.env" ]]; then
   install -m 600 "/etc/dashi-plugin/myagent/channel.env" "$INSTALL_STATE_DIR/channel.env"
@@ -285,7 +288,7 @@ sudo systemctl status channel-myagent.service --no-pager -l
 
 ## Шаг 7. Прохождение welcome-промтов
 
-При **первом** запуске Claude Code задаст 2 интерактивных вопроса:
+При **первом** запуске Claude Code может задать вопросы (доверять ли папке, согласны ли вы на режим без подтверждений и другие). Чаще всего видны эти два:
 
 1. **«Allow external CLAUDE.md file imports?»** — если ваш `CLAUDE.md` использует `@-include`. Ответ: `1` (Yes).
 2. **«--dangerously-load-development-channels»** — предупреждение про dev channels. Ответ: `1` (I am using this for local development).
@@ -293,20 +296,16 @@ sudo systemctl status channel-myagent.service --no-pager -l
 Второй вопрос wrapper подтверждает сам: `scripts/confirm-startup-screen.sh` нажимает Enter, только когда на экране именно предупреждение dev-channels с курсором на пункте 1 (подробнее – [07-startup-screen-confirm.md](07-startup-screen-confirm.md)). Слепых нажатий по таймеру wrapper не делает, поэтому первый вопрос и любой другой диалог подтвердите вручную, посмотрев на экран:
 
 ```bash
-sudo -u agentctl tmux attach -t channel-myagent
-# увидите второй промт — нажмите Enter
+sudo -u agentctl tmux attach -t '=channel-myagent:'
+# прочитайте вопрос и выберите ответ сами
 # detach: Ctrl-B затем D
 ```
 
-После этого плагин стартует и в Telegram должен прийти `getUpdates` response. Напишите боту — должен ответить.
+После этого плагин начнёт опрашивать Telegram. Напишите боту — должен ответить.
 
 ### Persistent welcome approvals (чтобы не нажимать Enter после каждого рестарта)
 
-Welcome-промты показываются **при каждом** запуске Claude Code, включая `systemctl restart`. Это значит, после рестарта сервиса нужен человек с tmux чтобы пройти 2 промта.
-
-**Решение** (требует Claude Code v2.1.140+):
-
-В `~/.claude/settings.json` пользователя `agentctl` добавьте:
+Предупреждение о dev channels после каждого рестарта подтверждает wrapper. Если Claude Code снова спрашивает о чём-то ещё, ответьте в tmux один раз и посмотрите, какие ключи он записал. В `~/.claude/settings.json` пользователя `agentctl` могут появиться:
 
 ```json
 {
@@ -316,7 +315,7 @@ Welcome-промты показываются **при каждом** запус
 }
 ```
 
-Точные ключи зависят от версии Claude Code — проверьте `~/.claude/settings.json` после первого ручного прохождения, скопируйте появившиеся ключи. После этого `systemctl restart` пройдёт без интерактива.
+Имена ключей зависят от версии Claude Code. После рестарта проверьте экран: `tmux capture-pane`.
 
 > **Проверка готовности:** задержки welcome-промтов зависят от версии Claude Code. После старта проверьте pane и реальный ответ на DM; активный wrapper ещё не означает готовый Telegram-канал.
 
@@ -326,11 +325,11 @@ Welcome-промты показываются **при каждом** запус
 
 Напишите боту в Telegram любое сообщение. Должны увидеть:
 
-1. **Реакция 👀** на ваше сообщение (через ~1 сек)
-2. **«печатает...»** в шапке чата
-3. **Реакция ⚙️** когда агент начинает использовать инструменты
-4. **Ответ** агента (текстом или файлом)
-5. **Реакция ✅** на ваше сообщение по завершении
+1. **«печатает...»** в шапке чата
+2. **Ход работы** — сообщение с шагами, если агент пользуется инструментами (после шага 9)
+3. **Ответ** агента (текстом или файлом)
+
+Реакция 👀 «агент прочитал» появится, только если отдельно подключить [её хук](../plugin/README.md#read-receipts-реакция-).
 
 Если ничего не пришло — проверьте:
 
@@ -343,7 +342,7 @@ sudo -u agentctl tmux capture-pane -t channel-myagent -p -S -50 | tail -30
 # должны увидеть "Listening for channel messages from: server:dashi-channel"
 
 # 3. Telegram pending updates
-TOKEN=$(grep TELEGRAM_BOT_TOKEN /etc/dashi-plugin/myagent/channel.env | cut -d= -f2-)
+TOKEN=$(sudo grep TELEGRAM_BOT_TOKEN /home/agentctl/.claude-lab/shared/state/myagent/telegram/channel.env | cut -d= -f2-)
 curl -s "https://api.telegram.org/bot${TOKEN}/getUpdates?limit=5&timeout=0" | jq .
 ```
 
@@ -351,13 +350,14 @@ curl -s "https://api.telegram.org/bot${TOKEN}/getUpdates?limit=5&timeout=0" | jq
 
 ---
 
-## Шаг 9. Hook integration (опционально, для memory/status)
+## Шаг 9. Hook integration
 
-После того как плагин запущен и Claude Code сессия активна, установите hooks чтобы PreToolUse/PostToolUse/Stop/UserPromptSubmit/SessionStart events приходили обратно в плагин — без них Telegram статус будет показывать только начало/конец без промежуточных tool calls.
+После того как плагин запущен и Claude Code сессия активна, установите hooks чтобы PreToolUse/PostToolUse/Stop/UserPromptSubmit/SessionStart events приходили обратно в плагин — без них не будет хода работы, списка задач и свежей закреплённой карточки. Команда `install.sh` из начала документа делает этот шаг сама.
 
 ```bash
-sudo -u agentctl bash /home/agentctl/.claude-lab/myagent/.claude/dashi-plugin-claude-code/plugin/scripts/install-hooks.sh \
-  --settings /home/agentctl/.claude/settings.json \
+sudo -u agentctl env TELEGRAM_STATE_DIR=/home/agentctl/.claude-lab/shared/state/myagent/telegram \
+  bash /home/agentctl/.claude-lab/myagent/.claude/dashi-plugin-claude-code/plugin/scripts/install-hooks.sh \
+  --settings /home/agentctl/.claude-lab/myagent/.claude/.claude/settings.json \
   --chat-id <your-telegram-chat-id> \
   --webhook-url http://127.0.0.1:8089/hooks/agent \
   --agent-id myagent
@@ -386,15 +386,15 @@ sudo -u agentctl bash /home/agentctl/.claude-lab/myagent/.claude/dashi-plugin-cl
 | Supervisor stderr/stdout (Claude Code + Bun) | journald, unit `channel-<agent>` | `journalctl -u channel-myagent -n 200 --no-pager` |
 | Supervisor live tail | journald | `journalctl -u channel-myagent -f` |
 | **`bot.pid`** (PID Bun процесса) | `${TELEGRAM_STATE_DIR}/bot.pid` | `cat /home/agentctl/.claude-lab/shared/state/myagent/telegram/bot.pid` |
-| **`access.json`** (multichat allowlist runtime state) | `${TELEGRAM_STATE_DIR}/access.json` | `jq . /home/agentctl/.claude-lab/shared/state/myagent/telegram/access.json` |
+| **`allowlist.json`** (состояние списка доступа; старый `access.json` плагин переименует сам) | `${TELEGRAM_STATE_DIR}/allowlist.json` | `jq . /home/agentctl/.claude-lab/shared/state/myagent/telegram/allowlist.json` |
 | **`update-offset`** (Telegram getUpdates offset) | `${TELEGRAM_STATE_DIR}/update-offset` | `cat /home/agentctl/.claude-lab/shared/state/myagent/telegram/update-offset` |
 | **`dead-letter/`** (сообщения, которые не удалось доставить) | `${TELEGRAM_STATE_DIR}/dead-letter/` | `ls -la /home/agentctl/.claude-lab/shared/state/myagent/telegram/dead-letter/` |
 | **`permissions.jsonl`** (журнал allowlist-решений) | `${TELEGRAM_STATE_DIR}/logs/permissions.jsonl` | `tail -50 /home/agentctl/.claude-lab/shared/state/myagent/telegram/logs/permissions.jsonl` |
 | Tmux pane history (живой terminal Claude Code) | tmux session `channel-<agent>` | `sudo -u agentctl tmux capture-pane -p -t channel-myagent -S -200` |
-| Tmux attach (интерактивно) | tmux session | `sudo -u agentctl tmux attach -t channel-myagent` (detach Ctrl-B D) |
+| Tmux attach (интерактивно) | tmux session | `sudo -u agentctl tmux attach -t '=channel-myagent:'` (detach Ctrl-B D) |
 | Workspace memory (если memory hooks включены) | `<workspace>/core/hot/recent.md` + `<workspace>/../logs/verbose-YYYY-MM-DD.jsonl` | `tail -100 /home/agentctl/.claude-lab/myagent/.claude/core/hot/recent.md` |
 
-`TELEGRAM_STATE_DIR` определяется в `channel.env` (Шаг 5). Если не задан — плагин падает на дефолт `/tmp/dashi-channel-state/<agent>/`, который **зачищается при reboot** — в production задавайте явно (рекомендуется `<shared>/state/<agent>/telegram/`).
+`TELEGRAM_STATE_DIR` определяется в `channel.env` (Шаг 5). Если не задан — плагин берёт общую папку `~/.claude/channels/dashi-telegram-canary/`, одну для всех агентов этого пользователя: задавайте свою явно (рекомендуется `<shared>/state/<agent>/telegram/`).
 
 > **Не путайте supervisor stdout и tmux pane:** journald хранит то, что Bun/Claude Code напечатали в stderr/stdout процесса (логи плагина). Tmux pane — это **сам интерактивный terminal Claude Code** с его UI (welcome-промты, спиннеры, ответы модели). Bug в плагине ищите в journald, identity / welcome / context drift — в tmux pane.
 
@@ -407,6 +407,7 @@ sudo -u agentctl bash /home/agentctl/.claude-lab/myagent/.claude/dashi-plugin-cl
 ```bash
 sudo tar czf /var/backups/myagent-$(date +%Y%m%d-%H%M).tgz \
   /home/agentctl/.claude-lab/myagent \
+  /home/agentctl/.claude-lab/shared/state/myagent \
   /etc/dashi-plugin/myagent \
   /etc/systemd/system/channel-myagent.service
 ```
@@ -420,14 +421,11 @@ sudo tar czf /var/backups/myagent-$(date +%Y%m%d-%H%M).tgz \
 ```bash
 sudo systemctl stop channel-myagent
 cd /home/agentctl/.claude-lab/myagent/.claude/dashi-plugin-claude-code
-sudo -u agentctl git pull
-cd plugin
-sudo -u agentctl bun install
-sudo -u agentctl bun test
+sudo -u agentctl ./update.sh --state-dir /home/agentctl/.claude-lab/shared/state/myagent/telegram
 sudo systemctl start channel-myagent
 ```
 
-Если `bun test` падает после `git pull` — откатитесь к предыдущему коммиту (`git reset --hard HEAD~1`) и откройте issue.
+`update.sh` сам прогоняет тесты и возвращает прежнюю версию, если они упали. Если это случилось, откройте issue.
 
 ---
 

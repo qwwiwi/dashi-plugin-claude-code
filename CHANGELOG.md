@@ -15,6 +15,11 @@ retroactively marks the state of `main` on 2026-06-14.
 
 ## [Unreleased]
 
+### Changed
+
+- Documentation brought in line with the code of 1.10.0: both READMEs, the
+  guides, the installation, migration and troubleshooting pages.
+
 ## [1.10.0] — 2027-01-01
 
 ### Added

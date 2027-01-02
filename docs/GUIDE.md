@@ -36,7 +36,7 @@ This plugin keeps **one live, interactive Claude Code session** and passes the m
 
 It is a Claude Code **channel plugin**: a channel is Claude Code's way to push messages from outside into a running session. It is written in TypeScript, runs on Bun and uses grammY for Telegram and Zod for validation. The path of a message:
 
-1. `TelegramPoller` (`src/telegram/poller.ts`) asks Telegram for updates (`getUpdates`, long polling). A lock on `state_dir` prevents two processes from running the same bot.
+1. `TelegramPoller` (`src/telegram/poller.ts`) asks Telegram for updates (`getUpdates`, long polling). A lock on `state_dir` stops a second process with the same state folder; two installations with one token are not stopped by it, Telegram answers them with `409`.
 2. Each message passes the **allowlist gate** (`src/telegram/gate.ts`): anyone not allowed is rejected *before* any processing.
 3. The handlers (`src/telegram/handlers.ts`) assemble text and media into a channel message (`src/prompt/build.ts`) and push it into the session.
 4. Claude thinks, calls tools and forms a reply.
@@ -137,9 +137,10 @@ What each chat shows is set by `streaming`, `tmux_mirror` and `live_progress`. `
 
 **Persona.** A group's instructions are read from a fixed place, `<workspace_dir>/chats/<chat_id>/persona.md`. The SessionStart hook `session-start.sh` adds this file and `system_reminder` on top of the common identity, so a separate `CLAUDE.md` per chat is not needed. Without the file the session starts in a degraded mode, and its tool calls may be denied. The keys `persona_file`, `handoff_file`, `edit_message_progress` and `delivery` must be present in the policy, but the current code does not use their values.
 
-**Hooks of the per-chat sessions.** Copy them into the workspace when you switch multichat on and after an update of the plugin, always naming your own folder:
+**Hooks of the per-chat sessions.** Copy them into the workspace when you switch multichat on and after an update of the plugin, always naming your own folder (the script does not create it):
 
 ```bash
+mkdir -p <workspace>/chats/hooks
 bash plugin/scripts/sync-multichat-hooks.sh --deploy-dir <workspace>/chats/hooks
 ```
 
@@ -184,7 +185,7 @@ What a plain run registers:
 | `Stop` | – | closes the status, refreshes the pinned card |
 | `SessionEnd` | – | closes the status and the task list |
 
-Optional flags: `--live-progress` adds asynchronous `PreToolUse` / `PostToolUse` hooks for the tools that make a step, and `PreCompact`; `--permission-gate` adds a `PreToolUse` hook for all tools; `--permission-request` adds `PermissionRequest`.
+Optional flags: `--live-progress` adds asynchronous `PreToolUse` / `PostToolUse` hooks for the tools that make a step, and `PreCompact`; `--permission-gate` adds a `PreToolUse` hook for all tools; `--permission-request` adds `PermissionRequest`. Without a flag `config.json` decides: with `live_progress.enabled: true` (the installer's config has it) or `live_phrase.enabled: true` the step hooks are added too.
 
 ### How it works
 
@@ -275,7 +276,7 @@ bash plugin/scripts/install-hooks.sh \
 }
 ```
 
-`timeout` (seconds) is deliberately above the wait: the hook answers with a deny before Claude Code would stop it. Another wait – the flag `--permission-request-timeout-ms` together with `--permission-request` (milliseconds, digits only); the plugin never waits longer than `permission_gate.timeout_ms`. A later run of `install-hooks.sh` without flags (`update.sh` does one) keeps the entry.
+`timeout` (seconds) is deliberately above the wait: the hook answers with a deny before Claude Code would stop it. Another wait – the flag `--permission-request-timeout-ms` together with `--permission-request` (milliseconds, digits only); the plugin never waits longer than `permission_gate.timeout_ms`. The question goes to the first person who may approve permissions. A later run of `install-hooks.sh` without flags (`update.sh` does one) keeps the entry.
 
 **Switch off:** `install-hooks.sh` with the same arguments and `--no-permission-request` (or delete the entry with marker `dashi-permission-request-hook` by hand). If you only switch off `permission_gate.enabled` and leave the entry, the hook answers every dialog with a deny.
 
@@ -446,7 +447,7 @@ Listing one detector does not relax the other, and a compound command that also 
 `AskUserQuestion` is Claude Code's tool for a question with ready answers. With the relay on, the question arrives in Telegram as buttons (`src/channel/ask-user-question.ts` + `src/telegram/ask-user-question.ts`). Off by default. To switch it on:
 
 1. Set `ask_user_question.enabled = true` in the plugin's `config.json`; `webhook.enabled` must be `true` too.
-2. Add the hook to the agent's `settings.json` by hand, following [settings.ask-user-question.example.json](../examples/settings.ask-user-question.example.json) with your own port and path: `install-hooks.sh` does not register it. It must be the file the agent's own session reads: `.claude/settings.json` in the folder Claude Code is started from, or `~/.claude/settings.json`.
+2. Add the hook to the agent's `settings.json` by hand, following [settings.ask-user-question.example.json](../examples/settings.ask-user-question.example.json) with your own port and path: `install-hooks.sh` does not register it. It must be the file the agent's own session reads: after `./install.sh` it is the path in `settings` of `~/.claude/channels/myagent/install.json`.
 3. Restart the channel.
 
 How it works:
@@ -590,7 +591,7 @@ They are **not** downloaded immediately – the agent sees a description:
 <media kind="document" file_id="…" name="foo.pdf" mime="application/pdf" size="12345" />
 ```
 
-When the agent needs the bytes, it calls the `download_attachment(file_id, chat_id)` tool → the plugin downloads it into the inbox and returns the absolute path (with the chat_id checked against the allowlist, protection against cross-chat leakage).
+When the agent needs the bytes, it calls the `download_attachment(file_id, chat_id)` tool → the plugin downloads it into the inbox and returns the absolute path. The plugin checks that `chat_id` is allowed; it does not check that the file came from that chat.
 
 ### Voice
 
@@ -717,9 +718,9 @@ The agent can send an interactive HTML widget to a **private** chat with the `se
 
 From the smallest glitch to a crash of the process:
 
-**1. The poller reconnects.** On network failures / 5xx / disconnects, `TelegramPoller` reconnects itself with exponential backoff `1s → 2s → 4s → … → cap 60s` + jitter, and the counter resets on the first successful `getUpdates`. On `429` it honors `retry_after`; on `409 Conflict` (another consumer holds the token) it backs off for up to 8 attempts; on `401` up to 3. The process doesn't die in the meantime.
+**1. The poller reconnects.** On network failures / 5xx / disconnects, `TelegramPoller` reconnects itself with exponential backoff `1s → 2s → 4s → … → cap 60s` + jitter, and the counter resets on the first successful `getUpdates`. On `429` it honors `retry_after`; on `409 Conflict` (another consumer holds the token) it backs off and tries again. After 8 conflicts or 3 `401` answers in a row the process exits with an error and the system service starts it again.
 
-**2. Single-instance lock.** The lock file `{state_dir}/bot.pid` is created atomically (`O_EXCL`). A second process reads the PID, checks `process.kill(pid, 0)`, and refuses to start if the owner is alive – no "409 storm" from two pollers on one bot. A dead PID is cleaned up and the lock is reclaimed (up to 3 attempts).
+**2. Single-instance lock.** The lock file `{state_dir}/bot.pid` is created atomically (`O_EXCL`). A second process reads the PID, checks `process.kill(pid, 0)`, and refuses to start if the owner is alive – so one state folder never has two pollers. A dead PID is cleaned up and the lock is reclaimed (up to 3 attempts).
 
 **3. Process supervisor (restart of the whole process).**
 
@@ -841,7 +842,7 @@ It removes only the keys the installer or the update added and you have not chan
 
 ### Start by hand
 
-For a look at the plugin without a service. Run it from the plugin folder inside the workspace ([why the place matters](02-where-to-place-plugin.md)):
+For a look at the plugin without a service. Here Claude Code runs in the plugin folder and takes the server from its `.mcp.json`; the service from `./install.sh` runs it in the workspace with its own `--settings` and `--mcp-config`. Run it from the plugin folder inside the workspace ([why the place matters](02-where-to-place-plugin.md)):
 
 ```bash
 cd ~/.claude-lab/myagent/.claude/dashi-plugin-claude-code/plugin && bun install
@@ -853,7 +854,7 @@ set -a; . ~/.claude-lab/myagent/secrets/channel.env; set +a
 claude --permission-mode bypassPermissions --dangerously-load-development-channels server:dashi-channel
 ```
 
-`bun start` in the same folder runs the plugin alone, without Claude Code: enough to check the token.
+`bun start` in the same folder runs the plugin alone, without Claude Code: enough to check the token. It needs the bot token and your ID (`TELEGRAM_ALLOWED_USER_IDS`) in the environment.
 
 `--permission-mode bypassPermissions` switches off Claude Code's confirmations. To keep them, leave the option out; for the plugin's own check add the [permission gate](#the-permission-gate-is-optional). On the first start Claude Code asks its own questions (imports of external files, development channels): answer them in the terminal.
 
@@ -869,7 +870,7 @@ It finds an installation made by `./install.sh` itself. With several agents name
 
 Without an `install.json` it looks for a systemd service or a LaunchAgent; from the `plugin/` folder and with an explicit path: `bun ../skills/doctor-dashi-plugin/scripts/doctor.ts --plugin-dir "$PWD"`. It checks the versions of the programs, the place of the plugin and the copies of it, the hooks, the terminal mirror and the live message (on, fed by hooks, sent to the owner, not blocked by the policy), the permission gate and its policy (lifted built-in rules are a WARN), multichat, that the webhook listens on this computer only, that the env file is not readable by others, the MCP config, the allowlist, isolation of several agents (`--fleet`) and signs of trouble in the live session (stuck start screen, expired login, `409` conflict, crash loop). `INFO` marks your own choice, for example a mirror you switched off, and is not a problem. Exit codes: `0` no FAIL (warnings may remain), `1` at least one FAIL, `2` wrong usage.
 
-> **Repair the bridge from a terminal, not through Telegram.** This work changes the thing that delivers your Telegram messages. If it breaks halfway, the chat goes silent, and the agent you were instructing can no longer fix itself. Open a terminal on the computer (`tmux attach -t channel-<agent>` to look, a separate `claude` session to work), make the change, run the doctor, send a test message. The same goes for the move from the old gateway: run the doctor before and after.
+> **Repair the bridge from a terminal, not through Telegram.** This work changes the thing that delivers your Telegram messages. If it breaks halfway, the chat goes silent, and the agent you were instructing can no longer fix itself. Open a terminal on the computer (`tmux attach -t '=channel-<agent>:'` to look, a separate `claude` session to work), make the change, run the doctor, send a test message. The same goes for the move from the old gateway: run the doctor before and after.
 
 ### Starting without a person at the screen
 
@@ -1024,7 +1025,7 @@ Off by default. Mention the bot (`@yourbot`) in **a chat it is not a member of**
 - **The author counts:** the mention must be written by an allowlisted person as themselves. A message by a bot (even one that person called), through an inline bot, by an anonymous admin or on behalf of a channel is dropped without an answer; the log names the reason.
 - **One-shot contract:** exactly one answer per query, ≤4096 chars, no attachments, no threading; the query expires ~15 minutes after arrival.
 - **Collapsed layout + optional button:** a guest answer longer than `guest_mode.collapse_threshold` visible characters (default 350) is wrapped by the plugin in ONE `<blockquote expandable>` (a few lines visible, a chevron expands the rest); short answers stay plain, and the model's own blockquote tags are stripped. Link previews are disabled. The `reply` tool takes an optional `guest_button: {text, url}` – one inline URL button (https only, text 1–40 chars) under the answer; an invalid button fails the call before the query is spent, and if Telegram rejects the markup the answer is retried once as plain text without the button.
-- **Inbound media:** the agent receives the mention's own media *and* the replied-to message's media the same way as in a private chat – photos are downloaded, voice is transcribed, files/video/GIF surface as `file_id` `<media>` descriptors. Reply-target media is metadata-only (the reply author isn't allowlisted). Pull the bytes for any guest attachment with the `download_attachment` tool, passing the same `guest_query_id`.
+- **Inbound media:** the mention's own photo is downloaded and its own voice message is transcribed, as in a private chat; files, video and GIF come as `<media>` descriptors with a `file_id`. Forwarded media is not opened, and media of the replied-to message is described only (its author isn't on the list). To get a file, the agent calls `download_attachment` with the `chat_id` and the same `guest_query_id`.
 - **Enabling requires both switches:** the Guest Mode toggle in BotFather AND `guest_mode.enabled=true` in config (a missing block means OFF).
 
 ### Pinned card

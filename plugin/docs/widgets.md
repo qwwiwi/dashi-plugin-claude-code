@@ -195,7 +195,7 @@ In `config.json`:
 "status_widget": {
   "enabled": true,
   "chat_id": "111111111",
-  "command": ["node", "scripts/status-widget-state.mjs", "--milestones", "/path/to/milestones.json"],
+  "command": ["node", "/path/to/plugin/scripts/status-widget-state.mjs", "--milestones", "/path/to/milestones.json"],
   "interval_sec": 60,
   "timeout_ms": 5000
 }
@@ -295,7 +295,7 @@ new session or group is outside this).
 Plain Node/Bun, no dependencies.
 
 ```
-node scripts/status-widget-state.mjs --milestones <file> \
+node /path/to/plugin/scripts/status-widget-state.mjs --milestones <file> \
      [--jobs-cmd '["runner","list","--json"]'] [--footer "text"]
 ```
 

@@ -7,8 +7,9 @@ their config block says otherwise. Each part can be switched off on its own.
 ## 1. Config blocks
 
 In the plugin's `config.json` (all keys besides `enabled` are optional, the
-values shown are the defaults, except `with_mirror`: `false` in the code, `true`
-after `./install.sh`):
+values shown are the defaults, except the switches: every `enabled` and
+`with_mirror` are `false` in the code; `./install.sh` turns on `live_progress`
+with `with_mirror`):
 
 ```json
 {
@@ -88,7 +89,7 @@ of that service covers everything.
 
 | Part | Off |
 |---|---|
-| Live message | `/live off` in the chat (at once), or `live_progress.enabled: false` and a restart, or `TELEGRAM_LIVE_PROGRESS=0` in the plugin's environment. Remove its hooks: the installer with `--no-live-progress`. |
+| Live message | `/live off` in the chat (at once), or `live_progress.enabled: false` and a restart, or `TELEGRAM_LIVE_PROGRESS=0` in the plugin's environment. Remove its hooks: the installer with `--no-live-progress` (they stay while `live_phrase.enabled` is true, which needs them too). |
 | Sentences in the live message | the installer with `--no-live-sentences` |
 | Screen watchdog | `dialogs.watchdog.enabled: false` (or remove the block) and a restart. This switches the buttons off too. |
 | Option buttons only | `dialogs.relay.enabled: false` and a restart; dialogs then arrive as text with the keypad |

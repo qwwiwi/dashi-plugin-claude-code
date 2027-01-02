@@ -37,14 +37,14 @@
 | Статус сервиса | `systemctl status channel-<agent>` | `launchctl print gui/$(id -u)/com.dashi-plugin.channel-<agent>` |
 | Рестарт | `systemctl restart channel-<agent>` | `launchctl kickstart -k gui/$(id -u)/com.dashi-plugin.channel-<agent>` |
 | Стоп | `systemctl stop channel-<agent>` | `launchctl kill SIGTERM gui/$(id -u)/com.dashi-plugin.channel-<agent>` |
-| Логи stdout/stderr | `journalctl -u channel-<agent> -n 50` | `tail -n 50 ~/Library/Logs/dashi-plugin/channel-<agent>.out.log` и `.err.log` |
-| Tail логов в реалтайме | `journalctl -u channel-<agent> -f` | `tail -f ~/Library/Logs/dashi-plugin/channel-<agent>.err.log` |
-| Tmux attach | `sudo -u <service-user> tmux attach -t channel-<agent>` | `tmux attach -t channel-<agent>` (без sudo, под вашим user) |
+| Логи stdout/stderr | `journalctl -u channel-<agent> -n 50` | `tail -n 50 ~/.claude/channels/<agent>/channel.out.log` и `channel.err.log` |
+| Tail логов в реалтайме | `journalctl -u channel-<agent> -f` | `tail -f ~/.claude/channels/<agent>/channel.err.log` |
+| Tmux attach | `sudo -u <service-user> tmux attach -t '=channel-<agent>:'` | `tmux attach -t '=channel-<agent>:'` (без sudo, под вашим user) |
 | Список процессов | `ps -ef \| grep -E "bun\|claude\|tmux"` | `ps -ef \| grep -E "bun\|claude\|tmux"` (одинаково) |
 | Открытые порты | `sudo ss -tlnp \| grep <port>` | `sudo lsof -nP -i :<port>` |
 | Конфиг сервиса | `cat /etc/systemd/system/channel-<agent>.service` | `cat ~/Library/LaunchAgents/com.dashi-plugin.channel-<agent>.plist` |
 | Перезагрузить конфиг | `systemctl daemon-reload` | `launchctl bootout ... && launchctl bootstrap ...` |
-| Env-файл | `cat /etc/dashi-plugin/<agent>/channel.env` | `cat ~/.claude-lab/<agent>/secrets/channel.env` |
+| Env-файл (внутри токен, никому не показывайте) | `~/.claude/channels/<agent>/channel.env` | то же |
 
 ---
 
@@ -66,12 +66,12 @@ $ systemctl status channel-myagent
 
 ### Корень
 
-Claude Code при первом запуске показывает **2 интерактивных welcome-промта**:
+Claude Code при первом запуске показывает вопросы, на которые нужен ответ в терминале. Чаще всего это:
 
 1. «Allow external CLAUDE.md file imports?» (если ваш CLAUDE.md использует `@-include`)
 2. «--dangerously-load-development-channels is for local development only»
 
-Пока эти промты не пройдены — **плагин внутри Claude НЕ активируется**, polling не запускается, сообщения из Telegram теряются.
+Пока эти промты не пройдены — **плагин внутри Claude НЕ активируется**, polling не запускается, сообщения ждут в Telegram (он хранит их сутки).
 
 `systemctl status` показывает active потому что **главный процесс `tmux`** жив. Tmux форкнул `claude` процесс — он тоже жив. Но Claude Code висит на промте и ничего не делает.
 
@@ -79,10 +79,10 @@ Claude Code при первом запуске показывает **2 инте
 
 1. Откройте tmux:
    ```bash
-   sudo -u <service-user> tmux attach -t channel-<agent>
+   sudo -u <service-user> tmux attach -t '=channel-<agent>:'
    ```
-2. Увидите welcome-промт с подсвеченной опцией `1`. Нажмите `Enter`.
-3. Если есть второй промт — снова `Enter`.
+2. Прочитайте вопрос и выберите ответ. Предупреждение о development channels подтверждает скрипт запуска.
+3. Если есть ещё вопрос — ответьте и на него.
 4. Detach: `Ctrl-B`, затем `D`.
 5. Проверьте что появилась строка `Listening for channel messages from: server:dashi-channel`.
 6. Напишите боту повторно — должен ответить.
@@ -96,7 +96,7 @@ Claude Code при первом запуске показывает **2 инте
 
 Установка, коды выхода и проверка на отдельной сессии – [07-startup-screen-confirm.md](07-startup-screen-confirm.md).
 
-Persistent fix — записать accepts в `~/.claude/settings.json` (см. [03-installation.md → Шаг 7](03-installation.md#persistent-welcome-approvals)).
+Если вопрос возвращается после каждого рестарта – [03-installation.md → Persistent welcome approvals](03-installation.md#persistent-welcome-approvals).
 
 **Урок:** «systemctl active» = «процесс жив», не = «работает корректно». После каждого рестарта проверяйте `tmux capture-pane | tail -30` на наличие welcome-окон.
 
@@ -113,24 +113,24 @@ Persistent fix — записать accepts в `~/.claude/settings.json` (см. 
 
 ### Корень
 
-`WorkingDirectory=` в systemd unit указывает не на каталог внутри workspace. Claude Code при запуске не нашёл project `CLAUDE.md` через CWD upward search и подхватил только глобальный `~/.claude/CLAUDE.md` (который generic).
+Скрипт запуска открывает Claude Code в workspace, который назвали установщику. Если там нет `CLAUDE.md`, сессия читает только глобальный `~/.claude/CLAUDE.md`. `WorkingDirectory=` службы на это не влияет.
 
 Возможные конкретные причины:
-- Опечатка в пути в `WorkingDirectory=`
-- Плагин лежит в `/opt/...` или `~/projects/...` — не внутри workspace
+- Установщику указали не ту папку
+- `claude` запустили вручную из плагина, который лежит вне workspace
 - Workspace путь правильный, но `CLAUDE.md` файл случайно удалён/переименован
 
 ### Фикс
 
-1. Откройте `/etc/systemd/system/channel-<agent>.service`, проверьте строку `WorkingDirectory=`.
-2. Этот путь должен быть **внутри** каталога, в котором лежит `CLAUDE.md` (поднимаясь вверх).
+1. Откройте `~/.claude/channels/<agent>/install.json`, найдите поле `workspace`.
+2. `CLAUDE.md` агента должен лежать в этой папке.
 3. Проверьте файл существует: `ls -la <workspace>/CLAUDE.md`
 4. Через tmux в Claude Code: команда `/memory` — должна показать **оба** CLAUDE.md (глобальный + project).
-5. Если показывает только глобальный — `WorkingDirectory=` неправильный. Поправьте, `daemon-reload`, `restart`.
+5. Если путь неверный — повторите `./install.sh --agent <agent> --workspace <верный путь>`, поправьте `TELEGRAM_WORKSPACE_ROOT` в `channel.env` и перезапустите сервис.
 
 ### Как не повторить
 
-После любой правки `WorkingDirectory=` — обязательный smoke: ping бота «кто ты». См. [02-where-to-place-plugin.md](02-where-to-place-plugin.md).
+После смены workspace спросите бота «кто ты». См. [02-where-to-place-plugin.md](02-where-to-place-plugin.md).
 
 **Урок:** identity-баг тихий. Бот работает, отвечает осмысленно, выполняет команды — просто без вашего CLAUDE.md. Можно неделями не замечать пока не сравнить ответы.
 
@@ -155,7 +155,7 @@ curl ".../getWebhookInfo"
 
 ### Корень
 
-`dashi-plugin-claude-code` по умолчанию работает в **polling-режиме** — плагин внутри Claude Code опрашивает Telegram через `getUpdates`. Webhook (порт 8093 локально) используется только для приёма Claude hooks (PreToolUse/PostToolUse/Stop) — это **внутренний** webhook, не Telegram-webhook.
+`dashi-plugin-claude-code` по умолчанию работает в **polling-режиме** — плагин внутри Claude Code опрашивает Telegram через `getUpdates`. Webhook (локальный порт из `TELEGRAM_WEBHOOK_PORT`, по умолчанию от `8089`) используется только для приёма Claude hooks (PreToolUse/PostToolUse/Stop) — это **внутренний** webhook, не Telegram-webhook.
 
 `getWebhookInfo` возвращает `url_set: false` — это **нормально и ожидаемо** для polling-mode.
 
@@ -168,7 +168,7 @@ curl ".../getWebhookInfo"
 3. **Сначала** проверьте идентичность: `/memory` или ping бота
 4. **Только потом** — Telegram очередь:
    ```bash
-   TOKEN=$(grep TELEGRAM_BOT_TOKEN /etc/dashi-plugin/<agent>/channel.env | cut -d= -f2-)
+   TOKEN=$(grep TELEGRAM_BOT_TOKEN ~/.claude/channels/<agent>/channel.env | cut -d= -f2-)
    curl -s "https://api.telegram.org/bot${TOKEN}/getUpdates?limit=5&timeout=0" | jq .
    ```
    - `pending=0` + сообщения от бота вы только что отправили = плагин их **съел** через polling, но не обработал. Ищите allowlist (см. Проблема 5) или ошибку в handlers (логи).
@@ -192,17 +192,17 @@ Telegram pending updates = 0 (плагин их забирает), tmux пока
 
 `TELEGRAM_ALLOWED_USER_IDS` и/или `TELEGRAM_ALLOWED_CHAT_IDS` в `channel.env` не содержит ваш Telegram user ID. Плагин получает update, проверяет gate — и тихо дропает (это by-design, защита от спама / попадания в чужие чаты).
 
-Default allowlist в коде = `[<your-telegram-user-id>]` (зашитый user ID разработчика плагина — должен быть переопределён через env под ваш ID), он применяется только если в env ничего не указано.
+Встроенного ID в коде нет: если список пуст, плагин не запустится. Значения из `channel.env` важнее, чем в `config.json`.
 
 ### Фикс
 
 1. Узнайте свой Telegram user ID — напишите [@userinfobot](https://t.me/userinfobot).
-2. Откройте `/etc/dashi-plugin/<agent>/channel.env`:
+2. Проверьте `allowed_user_ids` и `allowed_chat_ids` в `~/.claude/channels/<agent>/config.json`. Если списки заданы в `channel.env` рядом, правьте там:
    ```bash
    TELEGRAM_ALLOWED_USER_IDS=<your_id>,<another_id>
    TELEGRAM_ALLOWED_CHAT_IDS=<your_id>
    ```
-3. Для group chat — `TELEGRAM_ALLOWED_CHAT_IDS=-100123456789` (group chat IDs начинаются с `-100`).
+3. Группам этого мало: включите `multichat.enabled` и добавьте чат и людей в `policy.yaml` ([руководство, раздел 3](GUIDE.ru.md#3-несколько-чатов-multichat)).
 4. `systemctl restart channel-<agent>`.
 
 ### Как не повторить
@@ -245,7 +245,7 @@ OAuth flow интерактивный — нужен TTY. Удалённый а�
 
 ```bash
 # 1. Подключиться под service-user
-sudo -u <service-user> tmux attach -t channel-<agent>
+sudo -u <service-user> tmux attach -t '=channel-<agent>:'
 
 # 2. В claude prompt
 /login
@@ -409,6 +409,8 @@ $ systemctl status channel-<agent>
 
 ### Корень
 
+Это описание для старых unit-файлов с `Type=forking`. Нынешний unit от установщика – `Type=simple`: его wrapper следит за сессией и при её падении выходит с кодом 1, причина ищется тем же способом.
+
 Type=forking systemd unit ожидает, что `tmux new-session -d` форкнётся и tmux server останется в памяти. Это работает пока есть **живая сессия с живой window**. Если claude процесс внутри tmux pane умирает (например, OAuth fail, неправильный CWD, отсутствует CLAUDE.md import, ENOENT на plugin path) — single-window закрывается, session закрывается, **tmux server останавливается** (если эта сессия была последней).
 
 Systemd видит «exited 0» (потому что `tmux new-session -d` сам по себе отработал успешно, форк прошёл) → срабатывает `Restart=on-failure` → новая попытка. Но root cause (умирающий claude) не починен → loop.
@@ -423,8 +425,7 @@ Systemd видит «exited 0» (потому что `tmux new-session -d` са�
 2. Запустить claude вручную с TTY и смотреть error:
    ```bash
    sudo -u <service-user> -i
-   cd <WorkingDirectory из unit>
-   source <EnvironmentFile>
+   cd <workspace из ~/.claude/channels/<agent>/install.json>
    claude --permission-mode bypassPermissions --dangerously-load-development-channels server:dashi-channel
    ```
 
@@ -547,13 +548,13 @@ Watchdog хелсчек: cron, который раз в минуту прове�
 
 `AskUserQuestion` и подобные интерактивные tools (`ExitPlanMode`, `vim`, `nano`, `less` без `-F`, `more`, `top`, `htop`, `git rebase -i`, `git add -i`, `npm init` без `--yes`, etc.) **рисуют интерактивный UI напрямую в терминале и блокируются на stdin**, ожидая ↑/↓ Enter.
 
-Это **не** PostToolUse событие — Claude Code harness рисует UI напрямую через ANSI escape-коды и читает stdin до получения выбора. Плагин в текущей версии **не пробрасывает** эти prompts в Telegram через inline keyboard / sendMessage. Результат — агент жив, но висит на чтении ввода, которого никто не введёт.
+Это **не** PostToolUse событие — Claude Code harness рисует UI напрямую через ANSI escape-коды и читает stdin до получения выбора. По умолчанию плагин эти вопросы в Telegram не передаёт: агент жив, но висит на чтении ввода. Вопросы `AskUserQuestion` можно получать [кнопками](GUIDE.ru.md#вопросы-с-вариантами-askuserquestion), а меню на экране – через блок [`dialogs`](../plugin/docs/install-live-progress-and-dialogs.md). Если кнопки не нужны, запретите такие инструменты:
 
 ### Фикс (быстрый — deny-list)
 
 Запретить interactive tools через `permissions.deny` в `settings.json` агента. Тогда tool никогда не вызовется → агент либо примет решение сам, либо сформулирует вопрос обычным текстом, который дойдёт до Telegram как нормальное сообщение.
 
-В вашем `~/.claude-lab/<agent>/.claude/settings.json` (или `settings.local.json`) добавьте/расширьте `permissions.deny`:
+В файле настроек агента (поле `settings` в `~/.claude/channels/<agent>/install.json`) добавьте/расширьте `permissions.deny`:
 
 ```jsonc
 {
@@ -711,7 +712,7 @@ sudo systemctl stop channel-<agent>
 sudo tar czf /var/backups/<agent>-pre-migration-$(date +%Y%m%d).tgz \
   /home/<service-user>/.claude-lab/<agent> \
   /home/<service-user>/.claude-lab/shared/state/<agent> \
-  /etc/dashi-plugin/<agent> \
+  ~/.claude/channels/<agent> \
   /etc/systemd/system/channel-<agent>.service
 ```
 
@@ -742,35 +743,27 @@ sudo systemctl start channel-<agent>
 
 ### Корень
 
-Claude Code читает **project settings** (`<project>/.claude/settings.json`) относительно **cwd сессии**, а не относительно workspace-каталога агента. Сервис плагина обычно стартует с `WorkingDirectory=<...>/jarvis-channel/plugin` — значит «project» для живой сессии это **репозиторий плагина**, а не `~/.claude-lab/<agent>/`.
+Скрипт запуска передаёт Claude Code один файл настроек: `claude --settings <файл>`. Установщик записывает его путь в поле `settings` файла `~/.claude/channels/<agent>/install.json`; обычно это `<workspace>/.claude/settings.json`. Хук в файле, который сессия не читает, молча не работает. Частая ошибка – `~/.claude-lab/<agent>/.claude/settings.json` (один `.claude` вместо двух).
 
-Если хук зарегистрировать в `~/.claude-lab/<agent>/.claude/settings.json`, ошибочно считая это «project settings» сессии, — живая сессия этот файл **не читает**, и хук не выполняется. Диагностический признак: **ни один** Stop-хук из этого settings не отрабатывает — `core/hot/handoff.md` и `recent.md` не обновляются, heartbeat-файл пустой/старый.
-
-Реальный инцидент (2026-05-29): read-receipt хук положили в workspace-settings; сессия стартует из `jarvis-channel/plugin` → читает только глобальный `~/.claude/settings.json` → 👀 пропали полностью.
+Диагностический признак: **ни один** Stop-хук из этого файла не отрабатывает.
 
 ### Фикс
 
 ```bash
-# 1. Проверить, какой settings реально читает сессия:
-#    cwd сервиса → его git-root → там ищется .claude/settings.json
-systemctl show channel-<agent> -p WorkingDirectory
-cd <WorkingDirectory> && git rev-parse --show-toplevel   # это и есть "project" для сессии
+# 1. Какой файл читает сессия
+SETTINGS=$(jq -r .settings ~/.claude/channels/<agent>/install.json); echo "$SETTINGS"
 
-# 2. Убедиться что workspace-хуки НЕ срабатывают (косвенный признак):
-stat -c '%y' ~/.claude-lab/<agent>/.claude/core/hot/handoff.md   # не обновляется = settings не читается
+# 2. Копия, затем добавьте хук в нужное событие и проверьте JSON
+cp "$SETTINGS" "$SETTINGS.bak.$(date +%Y%m%d-%H%M%S)"
+jq . "$SETTINGS" > /dev/null && echo OK
 
-# 3. Перенести хук в ГЛОБАЛЬНЫЙ ~/.claude/settings.json (бэкап обязателен)
-cp ~/.claude/settings.json ~/.claude/settings.json.bak.$(date +%Y%m%d-%H%M%S)
-#    добавить группу в hooks.Stop (или нужное событие), валидировать JSON:
-python3 -c "import json; json.load(open('$HOME/.claude/settings.json')); print('OK')"
-
-# 4. Рестарт сервиса — settings читается только на старте новой сессии
+# 3. Рестарт сервиса — settings читается только на старте новой сессии
 sudo systemctl restart channel-<agent>
 ```
 
 ### Как не повторить
 
-**Все хуки плагина** (`PreToolUse`/`PostToolUse`/`Stop`/`UserPromptSubmit`) регистрируются **только** в глобальном `~/.claude/settings.json` — именно его читает любая сессия пользователя независимо от cwd. Workspace-level `settings.json` годится лишь для `permissions`/`env` (они мёрджатся независимо от cwd). Подробнее — [06-how-claude-loads-session.md → Settings.json hierarchy](06-how-claude-loads-session.md#settingsjson-hierarchy).
+Собственные хуки плагина ставят `./install.sh` и `./update.sh`, доктор с `--fix` их обновляет. Свои хуки добавляйте в тот же файл. Общий `~/.claude/settings.json` читают все сессии пользователя, поэтому при нескольких агентах он не подходит. Подробнее — [06-how-claude-loads-session.md → Settings.json hierarchy](06-how-claude-loads-session.md#settingsjson-hierarchy).
 
 ---
 

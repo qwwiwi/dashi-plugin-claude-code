@@ -60,7 +60,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 curl -fsSL https://bun.sh/install | bash
 ```
 
-**Verify:** Run `claude --version`, `bun --version`, `tmux -V`, and `git --version`. The installer requires Claude 2.1.0+ and Bun 1.3.9+; the README recommends Claude 2.1.80+ and the Linux guide Bun 1.3.14+. **On failure:** Read the error, open a fresh shell if PATH changed, and follow the installer's hints; stop if prerequisites remain unavailable.
+**Verify:** Run `claude --version`, `bun --version`, `tmux -V`, and `git --version`. The installer requires Claude 2.1.0+ and Bun 1.3.9+; the README recommends Claude 2.1.80+. **On failure:** Read the error, open a fresh shell if PATH changed, and follow the installer's hints; stop if prerequisites remain unavailable.
 
 ## 4. Put the plugin on the server
 
@@ -150,7 +150,7 @@ bash scripts/confirm-startup-screen.sh --classify channel-myagent
 | `ready` | Go on |
 | `dev-channels` | Wait: the plugin confirms this one itself |
 | `trust-folder`, `external-imports`, `bypass-permissions` | Claude Code's own safety question. The user already agreed in [Ask once](#ask-once), and it is asked once. Look at it: `tmux capture-pane -p -t channel-myagent`. Move the `❯` cursor to the "yes" answer with `tmux send-keys -t channel-myagent Down`, look again, and press `tmux send-keys -t channel-myagent Enter` only when the cursor stands on it. Never press Enter blindly: the first option is often "No, exit" |
-| `login` | **The user** signs in: `tmux attach -t channel-myagent`, then `Ctrl-b`, `d` to leave |
+| `login` | **The user** signs in: `tmux attach -t '=channel-myagent:'`, then `Ctrl-b`, `d` to leave |
 | anything else | Look at the screen as above and read what it says |
 
 **Check:**
@@ -175,6 +175,6 @@ Work from a separate terminal, never from the session that serves the bot: a mis
 ./update.sh --state-dir ~/.claude/channels/myagent
 ```
 
-It refuses to run if the plugin folder has local changes, saves copies of the settings, downloads, tests, and returns to the previous version if a test fails. Where the config says nothing about the mirror and the live message it switches them on; the user's own `false` stays. The exit codes are the same as in step 7. If the `RESULT:` line says a step failed, fix the reason and run it again before restarting. Then run the restart command it printed, run the doctor and ask the user to write to the bot. Installed from an archive? Then there is no Git history and `update.sh` cannot work: move to a Git clone.
+It refuses to run if the plugin folder has local changes, saves copies of the settings, downloads, tests, and returns to the previous version if the dependencies, the settings or the tests fail. Where the config says nothing about the mirror and the live message it switches them on; the user's own `false` stays. The exit codes are the same as in step 7. If the `RESULT:` line says a step failed, fix the reason and run it again before restarting. Then run the restart command it printed, run the doctor and ask the user to write to the bot. Installed from an archive? Then there is no Git history and `update.sh` cannot work: move to a Git clone.
 
 **Stop:** `sudo systemctl stop channel-myagent.service` (Linux), `launchctl bootout gui/$(id -u)/com.dashi-plugin.channel-myagent` (macOS). After a reboot it starts again; on Linux `sudo systemctl disable channel-myagent.service` prevents that.

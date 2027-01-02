@@ -15,36 +15,11 @@
 
 ## CWD upward search — детально
 
-«CWD» = current working directory процесса Claude Code. Для systemd-сервиса это значение `WorkingDirectory=` в unit-файле. Для ручного запуска — каталог откуда вы вызвали `claude`.
+«CWD» = current working directory процесса Claude Code. Для службы это workspace агента: его открывает скрипт запуска (`tmux new-session -c`), `WorkingDirectory=` в unit-файле на это не влияет. Для ручного запуска — каталог откуда вы вызвали `claude`.
 
-Алгоритм:
+Claude Code идёт от CWD вверх по папкам и читает `CLAUDE.md`, которые нашёл по пути. Что загрузилось на самом деле, показывает команда `/memory`.
 
-```python
-# pseudo-code
-def find_project_claude_md(cwd):
-    path = absolute(cwd)
-    while path != "/":
-        candidate = path + "/CLAUDE.md"
-        if exists(candidate):
-            return candidate
-        path = dirname(path)
-    return None
-```
-
-То есть **первый** найденный `CLAUDE.md` побеждает. Если у вас есть несколько `CLAUDE.md` на разных уровнях — подхватится ближайший к CWD.
-
-### Пример с конфликтом
-
-```
-/home/alice/.claude-lab/agent1/.claude/CLAUDE.md      ← "Я Agent1"
-/home/alice/.claude-lab/agent1/.claude/plugin/CLAUDE.md  ← "Я Plugin Identity"
-
-CWD = /home/alice/.claude-lab/agent1/.claude/plugin/
-→ найден plugin/CLAUDE.md первым ("Я Plugin Identity")
-→ агент потеряет identity "Agent1"
-```
-
-Решение: не создавайте `CLAUDE.md` внутри каталога плагина. Один `CLAUDE.md` на workspace.
+В папке `plugin/` есть свой `CLAUDE.md` с правилами ответа в Telegram. При ручном запуске из `plugin/` сессия читает его вместе с вашим. Роль агента пишите в `CLAUDE.md` workspace, файл плагина не меняйте.
 
 ## `@-include` директивы
 
@@ -84,7 +59,7 @@ External imports:
 
 Это **по дизайну** — защита от того, что вы случайно склонировали стороннее репо и его `CLAUDE.md` пытается подгрузить файлы из вашего home.
 
-В нашем случае CWD = `<workspace>/dashi-plugin-claude-code/plugin/`, а `@-include` целит в `<workspace>/core/*` — это «выше по дереву», формально external. Поэтому промт всегда показывается.
+Служба работает в `<workspace>`, и `@core/…` лежит внутри неё. Вопрос появляется, если `@-include` ведёт наружу или вы запустили `claude` вручную из `plugin/`.
 
 Ответ — `1` (разрешить). Persistent fix — см. [03-installation.md → Persistent welcome approvals](03-installation.md#persistent-welcome-approvals) (точные OS-варианты — [Linux](03-installation-linux.md#persistent-welcome-approvals-чтобы-не-нажимать-enter-после-каждого-рестарта) / [macOS](03-installation-macos.md#persistent-welcome-approvals)).
 
@@ -102,15 +77,9 @@ External imports:
 - `hooks.PreToolUse/PostToolUse/Stop/etc` — обработчики событий Claude Code, через которые плагин получает status updates и пишет memory
 - `permissions.allow/deny` — какие tools/команды разрешены автоматически
 
-`install-hooks.sh` плагина модифицирует `~/.claude/settings.json` (а не project) — это делает hooks доступными для **любой** Claude Code сессии этого пользователя, не только для плагина. Если у вас несколько агентов под одним service-user — будьте в курсе, что hooks shared.
+Кроме них служба передаёт файл явно: `claude --settings <файл>`. После `./install.sh` это `<workspace>/.claude/settings.json`, путь записан в `install.json`. `install-hooks.sh` пишет в тот файл, который назван в `--settings`.
 
-> **Ловушка (важно): хуки плагина ОБЯЗАНЫ жить в глобальном `~/.claude/settings.json`, а не в project settings.**
->
-> Project settings (`<project>/.claude/settings.json`) определяются от **cwd сессии** (точнее — от git-root этого cwd), а не от вашего workspace-каталога агента. Сервис плагина обычно стартует с `WorkingDirectory=<...>/jarvis-channel/plugin`, поэтому «project» для сессии — это репозиторий плагина, а **не** `~/.claude-lab/<agent>/`. Если вы зарегистрируете хук в `~/.claude-lab/<agent>/.claude/settings.json`, рассчитывая что это «project settings», — живая сессия его **не прочитает**, и хук молча не сработает.
->
-> Реальный инцидент (2026-05-29): read-receipt хук (детерминированная 👀-реакция «агент прочитал сообщение») положили в `~/.claude-lab/<agent>/.claude/settings.json`. Сессия канала стартует из `jarvis-channel/plugin` → читает глобальный `~/.claude/settings.json` → хук не подхватился → реакции 👀 пропали полностью. Диагностический признак: **ни один** Stop-хук из workspace-settings не отрабатывал (heartbeat пустой, `handoff.md`/`recent.md` не обновлялись). Лечение — перенести хук в глобальный `~/.claude/settings.json` + рестарт сервиса.
->
-> Правило: **все** хуки плагина (`PreToolUse`/`PostToolUse`/`Stop`/`UserPromptSubmit`) регистрируются только в глобальном `~/.claude/settings.json`. Workspace-level settings подходят лишь для `permissions`/`env`, которые мёрджатся независимо от cwd.
+> **Ловушка:** хук в файле, который сессия не читает, молча не работает. У каждого агента свой файл настроек; общий `~/.claude/settings.json` читают все сессии пользователя. Как проверить – [Проблема 12](05-troubleshooting.md#проблема-12-хук-работал-потом-пропал--зарегистрирован-не-в-том-settingsjson).
 
 ## MCP servers
 
@@ -150,8 +119,9 @@ External imports:
 ```
 ~/.claude-lab/<agent>/.claude/             ← workspace root
 ├── CLAUDE.md                              ← project system prompt
-├── settings.json                          ← project settings (опционально)
-├── settings.local.json                    ← local secrets/permissions (опционально)
+├── .claude/
+│   ├── settings.json                      ← настройки и хуки агента (создаёт установщик)
+│   └── settings.local.json                ← личные дополнения (опционально)
 ├── .mcp.json                              ← MCP servers для этого agent
 ├── core/                                  ← разделённая память (@-include)
 │   ├── USER.md
@@ -160,7 +130,7 @@ External imports:
 │   ├── warm/{decisions.md}
 │   └── ...
 └── dashi-plugin-claude-code/              ← плагин (внутри workspace!)
-    ├── plugin/                            ← CWD при systemd запуске
+    ├── plugin/                            ← WorkingDirectory службы
     │   ├── src/
     │   ├── package.json
     │   └── ...
@@ -169,17 +139,9 @@ External imports:
 
 ~/.claude/                                 ← user-level
 ├── CLAUDE.md                              ← глобальные инструкции (опционально)
-├── settings.json                          ← глобальные settings + hooks
+├── channels/<agent>/                      ← channel.env, config.json, скрипт запуска, install.json
+├── settings.json                          ← общие настройки всех сессий пользователя
 └── ...
 ```
 
-`WorkingDirectory=` в systemd → `~/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin/`.
-
-Claude Code upward search:
-1. `.../plugin/CLAUDE.md` — нет
-2. `.../dashi-plugin-claude-code/CLAUDE.md` — нет
-3. `.../.claude/CLAUDE.md` — **найден** ✓
-
-Плюс глобальный `~/.claude/CLAUDE.md` — оба мёрджатся.
-
-Понимая эту механику, любая проблема с identity / памятью / MCP отлаживается за 5 минут.
+Служба открывает Claude Code в `~/.claude-lab/<agent>/.claude/` и находит там `CLAUDE.md` агента. Плюс глобальный `~/.claude/CLAUDE.md`, если он есть.

@@ -36,7 +36,7 @@ Anthropic 15 июня 2026 разделяет billing:
 1. Backup всего (gateway, workspace, секреты, systemd unit)
 2. Установите плагин **рядом** с gateway, на тестовом боте (не трогая production)
 3. Smoke test плагина в полной изоляции
-4. Cutover: stop gateway → 30s wait → start plugin → smoke production
+4. Cutover: stop gateway → процесс завершён → start plugin → smoke production
 5. Через 7-14 дней — удаление gateway
 
 ## Что забрать со старой архитектуры
@@ -45,10 +45,10 @@ Anthropic 15 июня 2026 разделяет billing:
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | `channel.env: TELEGRAM_BOT_TOKEN=` (без изменений) |
 | `ALLOWED_USER_IDS` | `channel.env: TELEGRAM_ALLOWED_USER_IDS=` |
-| `WORKSPACE_DIR` или `--add-dir` | `~/.claude-lab/<agent>/.claude/` + `WorkingDirectory=` в systemd |
+| `WORKSPACE_DIR` или `--add-dir` | `~/.claude-lab/<agent>/.claude/`, его назовите установщику (`--workspace`) |
 | `CLAUDE.md` (если был) | `~/.claude-lab/<agent>/.claude/CLAUDE.md` |
 | Логи / историю чата | `<workspace>/core/hot/recent.md` через memory hooks плагина |
-| Permission policy | `~/.claude/settings.json` через `install-hooks.sh` |
+| Permission policy | `<workspace>/.claude/settings.json`; хуки туда ставит `install.sh` |
 | MCP servers | `<workspace>/.mcp.json` |
 
 ## Что НЕ переносится автоматически
