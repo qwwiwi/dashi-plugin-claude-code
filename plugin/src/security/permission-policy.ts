@@ -975,7 +975,10 @@ function gitGlobalDashCSurface(command: string): boolean {
     return /\bgit\b/.test(flat) || /\$'/.test(command)
   }
   const segs = segmentBashQuoteAware(command)
-  if (segs === null) return true // unbalanced quotes → fail-closed
+  // Unbalanced quotes → fail-closed, but only when a git word can be there at
+  // all: an apostrophe in a heredoc body or a comment is not a git surface
+  // (issue #134). Flattened, so a fragmented `g'i't` still counts.
+  if (segs === null) return /\bgit\b/i.test(flattenIndirection(command))
   return segs.some(segmentGitExecSurface)
 }
 

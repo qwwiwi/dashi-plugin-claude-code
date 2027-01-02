@@ -1066,6 +1066,20 @@ describe('git-exec-surface `-c` is POSITIONAL — subcommand -c is benign, globa
   test('unbalanced quotes around git -c → fail-closed confirm', () => {
     expect(surfaced('git -c core.sshCommand=evil "unterminated push')).toBe(true)
   })
+  // Issue #134: an apostrophe in plain text (a heredoc body, a comment) leaves
+  // the quotes unbalanced; without a git word there is no git surface.
+  test('unbalanced quotes without any git word → no git surface', () => {
+    expect(surfaced("echo The operator's words")).toBe(false)
+    expect(surfaced("cat >> notes.md <<EOF\nthe operator's words\nEOF")).toBe(false)
+    expect(surfaced("python3 run.py # don't stop")).toBe(false)
+    expect(surfaced("echo digits aren't legit")).toBe(false)
+  })
+  test('unbalanced quotes with a git word, also a fragmented or uppercase one → fail-closed confirm', () => {
+    expect(surfaced("git fetch -u/tmp/evil host:repo # it's")).toBe(true)
+    expect(surfaced("g'i't -c core.sshCommand=evil fetch # it's")).toBe(true)
+    expect(surfaced("g\\it -c core.sshCommand=evil fetch # it's")).toBe(true)
+    expect(surfaced("/usr/bin/GIT -c core.sshCommand=evil fetch # it's")).toBe(true)
+  })
 })
 
 describe('git-exec-surface fix-loop — command-prefix wrappers, line-continuation, quoted -c under indirection (Codex+Fable review 2026-07-09)', () => {
